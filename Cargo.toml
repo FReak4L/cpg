@@ -3,6 +3,7 @@ resolver = "3"
 members = [
     "crates/cryptopay-types",
     "crates/cryptopay-crypto",
+    "crates/cryptopay-chains",
     "crates/cryptopay-offline-keygen",
 ]
 
@@ -28,6 +29,7 @@ float_arithmetic = "deny"
 
 [workspace.dependencies]
 aes-gcm = "0.11"
+arc-swap = "1.9"
 argon2 = "0.6"
 base64 = "0.22"
 bip32 = { version = "0.6", default-features = false, features = ["alloc", "secp256k1"] }
@@ -41,15 +43,17 @@ hkdf = "0.13"
 k256 = { version = "0.14", default-features = false, features = ["ecdsa", "arithmetic"] }
 pasetors = { version = "0.8", default-features = false, features = ["v4", "std", "serde"] }
 proptest = "1.12"
+reqwest = { version = "0.13", default-features = false, features = ["rustls", "json", "http2"] }
 serde = { version = "1.0", features = ["derive"] }
 serde_json = "1.0"
 sha2 = "0.11"
 subtle = "2.6"
 thiserror = "2.0"
 tiny-keccak = { version = "2.0", features = ["keccak"] }
-tokio = { version = "1.54", features = ["sync", "rt", "macros", "time"] }
+tokio = { version = "1.54", features = ["sync", "rt", "macros", "time", "net"] }
 toml = "0.8"
 totp-rs = { version = "6.0", features = ["gen_secret", "otpauth"] }
+url = "2.5"
 x25519-dalek = { version = "3.0", features = ["static_secrets", "zeroize"] }
 zeroize = { version = "1.9", features = ["derive"] }
 
