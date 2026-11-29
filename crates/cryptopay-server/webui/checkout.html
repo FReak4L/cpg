@@ -8,8 +8,9 @@
 <style>
 :root{--bg:#0b1020;--card:#12192e;--muted:#94a3b8;--txt:#f1f5f9;--pri:#22c55e;--pri2:#16a34a;--warn:#f59e0b;--err:#ef4444;--bd:#233052;--hi:#38bdf8}
 *{box-sizing:border-box}body{margin:0;font-family:system-ui,-apple-system,Segoe UI,Tahoma,sans-serif;background:var(--bg);color:var(--txt);line-height:1.55;padding:16px}
-.wrap{max-width:460px;margin:0 auto}.top{display:flex;justify-content:space-between;align-items:center;margin-bottom:12px}
+.wrap{max-width:460px;margin:0 auto}.top{display:flex;justify-content:space-between;align-items:center;margin-bottom:10px;gap:8px}
 .badge{font-size:12px;padding:4px 10px;border-radius:999px;background:#1e293b;color:var(--hi);border:1px solid var(--bd)}
+.badge.ok{color:#86efac;border-color:#16a34a66}.badge.bad{color:#fecaca;background:#7f1d1d66;border-color:#ef4444}
 .btn-lang{background:transparent;color:var(--muted);border:1px solid var(--bd);border-radius:8px;padding:4px 10px;cursor:pointer;font-size:12px}
 .card{background:var(--card);border:1px solid var(--bd);border-radius:16px;padding:16px;margin-bottom:12px}
 .step{font-size:12px;color:var(--hi);font-weight:700;margin-bottom:8px;display:flex;justify-content:space-between}
@@ -24,9 +25,12 @@
 .qr svg{width:164px;height:164px}
 .row{display:flex;gap:8px;margin-top:8px}.btn{flex:1;padding:10px 12px;border-radius:10px;border:0;font-weight:700;cursor:pointer;font-size:13px;text-align:center;text-decoration:none}
 .btn-fit{flex:0 0 auto;padding:6px 12px}.btn-tx{flex:0 0 92px}
-.btn-pri{background:var(--pri);color:#052e16}.btn-sec{background:#1e293b;color:var(--txt);border:1px solid var(--bd)}
+.btn-pri{background:var(--pri);color:#052e16}.btn-sec{background:#1e293b;color:var(--txt);border:1px solid var(--bd)}.btn-warn{background:var(--warn);color:#1f1300}
 .btn.copied{background:var(--pri2)!important;color:#fff!important}
 .warn{background:#451a0333;border:1px solid #f59e0b66;color:#fde68a;padding:10px;border-radius:10px;font-size:12px;margin-top:8px}
+.danger{background:#7f1d1d44;border:1px solid #ef4444;color:#fecaca;padding:10px;border-radius:10px;font-size:12px;margin-bottom:10px;font-weight:700}
+.ctx{background:#0f172a;border:1px solid var(--bd);border-radius:12px;padding:10px;margin-bottom:10px;font-size:12px}
+.ctx b{display:block;color:var(--txt);margin-bottom:4px}.ctx small{color:var(--muted)}
 .tail{font-size:11px;color:var(--muted);margin-top:6px;text-align:center;direction:ltr}
 .tl{display:flex;justify-content:space-between;font-size:12px;margin:8px 0;color:var(--muted)}.tl .on{color:var(--pri);font-weight:700}
 input{width:100%;padding:10px;border-radius:10px;border:1px solid var(--bd);background:#0f172a;color:var(--txt);font-family:ui-monospace,monospace;font-size:12px}
@@ -38,7 +42,16 @@ input{width:100%;padding:10px;border-radius:10px;border:1px solid var(--bd);back
 <div class="wrap">
   <div class="top">
     <span class="badge" id="stBadge">در حال بارگذاری...</span>
+    <span class="badge ok hide" id="origBadge"></span>
     <button class="btn-lang" id="langBtn" type="button">EN</button>
+  </div>
+
+  <div class="danger hide" id="phishAlert">هشدار فیشینگ: دامنه فعلی با دامنه رسمی درگاه مطابقت ندارد! هیچ مبلغی واریز نکنید.</div>
+
+  <div class="ctx hide" id="ctxBox">
+    <b id="ctxTitle"></b>
+    <small id="ctxHint"></small>
+    <div class="warn" data-i="tri">ضدفیشینگ مثلثی: فقط برای سفارش خودتان واریز کنید؛ اگر شخص دیگری این لینک را برای خرید کالا/تخفیف فرستاده واریز نکنید.</div>
   </div>
 
   <div class="card" id="step1">
@@ -60,7 +73,7 @@ input{width:100%;padding:10px;border-radius:10px;border:1px solid var(--bd);back
       <button class="btn btn-pri" id="cpAddr" type="button" data-i="cpAddr">کپی آدرس</button>
       <a class="btn btn-sec hide" id="deepLink" rel="noopener noreferrer" data-i="openW">باز کردن ولت</a>
     </div>
-    <div class="warn" id="warnBox" data-i="warn">فقط همین ارز را روی همین شبکه ارسال کنید. ۶ کاراکتر سبز ابتدا و انتهای آدرس را قبل از تایید در ولت چک کنید.</div>
+    <div class="warn" id="warnBox" data-i="warn">فقط همین ارز را روی همین شبکه بفرستید. ۱۶ کاراکتر سبز (ابتدا، وسط و انتها) را چک کنید. در برداشت از صرافی، کارمزد شبکه را اضافه کنید تا مبلغ خالص دقیق برسد.</div>
   </div>
 
   <div class="card" id="step3">
@@ -71,6 +84,10 @@ input{width:100%;padding:10px;border-radius:10px;border:1px solid var(--bd);back
       <button class="btn btn-sec btn-tx" id="txBtn" type="button" data-i="chk">بررسی</button>
     </div>
     <div class="msg" id="msg"></div>
+    <div class="row hide" id="actRow">
+      <a class="btn btn-warn hide" id="deltaBtn" data-i="delta">تکمیل مابه‌التفاوت</a>
+      <button class="btn btn-warn hide" id="renewBtn" type="button" data-i="renew">تمدید فاکتور</button>
+    </div>
     <div class="row hide" id="rcptRow">
       <button class="btn btn-pri" id="dlRcpt" type="button" data-i="rcpt">دانلود رسید امضاشده (PASETO v4)</button>
       <a class="btn btn-sec hide" id="retBtn" rel="noopener noreferrer" data-i="ret">بازگشت به فروشگاه</a>
@@ -79,22 +96,51 @@ input{width:100%;padding:10px;border-radius:10px;border:1px solid var(--bd);back
 </div>
 <script>
 (function(){
-const ID=location.pathname.split('/').pop();
-let L='fa',D=null,ES=null;
+const ID=location.pathname.split('/').pop(),DK='cp_tx_'+ID;
+let L='fa',D=null,ES=null,POLL=null;
 const T={
- fa:{s1:'۱. انتخاب ارز و شبکه',s2:'۲. واریز دقیق مبلغ به آدرس امن',s3:'۳. وضعیت لحظه‌ای تایید بلاک‌چین',cp:'کپی',ok:'کپی شد ✓',cpAddr:'کپی آدرس',openW:'باز کردن ولت',warn:'فقط همین ارز را روی همین شبکه ارسال کنید. ۶ کاراکتر سبز ابتدا و انتهای آدرس را قبل از تایید در ولت چک کنید.',tw:'در انتظار',td:'شناسایی',tc:'تایید نهایی',chk:'بررسی',rcpt:'دانلود رسید امضاشده (PASETO v4)',ret:'بازگشت به فروشگاه',done:'پرداخت با موفقیت تایید شد!',wait:'در انتظار واریز',det:'در حال تایید شبکه...'},
- en:{s1:'1. Choose Coin & Network',s2:'2. Send Exact Amount',s3:'3. Live On-Chain Verification',cp:'Copy',ok:'Copied ✓',cpAddr:'Copy Address',openW:'Open Wallet',warn:'Send ONLY this asset on this network. Verify the green first 6 & last 6 characters inside your wallet before confirming.',tw:'Awaiting',td:'Detected',tc:'Confirmed',chk:'Verify',rcpt:'Download Signed Receipt (PASETO v4)',ret:'Return to Merchant',done:'Payment confirmed!',wait:'Awaiting payment',det:'Confirming on-chain...'}
+ fa:{s1:'۱. انتخاب ارز و شبکه',s2:'۲. واریز دقیق مبلغ به آدرس امن',s3:'۳. وضعیت لحظه‌ای تایید بلاک‌چین',cp:'کپی',ok:'کپی شد ✓',cpAddr:'کپی آدرس',openW:'باز کردن ولت',warn:'فقط همین ارز را روی همین شبکه بفرستید. ۱۶ کاراکتر سبز (ابتدا، وسط و انتها) را چک کنید. در برداشت از صرافی، کارمزد شبکه را اضافه کنید تا مبلغ خالص دقیق برسد.',tri:'ضدفیشینگ مثلثی: فقط برای سفارش خودتان واریز کنید؛ اگر شخص دیگری این لینک را برای خرید کالا/تخفیف فرستاده واریز نکنید.',tw:'در انتظار',td:'شناسایی',tc:'تایید نهایی',chk:'بررسی',rcpt:'دانلود رسید امضاشده (PASETO v4)',ret:'بازگشت به فروشگاه',done:'پرداخت با موفقیت تایید شد!',wait:'در انتظار واریز',det:'در حال تایید شبکه...',delta:'تکمیل مابه‌التفاوت',renew:'تمدید فاکتور',aml:'واریز در بررسی امنیتی پاکی وجوه (قرنطینه AML) قرار گرفت؛ لطفاً با پشتیبانی تماس بگیرید.'},
+ en:{s1:'1. Choose Coin & Network',s2:'2. Send Exact Amount',s3:'3. Live On-Chain Verification',cp:'Copy',ok:'Copied ✓',cpAddr:'Copy Address',openW:'Open Wallet',warn:'Send ONLY this asset on this network. Verify all 16 green checksum chars (head, middle, tail). When withdrawing from a CEX, add the withdrawal fee so exact net amount arrives.',tri:'Anti-Triangle-Scam: Pay ONLY for your own order. Never pay a link forwarded by a stranger.',tw:'Awaiting',td:'Detected',tc:'Confirmed',chk:'Verify',rcpt:'Download Signed Receipt (PASETO v4)',ret:'Return to Merchant',done:'Payment confirmed!',wait:'Awaiting payment',det:'Confirming on-chain...',delta:'Pay Shortfall (Delta Top-Up)',renew:'Renew Invoice',aml:'Deposit held in AML security review; please contact merchant support.'}
 };
 const $=id=>document.getElementById(id);
+try{const saved=localStorage.getItem(DK);if(saved)$('txInput').value=saved;}catch(_){}
+$('txInput').oninput=()=>{try{localStorage.setItem(DK,$('txInput').value);}catch(_){}};
 function setLang(l){L=l;document.documentElement.lang=l;document.documentElement.dir=l==='fa'?'rtl':'ltr';$('langBtn').textContent=l==='fa'?'EN':'فا';document.querySelectorAll('[data-i]').forEach(e=>{const k=e.getAttribute('data-i');if(T[L][k])e.textContent=T[L][k];});if(D)render(D);}
 $('langBtn').onclick=()=>setLang(L==='fa'?'en':'fa');
 function copyText(txt,btn){navigator.clipboard.writeText(txt).then(()=>{const old=btn.textContent;btn.textContent=T[L].ok;btn.classList.add('copied');setTimeout(()=>{btn.textContent=old;btn.classList.remove('copied');},1400);});}
+function renderSvgSafe(box,svgText){
+ box.textContent='';if(!svgText)return;
+ const doc=new DOMParser().parseFromString(svgText,'image/svg+xml');
+ const root=doc.documentElement;
+ if(root&&root.tagName.toLowerCase()==='svg'&&!root.querySelector('script')){box.appendChild(document.importNode(root,true));}
+}
+function checkOrigin(d){
+ if(!d.canonical_origin)return;
+ try{
+  const exp=new URL(d.canonical_origin).host.toLowerCase(),cur=location.host.toLowerCase();
+  const ob=$('origBadge');ob.classList.remove('hide');ob.textContent='🔒 '+cur;
+  if(exp!==cur){ob.className='badge bad';$('phishAlert').classList.remove('hide');}
+  else{ob.className='badge ok';$('phishAlert').classList.add('hide');}
+ }catch(_){}
+}
 function render(d){
- D=d;
- const st=d.status;
+ D=d;checkOrigin(d);
+ const st=d.status,term=(st==='confirmed'||st==='overpaid'||st==='quarantined_aml_hold');
+ if(term){try{localStorage.removeItem(DK);}catch(_){}if(POLL){clearInterval(POLL);POLL=null;}}
  $('stBadge').textContent=(st==='confirmed'||st==='overpaid')?T[L].done:(st==='detected_unconfirmed'||st==='confirming')?T[L].det:st;
  $('tDet').className=(st==='detected_unconfirmed'||st==='confirming'||st==='confirmed'||st==='overpaid')?'on':'';
  $('tDone').className=(st==='confirmed'||st==='overpaid')?'on':'';
+ if(d.order_context_title||d.masked_buyer_hint){
+  $('ctxBox').classList.remove('hide');
+  $('ctxTitle').textContent=d.order_context_title||'';
+  $('ctxHint').textContent=d.masked_buyer_hint||'';
+ }
+ if(st==='quarantined_aml_hold'){$('msg').className='msg err';$('msg').textContent=T[L].aml;}
+ const ar=$('actRow'),db=$('deltaBtn'),rb=$('renewBtn');
+ const hasDelta=(st==='underpaid'&&d.delta_topup_invoice_id),hasRenew=(st==='expired');
+ ar.classList.toggle('hide',!(hasDelta||hasRenew));
+ db.classList.toggle('hide',!hasDelta);if(hasDelta)db.href='/pay/'+encodeURIComponent(d.delta_topup_invoice_id);
+ rb.classList.toggle('hide',!hasRenew);
  const rBox=$('rails');rBox.textContent='';
  (d.available_rails||[]).forEach(r=>{
   const b=document.createElement('button');b.type='button';
@@ -109,10 +155,17 @@ function render(d){
   $('step2').classList.remove('hide');
   $('netTag').textContent=d.asset+' / '+d.chain.toUpperCase();
   $('amtVal').textContent=d.display_amount+' '+d.asset;
-  $('qrBox').innerHTML=d.qr_svg||'';
+  renderSvgSafe($('qrBox'),d.qr_svg);
   const ab=$('addrBox');ab.textContent='';
-  if(d.visual_checksum){const [a,m,z]=d.visual_checksum;const s1=document.createElement('span');s1.className='chk';s1.textContent=a;const s2=document.createElement('span');s2.className='chk';s2.textContent=z;ab.append(s1,m,s2);}
-  else ab.textContent=d.deposit_address;
+  if(d.visual_checksum_3zone){
+   const [h,p1,m,p2,t]=d.visual_checksum_3zone;
+   const s1=document.createElement('span');s1.className='chk';s1.textContent=h;
+   const s2=document.createElement('span');s2.className='chk';s2.textContent=m;
+   const s3=document.createElement('span');s3.className='chk';s3.textContent=t;
+   ab.append(s1,p1,s2,p2,s3);
+  }else if(d.visual_checksum){
+   const [a,m,z]=d.visual_checksum;const s1=document.createElement('span');s1.className='chk';s1.textContent=a;const s2=document.createElement('span');s2.className='chk';s2.textContent=z;ab.append(s1,m,s2);
+  }else ab.textContent=d.deposit_address;
   $('contractTail').textContent=d.token_contract_tail_6?('Token contract: Ends with ...'+d.token_contract_tail_6):'Native Coin';
   if(d.chain==='ton'&&d.ton_memo){$('memoRow').classList.remove('hide');$('memoRow').textContent='Memo / Tag: '+d.ton_memo;}else $('memoRow').classList.add('hide');
   $('cpAmt').onclick=()=>copyText(d.display_amount,$('cpAmt'));
@@ -131,19 +184,25 @@ async function selectRail(chain,asset){
  const r=await fetch('/v1/checkout/'+encodeURIComponent(ID)+'/select-rail',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({chain,asset})});
  const j=await r.json();if(r.ok)render(j);else{$('msg').className='msg err';$('msg').textContent=j.message_fa||'Error';}
 }
+$('renewBtn').onclick=async()=>{
+ const r=await fetch('/v1/checkout/'+encodeURIComponent(ID)+'/renew',{method:'POST'});
+ const j=await r.json();if(r.ok)render(j);else{$('msg').className='msg err';$('msg').textContent=j.message_fa||'Error';}
+};
 $('txBtn').onclick=async()=>{
  const h=$('txInput').value.trim();if(!h)return;
  $('msg').className='msg';$('msg').textContent='...';
  const r=await fetch('/v1/checkout/'+encodeURIComponent(ID)+'/txid',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({tx_hash:h})});
  const j=await r.json();
- if(r.ok){$('msg').className='msg ok';$('msg').textContent=T[L].done;render(j);}
+ if(r.ok){$('msg').className='msg ok';$('msg').textContent=j.status==='quarantined_aml_hold'?T[L].aml:T[L].done;render(j);}
  else{$('msg').className='msg err';$('msg').textContent=(j.message_fa||'Error')+(j.wrong_chain_hint?' ('+j.wrong_chain_hint+')':'');}
 };
 function startSse(){
  if(ES)ES.close();
  ES=new EventSource('/v1/sse/'+encodeURIComponent(ID));
- ES.onmessage=e=>{try{const d=JSON.parse(e.data);render(d);if(d.status==='confirmed'||d.status==='overpaid')ES.close();}catch(_){}};
+ ES.onmessage=e=>{try{const d=JSON.parse(e.data);render(d);if(d.status==='confirmed'||d.status==='overpaid'||d.status==='quarantined_aml_hold')ES.close();}catch(_){}};
+ ES.onerror=()=>{if(ES){ES.close();ES=null;}setTimeout(startSse,4000);};
 }
+POLL=setInterval(()=>{if(!D||(D.status!=='confirmed'&&D.status!=='overpaid'&&D.status!=='quarantined_aml_hold'))load();},8000);
 setInterval(()=>{if(!D||!D.expires_at)return;const s=Math.max(0,Math.floor((Date.parse(D.expires_at)-Date.now())/1000));$('timer').textContent=String(Math.floor(s/60)).padStart(2,'0')+':'+String(s%60).padStart(2,'0');},1000);
 load().then(startSse);
 })();

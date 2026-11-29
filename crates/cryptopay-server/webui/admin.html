@@ -6,13 +6,15 @@
 <meta name="robots" content="noindex,nofollow">
 <title>کنسول مدیریت درگاه | CryptoPay Admin</title>
 <style>
-:root{--bg:#0b1020;--card:#12192e;--muted:#94a3b8;--txt:#f1f5f9;--pri:#22c55e;--bd:#233052}
+:root{--bg:#0b1020;--card:#12192e;--muted:#94a3b8;--txt:#f1f5f9;--pri:#22c55e;--err:#ef4444;--bd:#233052}
 *{box-sizing:border-box}body{margin:0;font-family:system-ui,sans-serif;background:var(--bg);color:var(--txt);padding:16px}
-.wrap{max-width:720px;margin:0 auto}.card{background:var(--card);border:1px solid var(--bd);border-radius:14px;padding:16px;margin-bottom:12px}
+.wrap{max-width:740px;margin:0 auto}.card{background:var(--card);border:1px solid var(--bd);border-radius:14px;padding:16px;margin-bottom:12px}
 input{width:100%;padding:10px;border-radius:8px;border:1px solid var(--bd);background:#0f172a;color:var(--txt);margin:6px 0}
-button,a.btn{display:inline-block;padding:10px 14px;border-radius:8px;border:0;background:var(--pri);color:#052e16;font-weight:700;cursor:pointer;text-decoration:none}
+button,a.btn{display:inline-block;padding:10px 14px;border-radius:8px;border:0;background:var(--pri);color:#052e16;font-weight:700;cursor:pointer;text-decoration:none;margin:4px 4px 0 0}
+.btn-danger{background:var(--err);color:#fff}.btn-sec{background:#1e293b;color:var(--txt);border:1px solid var(--bd)}
 .hide{display:none!important}pre{background:#0f172a;padding:10px;border-radius:8px;overflow:auto;font-size:12px;direction:ltr}
 .lerr{color:#fca5a5;font-size:12px;margin-top:8px}.lout{margin-top:8px;direction:ltr;font-size:13px}
+.qitem{background:#0f172a;border:1px solid var(--bd);border-radius:10px;padding:10px;margin-top:8px;font-size:12px}
 </style>
 </head>
 <body>
@@ -27,11 +29,20 @@ button,a.btn{display:inline-block;padding:10px 14px;border-radius:8px;border:0;b
   </div>
   <div class="hide" id="dash">
     <div class="card">
-      <h3>ساخت لینک پرداخت مستقل</h3>
+      <h3>ساخت و لغو فوری لینک پرداخت (Kill-Switch)</h3>
       <input id="lt" placeholder="عنوان لینک (مثلاً اشتراک ویژه)">
       <input id="la" type="number" step="0.01" placeholder="مبلغ ثابت دلار (اختیاری)">
       <button id="mkLink" type="button">ساخت لینک</button>
       <div id="linkOut" class="lout"></div>
+      <input id="revId" placeholder="شناسه لینک برای لغو فوری (lnk_...)">
+      <button id="revBtn" class="btn-danger" type="button">لغو فوری لینک</button>
+      <div id="revOut" class="lout"></div>
+    </div>
+    <div class="card">
+      <h3>قرنطینه AML و خروجی امضاشده جاروب پاک (Clean-Sweep)</h3>
+      <button id="dlSweep" type="button">دانلود مانیفست امضاشده جاروب پاک (JSON)</button>
+      <button id="rfQ" class="btn-sec" type="button">بروزرسانی صف قرنطینه</button>
+      <div id="qList"></div>
     </div>
     <div class="card">
       <h3>وضعیت شبکه‌ها، اوراکل و دفترکل</h3>
@@ -43,9 +54,25 @@ button,a.btn{display:inline-block;padding:10px 14px;border-radius:8px;border:0;b
 <script>
 (function(){
 const $=id=>document.getElementById(id);
+async function loadQ(){
+ const r=await fetch('/admin/api/quarantine');if(!r.ok)return;
+ const j=await r.json(),box=$('qList');box.textContent='';
+ (j.quarantined||[]).forEach(item=>{
+  const d=document.createElement('div');d.className='qitem';
+  const b=document.createElement('b');b.textContent=item.invoice.id+' · score='+(item.invoice.risk_score??'-')+' · '+(item.invoice.deposit_address||'');
+  const ok=document.createElement('button');ok.type='button';ok.textContent='تایید پاکی';ok.onclick=()=>decide(item.invoice.id,'approve_clean');
+  const bn=document.createElement('button');bn.type='button';bn.className='btn-danger';bn.textContent='سوزاندن دائم Airlock';bn.onclick=()=>decide(item.invoice.id,'confirm_burned');
+  d.append(b,document.createElement('br'),ok,bn);box.appendChild(d);
+ });
+ if(!(j.quarantined||[]).length)box.textContent='موردی در قرنطینه AML نیست.';
+}
+async function decide(id,decision){
+ await fetch('/admin/api/quarantine/'+encodeURIComponent(id)+'/decision',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({decision,note:'admin_console'})});
+ loadQ();loadOv();
+}
 async function loadOv(){
  const r=await fetch('/admin/api/overview');
- if(r.ok){$('loginCard').classList.add('hide');$('dash').classList.remove('hide');$('ov').textContent=JSON.stringify(await r.json(),null,2);}
+ if(r.ok){$('loginCard').classList.add('hide');$('dash').classList.remove('hide');$('ov').textContent=JSON.stringify(await r.json(),null,2);loadQ();}
 }
 $('loginBtn').onclick=async()=>{
  const r=await fetch('/admin/login',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({username:$('u').value,password:$('p').value,totp_code:$('t').value})});
@@ -54,7 +81,18 @@ $('loginBtn').onclick=async()=>{
 $('mkLink').onclick=async()=>{
  const a=$('la').value?Math.round(Number($('la').value)*100):null;
  const r=await fetch('/admin/api/links',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({title:$('lt').value,fixed_usd_cents:a})});
- const j=await r.json();if(r.ok)$('linkOut').textContent=location.origin+'/l/'+j.id;
+ const j=await r.json();if(r.ok)$('linkOut').textContent=location.origin+'/l/'+j.id;else $('linkOut').textContent=j.message_fa||'Error';
+};
+$('revBtn').onclick=async()=>{
+ const id=$('revId').value.trim();if(!id)return;
+ const r=await fetch('/admin/api/links/'+encodeURIComponent(id)+'/revoke',{method:'POST'});
+ $('revOut').textContent=r.ok?'لغو شد ✓':'خطا';
+};
+$('rfQ').onclick=loadQ;
+$('dlSweep').onclick=async()=>{
+ const r=await fetch('/admin/api/sweep-manifest');if(!r.ok)return;
+ const txt=await r.text(),bl=new Blob([txt],{type:'application/json'}),u=URL.createObjectURL(bl),a=document.createElement('a');
+ a.href=u;a.download='sweep-manifest.json';a.click();URL.revokeObjectURL(u);
 };
 loadOv();
 })();
