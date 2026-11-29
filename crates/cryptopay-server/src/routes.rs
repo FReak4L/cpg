@@ -43,7 +43,9 @@ use sha2::{Digest, Sha256};
 use crate::error::ServerError;
 use crate::guards::SseGuard;
 use crate::repo::{self, CreateInvoiceParams, IncomingSettlement, InvoiceRow, PaymentLinkRow};
-use crate::risk_gate::{hash_client_ip, screen_and_settle_transfer, sign_checkout_envelope};
+use crate::risk_gate::{
+    hash_client_ip, screen_and_settle_transfer, sign_checkout_envelope, sign_create_attestation,
+};
 use crate::routes_v54;
 use crate::state::{AppState, InvoiceBroadcast, render_qr_svg};
 
@@ -574,6 +576,8 @@ struct BridgeCreateInvoiceResponse {
     base_usd_cents: i64,
     quoted_usd_cents: i64,
     expires_at: DateTime<Utc>,
+    merchant_root_pubkey_hex: String,
+    attestation_sig_hex: String,
 }
 
 async fn bridge_create_invoice(
@@ -643,6 +647,15 @@ async fn bridge_create_invoice(
 
     let accsell_outcome = compute_accsell_outcome(&inv)?;
     let checkout_url = format!("{}/pay/{}", state.keys.public_base_url.trim_end_matches('/'), inv.id);
+    let root_hex = hex::encode(state.keys.merchant_root_ed25519_pubkey);
+    let attestation_sig_hex = sign_create_attestation(
+        &state.keys.server_ed25519_seed,
+        inv.external_order_id.as_deref().unwrap_or(""),
+        &inv.id,
+        &checkout_url,
+        inv.base_usd_cents,
+        &root_hex,
+    );
     Ok((
         StatusCode::CREATED,
         Json(BridgeCreateInvoiceResponse {
@@ -653,6 +666,8 @@ async fn bridge_create_invoice(
             base_usd_cents: inv.base_usd_cents,
             quoted_usd_cents: inv.quoted_usd_cents,
             expires_at: inv.expires_at,
+            merchant_root_pubkey_hex: root_hex,
+            attestation_sig_hex,
         }),
     ))
 }
@@ -1014,6 +1029,17 @@ pub(crate) async fn build_checkout_snapshot(
         _ => None,
     };
 
+    let return_url = inv.return_url.map(|raw| {
+        if let Ok(mut parsed) = url::Url::parse(&raw) {
+            if !parsed.query_pairs().any(|(k, _)| k == "invoice") {
+                parsed.query_pairs_mut().append_pair("invoice", &inv.id);
+            }
+            parsed.into()
+        } else {
+            raw
+        }
+    });
+
     Ok(CheckoutSnapshotDto {
         id: inv.id,
         status: inv.status,
@@ -1034,7 +1060,7 @@ pub(crate) async fn build_checkout_snapshot(
         signed_receipt_paseto: inv.signed_receipt_paseto,
         delta_topup_invoice_id: delta_topup,
         metadata_x25519_pubkey_hex: wallets.metadata_x25519_pubkey_hex.clone(),
-        return_url: inv.return_url,
+        return_url,
         airlock_mode: inv.airlock_mode,
         airlock_status: inv.airlock_status,
         risk_score: inv.risk_score,

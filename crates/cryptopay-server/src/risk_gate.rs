@@ -17,6 +17,7 @@ use crate::repo::{self, IncomingSettlement, InvoiceRow, SettlementOutcome};
 use crate::state::AppState;
 
 const CHECKOUT_DOMAIN: &[u8] = b"cryptopay:checkout:v1";
+const CREATE_ATTEST_DOMAIN: &[u8] = b"cryptopay:create_attest:v1";
 const SWEEP_MANIFEST_DOMAIN: &[u8] = b"cryptopay:sweep_manifest:v1";
 
 /// Computes a keyed, non-reversible SHA-256 hash of a normalized client IP (zero raw PII in PG16,
@@ -99,6 +100,30 @@ fn checkout_envelope_digest(
         h.update(field.as_bytes());
     }
     h.finalize().into()
+}
+
+/// Signs the canonical `POST /v1/invoices` bridge response so `Accsell.Api` can cryptographically
+/// verify `(external_order_id, id, checkout_url, base_usd_cents, merchant_root_pubkey_hex)` BEFORE
+/// storing `GatewayRedirectUrl` or redirecting any customer (blocks MITM/proxy invoice substitution!).
+pub fn sign_create_attestation(
+    server_ed25519_seed: &[u8; 32],
+    external_order_id: &str,
+    invoice_id: &str,
+    checkout_url: &str,
+    base_usd_cents: i64,
+    merchant_root_pubkey_hex: &str,
+) -> String {
+    let cents_str = base_usd_cents.to_string();
+    let mut h = Sha256::new();
+    h.update(CREATE_ATTEST_DOMAIN);
+    for field in [external_order_id, invoice_id, checkout_url, cents_str.as_str(), merchant_root_pubkey_hex] {
+        let len_u32 = u32::try_from(field.len()).unwrap_or(u32::MAX);
+        h.update(len_u32.to_be_bytes());
+        h.update(field.as_bytes());
+    }
+    let digest: [u8; 32] = h.finalize().into();
+    let sk = SigningKey::from_bytes(server_ed25519_seed);
+    hex::encode(sk.sign(&digest).to_bytes())
 }
 
 /// Signs the canonical Clean-Sweep manifest JSON payload with the server's Ed25519 key
