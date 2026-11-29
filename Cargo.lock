@@ -748,6 +748,7 @@ dependencies = [
  "chrono",
  "cryptopay-chains",
  "cryptopay-crypto",
+ "cryptopay-risk",
  "cryptopay-types",
  "ed25519-dalek",
  "futures-util",

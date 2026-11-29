@@ -3,6 +3,7 @@ use axum::http::StatusCode;
 use axum::response::{IntoResponse, Response};
 use cryptopay_chains::ChainError;
 use cryptopay_crypto::{CryptoError, generate_opaque_id};
+use cryptopay_risk::RiskError;
 use cryptopay_types::{ProblemCode, TypesError};
 use serde::Serialize;
 use thiserror::Error;
@@ -35,6 +36,16 @@ pub enum ServerError {
     Overloaded(&'static str),
     #[error("wrong chain hint: {0}")]
     WrongChainDetected(&'static str),
+    #[error("AML quarantine hold")]
+    AmlQuarantined,
+    #[error("PoW required or invalid")]
+    PowRequired,
+    #[error("origin host mismatch")]
+    OriginMismatch,
+    #[error("payment link unavailable")]
+    LinkUnavailable,
+    #[error("risk error: {0}")]
+    Risk(#[from] RiskError),
     #[error("domain error: {0}")]
     Types(#[from] TypesError),
     #[error("crypto error: {0}")]
@@ -71,6 +82,26 @@ impl IntoResponse for ServerError {
                 None,
                 Some(*chain_name),
             ),
+            Self::AmlQuarantined => (StatusCode::FORBIDDEN, ProblemCode::AmlQuarantined, None, None),
+            Self::PowRequired => (StatusCode::UNAUTHORIZED, ProblemCode::PowRequired, None, None),
+            Self::OriginMismatch => (StatusCode::MISDIRECTED_REQUEST, ProblemCode::OriginMismatch, None, None),
+            Self::LinkUnavailable => (StatusCode::CONFLICT, ProblemCode::LinkExpiredOrRevoked, None, None),
+            Self::Risk(e) => match e {
+                RiskError::InvalidPow(_) => (StatusCode::UNAUTHORIZED, ProblemCode::PowRequired, None, None),
+                RiskError::OriginMismatch(_) => {
+                    (StatusCode::MISDIRECTED_REQUEST, ProblemCode::OriginMismatch, None, None)
+                }
+                RiskError::UnsafeInput(_) => (StatusCode::BAD_REQUEST, ProblemCode::InvalidAddress, None, None),
+                RiskError::UpstreamUnavailable { .. } | RiskError::FeedTooLarge { .. } => (
+                    StatusCode::SERVICE_UNAVAILABLE,
+                    ProblemCode::ChainTemporarilyUnavailable,
+                    Some(5),
+                    None,
+                ),
+                RiskError::RngFailed => {
+                    (StatusCode::INTERNAL_SERVER_ERROR, ProblemCode::CryptoOperationFailed, None, None)
+                }
+            },
             Self::Types(e) => (StatusCode::BAD_REQUEST, e.problem_code(), None, None),
             Self::Crypto(e) => {
                 let s = match e {

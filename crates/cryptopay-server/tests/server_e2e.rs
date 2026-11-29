@@ -25,12 +25,13 @@ use cryptopay_crypto::{
     encrypt_customer_metadata, encrypt_record, generate_opaque_id, generate_totp_secret,
     sign_bridge_request, sign_wallet_manifest, verify_bridge_request, verify_signed_receipt,
 };
+use cryptopay_risk::ThreatBloom;
 use cryptopay_server::guards::{
     GcraRateLimiter, NegativeTxidCache, SseConnectionTracker, TxidSingleflight,
 };
 use cryptopay_server::{
-    ADMIN_HTML, AppState, CHECKOUT_HTML, LINK_HTML, RuntimeKeys, WalletRegistry, build_router,
-    outbox, render_qr_svg, repo,
+    ADMIN_HTML, AppState, CHECKOUT_HTML, LINK_HTML, RiskRuntimeConfig, RuntimeKeys, WalletRegistry,
+    build_router, outbox, render_qr_svg, repo,
 };
 use cryptopay_types::{Asset, Chain, TonAddress};
 use ed25519_dalek::SigningKey;
@@ -357,10 +358,20 @@ ton_addresses = ["{merchant_ton_1}"]
     let split_kek = SplitMasterKek::combine(b"host_cred_share_a_2026_secret!", b"runtime_unseal_share_b_2026!")
         .expect("combine split kek");
     let (sse_tx, _) = broadcast::channel(128);
+    let argon2_gate = Argon2Gate::new();
+    let dummy_phc = argon2_gate.hash_password("dummy_timing_guard_e2e").await.expect("dummy phc");
+    let mut risk_config = RiskRuntimeConfig::production_default(Vec::new(), Zeroizing::new(rand_32()), dummy_phc);
+    // Phase 3 legacy mock harness tests core ledger/quorum/UI (v54_security_e2e tests strict PoW + live AML + Host lock!)
+    risk_config.require_pow_on_links = false;
+    risk_config.enable_live_onchain_screening = false;
+    risk_config.goplus_base_url = None;
     let state = Arc::new(AppState {
         pool,
         wallets: ArcSwap::from_pointee(wallets),
         oracle,
+        threat_bloom: ArcSwap::from_pointee(ThreatBloom::new()),
+        risk_config,
+        kyt_credentials: RwLock::new(None),
         rpc_pools,
         breakers: RwLock::new(breakers),
         http_client: reqwest::Client::builder().timeout(Duration::from_secs(5)).build().expect("http client"),
@@ -373,7 +384,7 @@ ton_addresses = ["{merchant_ton_1}"]
             public_base_url: base_url.clone(),
             webhook_target_url: Some(webhook_url),
         },
-        argon2_gate: Argon2Gate::new(),
+        argon2_gate,
         public_limiter: GcraRateLimiter::new(10_000, 1_000),
         txid_limiter: GcraRateLimiter::new(10_000, 1_000),
         negative_txid_cache: NegativeTxidCache::new(),
@@ -991,7 +1002,7 @@ async fn test_5_admin_argon2id_totp_2fa_replay_defense_csv_and_link_max_uses() {
     assert_eq!(r_mk.status(), reqwest::StatusCode::CREATED);
     let link_id = r_mk.json::<Value>().await.unwrap()["id"].as_str().unwrap().to_owned();
 
-    // 1st customer uses link -> 201 Created; 2nd customer -> 409 Conflict (atomic max_uses = 1)!
+    // v5.4 hardened link: unpaid opens do NOT burn max_uses=1 (per-IP cap=2), and once paid_uses=1 -> 409 Conflict!
     let r_use1 = client
         .post(format!("{}/v1/links/{link_id}/start", h.base_url))
         .json(&json!({}))
@@ -1002,13 +1013,19 @@ async fn test_5_admin_argon2id_totp_2fa_replay_defense_csv_and_link_max_uses() {
     let use1_json: Value = r_use1.json().await.unwrap();
     assert!(use1_json["checkout_url"].as_str().unwrap().contains("/pay/inv_"));
 
+    // Mark link paid_uses=1 -> subsequent start MUST return 409 Conflict (LinkExpiredOrRevoked)!
+    sqlx::query("UPDATE payment_links SET paid_uses = 1 WHERE id = $1")
+        .bind(&link_id)
+        .execute(&pool)
+        .await
+        .expect("mark paid_uses");
     let r_use2 = client
         .post(format!("{}/v1/links/{link_id}/start", h.base_url))
         .json(&json!({}))
         .send()
         .await
         .expect("use2");
-    assert_eq!(r_use2.status(), reqwest::StatusCode::CONFLICT, "max_uses=1 link must reject 2nd use");
+    assert_eq!(r_use2.status(), reqwest::StatusCode::CONFLICT, "max_uses=1 link must reject start after paid_uses=1");
 
     // Insert a formula-injection ledger memo directly and verify CSV export neutralizes `=CMD` -> `'=CMD`!
     let evil_inv = use1_json["invoice_id"].as_str().unwrap();

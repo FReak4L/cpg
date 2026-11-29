@@ -4,13 +4,14 @@ use std::sync::Arc;
 use arc_swap::ArcSwap;
 use cryptopay_chains::{ChainCircuitBreaker, ChainRpcPool, OracleStore};
 use cryptopay_crypto::{Argon2Gate, NonceReplayCache};
+use cryptopay_risk::{KytCredentials, ThreatBloom};
 use cryptopay_types::Chain;
 use qrcode::QrCode;
 use qrcode::render::svg;
 use sqlx::PgPool;
 use tokio::sync::{Mutex, RwLock, broadcast};
 
-use crate::config::{RuntimeKeys, WalletRegistry};
+use crate::config::{RiskRuntimeConfig, RuntimeKeys, WalletRegistry};
 use crate::guards::{
     GcraRateLimiter, NegativeTxidCache, SseConnectionTracker, TxidSingleflight,
 };
@@ -23,12 +24,15 @@ pub struct InvoiceBroadcast {
     pub is_terminal: bool,
 }
 
-/// Shared application state (lock-free hot reads via `ArcSwap` for wallets & oracle quotes!).
+/// Shared application state (lock-free hot reads via `ArcSwap` for wallets, oracle quotes & `256 KiB` `ThreatBloom`!).
 #[derive(Debug)]
 pub struct AppState {
     pub pool: PgPool,
     pub wallets: ArcSwap<WalletRegistry>,
     pub oracle: OracleStore,
+    pub threat_bloom: ArcSwap<ThreatBloom>,
+    pub risk_config: RiskRuntimeConfig,
+    pub kyt_credentials: RwLock<Option<KytCredentials>>,
     pub rpc_pools: HashMap<Chain, ChainRpcPool>,
     pub breakers: RwLock<HashMap<Chain, ChainCircuitBreaker>>,
     pub http_client: reqwest::Client,

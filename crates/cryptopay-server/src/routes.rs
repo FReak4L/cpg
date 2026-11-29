@@ -20,12 +20,16 @@ use chrono::{DateTime, Utc};
 use cryptopay_chains::{
     ChainError, EvmInvoiceTarget, build_eip681_uri, build_ton_jetton_deep_link,
     build_ton_native_deep_link, canonicalize_ton_hash, fetch_and_verify_evm_tx,
-    fetch_and_verify_ton_jetton_tx, fetch_and_verify_tron_tx, probe_wrong_evm_network_hint,
-    rank_healthy_rails, validate_evm_tx_hash, validate_tron_tx_hash,
+    fetch_and_verify_ton_jetton_tx, fetch_and_verify_ton_native_tx, fetch_and_verify_tron_tx,
+    probe_wrong_evm_network_hint, rank_healthy_rails, validate_evm_tx_hash, validate_tron_tx_hash,
 };
 use cryptopay_crypto::{
     BridgeHeaders, CustomerMetadataEnvelope, decrypt_record, issue_admin_session,
     verify_admin_session, verify_bridge_request, verify_totp_code_with_step,
+};
+use cryptopay_risk::{
+    AltchaSolution, extract_ascii_domain, sanitize_merchant_text,
+    validate_safe_return_url as risk_validate_return_url, verify_altcha_solution_scoped,
 };
 use cryptopay_types::asset::ALLOWED_RAILS;
 use cryptopay_types::{
@@ -39,6 +43,8 @@ use sha2::{Digest, Sha256};
 use crate::error::ServerError;
 use crate::guards::SseGuard;
 use crate::repo::{self, CreateInvoiceParams, IncomingSettlement, InvoiceRow, PaymentLinkRow};
+use crate::risk_gate::{hash_client_ip, screen_and_settle_transfer, sign_checkout_envelope};
+use crate::routes_v54;
 use crate::state::{AppState, InvoiceBroadcast, render_qr_svg};
 
 /// Hard HTTP request body ceiling (`16 KiB` — prevents RAM exhaustion attacks).
@@ -66,7 +72,10 @@ pub fn build_router(state: Arc<AppState>) -> Router {
         .route("/l/{id}", get(serve_link_html))
         .route("/admin", get(serve_admin_html))
         // Public Checkout & SSE API
+        .route("/v1/pow/challenge", get(routes_v54::get_pow_challenge))
         .route("/v1/checkout/{id}", get(get_checkout_snapshot))
+        .route("/v1/checkout/{id}/prescreen", post(routes_v54::prescreen_checkout_sender))
+        .route("/v1/checkout/{id}/renew", post(routes_v54::renew_checkout_invoice))
         .route("/v1/checkout/{id}/select-rail", post(select_checkout_rail))
         .route("/v1/checkout/{id}/metadata", post(upload_checkout_metadata))
         .route("/v1/checkout/{id}/txid", post(submit_checkout_txid))
@@ -83,8 +92,14 @@ pub fn build_router(state: Arc<AppState>) -> Router {
         .route("/admin/login", post(admin_login))
         .route("/admin/api/overview", get(admin_overview))
         .route("/admin/api/links", post(admin_create_link))
+        .route("/admin/api/links/{id}/revoke", post(routes_v54::admin_revoke_link))
+        .route("/admin/api/quarantine", get(routes_v54::admin_list_quarantine))
+        .route("/admin/api/quarantine/{id}/decision", post(routes_v54::admin_decide_quarantine))
+        .route("/admin/api/sweep-manifest", get(routes_v54::admin_get_sweep_manifest))
+        .route("/admin/api/sweep-manifest/confirm", post(routes_v54::admin_confirm_sweep))
         .route("/admin/api/ledger.csv", get(admin_export_ledger_csv))
         .layer(DefaultBodyLimit::max(MAX_BODY_BYTES))
+        .layer(middleware::from_fn_with_state(state.clone(), routes_v54::host_lock_middleware))
         .layer(middleware::from_fn(security_headers_middleware))
         .with_state(state)
 }
@@ -213,12 +228,21 @@ pub struct CheckoutSnapshotDto {
     pub received_atomic: String,
     pub qr_svg: Option<String>,
     pub visual_checksum: Option<(String, String, String)>,
+    pub visual_checksum_3zone: Option<(String, String, String, String, String)>,
     pub token_contract_tail_6: Option<String>,
     pub wallet_deep_link: Option<String>,
     pub signed_receipt_paseto: Option<String>,
     pub delta_topup_invoice_id: Option<String>,
     pub metadata_x25519_pubkey_hex: String,
     pub return_url: Option<String>,
+    pub airlock_mode: String,
+    pub airlock_status: String,
+    pub risk_score: Option<i16>,
+    pub order_context_title: Option<String>,
+    pub masked_buyer_hint: Option<String>,
+    pub canonical_origin: String,
+    pub server_pubkey_hex: String,
+    pub checkout_sig_hex: Option<String>,
     pub expires_at: DateTime<Utc>,
     pub confirmed_at: Option<DateTime<Utc>>,
     pub available_rails: Vec<AvailableRailDto>,
@@ -364,15 +388,17 @@ async fn submit_checkout_txid(
         }
     };
 
-    // 5. Atomically settle every verified transfer in PostgreSQL 16 + broadcast live SSE!
+    // 5. Run Post-Deposit Clean-Funds AML Risk Gate + Atomic PG16 Settlement + Broadcast live SSE!
     let mut final_row = inv;
     for transfer in &transfers {
-        let outcome = repo::settle_transfer_tx(&state.pool, &state.keys, &invoice_id, transfer).await?;
+        let outcome = screen_and_settle_transfer(&state, &final_row, transfer, Some(ip)).await?;
         final_row = outcome.invoice;
     }
     permit.release().await;
 
-    let is_terminal = final_row.parsed_state()?.is_settled();
+    let final_state = final_row.parsed_state()?;
+    let is_terminal =
+        final_state.is_settled() || final_state == cryptopay_types::InvoiceState::QuarantinedAmlHold;
     let snap = build_checkout_snapshot(&state, final_row).await?;
     broadcast_snapshot(&state, &snap, is_terminal);
     Ok(Json(snap))
@@ -445,8 +471,13 @@ async fn get_public_link(
     let link = repo::get_payment_link(&state.pool, &link_id)
         .await?
         .ok_or(ServerError::NotFound)?;
-    if !link.active {
-        return Err(ServerError::Conflict("payment link is inactive"));
+    let now = Utc::now();
+    if !link.active
+        || link.revoked_at.is_some()
+        || link.expires_at.is_some_and(|e| e <= now)
+        || link.max_uses.is_some_and(|cap| link.paid_uses >= cap)
+    {
+        return Err(ServerError::LinkUnavailable);
     }
     Ok(Json(link))
 }
@@ -454,6 +485,7 @@ async fn get_public_link(
 #[derive(Debug, Deserialize)]
 struct StartLinkRequest {
     usd_cents: Option<u64>,
+    pow: Option<AltchaSolution>,
 }
 
 #[derive(Debug, Serialize)]
@@ -470,11 +502,25 @@ async fn start_link_checkout(
 ) -> Result<(StatusCode, Json<StartLinkResponse>), ServerError> {
     state.public_limiter.check(&format!("lstart:{ip}")).await?;
 
-    let link = repo::consume_payment_link_use(&state.pool, &link_id).await?;
-    let cents_raw = match link.fixed_usd_cents {
-        Some(fixed) => u64::try_from(fixed).map_err(|_| ServerError::BadRequest("invalid fixed link amount"))?,
-        None => payload.usd_cents.ok_or(ServerError::BadRequest("usd_cents required for open link"))?,
-    };
+    // 1. Self-Hosted MIT ALTCHA PoW + Single-Use Replay Nonce Guard (blocks bot link-spam!)
+    if state.risk_config.require_pow_on_links {
+        let sol = payload.pow.as_ref().ok_or(ServerError::PowRequired)?;
+        let challenge_hash = verify_altcha_solution_scoped(
+            &state.risk_config.pow_hmac_secret,
+            sol,
+            Utc::now().timestamp(),
+            Some(&link_id),
+        )?;
+        let fresh = repo::record_persisted_replay_nonce(&state.pool, &format!("pow:{challenge_hash}")).await?;
+        if !fresh {
+            return Err(ServerError::PowRequired);
+        }
+    }
+
+    // 2. Hardened Link Validation (`paid_uses < max_uses`, active-unpaid caps, expiry, kill-switch)
+    let creator_ip_hash = hash_client_ip(&state.keys.server_ed25519_pubkey, ip);
+    let (link, cents_raw) =
+        repo::validate_and_track_link_start(&state.pool, &link_id, payload.usd_cents, &creator_ip_hash).await?;
     let base_usd_cents = UsdCents::new(cents_raw)?;
     let wallets = state.wallets.load();
     let (inv, _) = repo::create_invoice_tx(
@@ -487,6 +533,9 @@ async fn start_link_checkout(
             base_usd_cents,
             initial_rail: None,
             return_url: None,
+            order_context_title: Some(link.title),
+            masked_buyer_hint: None,
+            creator_ip_hash: Some(creator_ip_hash),
         },
     )
     .await?;
@@ -511,6 +560,9 @@ struct BridgeCreateInvoiceRequest {
     chain: Option<Chain>,
     asset: Option<Asset>,
     return_url: Option<String>,
+    order_context_title: Option<String>,
+    masked_buyer_hint: Option<String>,
+    creator_ip: Option<String>,
 }
 
 #[derive(Debug, Serialize)]
@@ -554,9 +606,22 @@ async fn bridge_create_invoice(
     };
 
     let safe_return_url = match payload.return_url {
-        Some(u) => Some(validate_safe_return_url(&u)?),
+        Some(u) => Some(validate_safe_return_url(&state, &u).await?),
         None => None,
     };
+    let safe_order_title = match payload.order_context_title {
+        Some(t) if !t.trim().is_empty() => Some(sanitize_merchant_text(&t, 160)?),
+        _ => None,
+    };
+    let safe_buyer_hint = match payload.masked_buyer_hint {
+        Some(h) if !h.trim().is_empty() => Some(sanitize_merchant_text(&h, 64)?),
+        _ => None,
+    };
+    let creator_ip_hash = payload
+        .creator_ip
+        .as_deref()
+        .and_then(|s| s.trim().parse::<IpAddr>().ok())
+        .map(|ip| hash_client_ip(&state.keys.server_ed25519_pubkey, ip));
 
     let wallets = state.wallets.load();
     let (inv, _) = repo::create_invoice_tx(
@@ -569,6 +634,9 @@ async fn bridge_create_invoice(
             base_usd_cents,
             initial_rail,
             return_url: safe_return_url,
+            order_context_title: safe_order_title,
+            masked_buyer_hint: safe_buyer_hint,
+            creator_ip_hash,
         },
     )
     .await?;
@@ -663,7 +731,13 @@ struct CreateLinkRequest {
     title: String,
     description: Option<String>,
     fixed_usd_cents: Option<i64>,
+    min_usd_cents: Option<i64>,
+    max_usd_cents: Option<i64>,
     max_uses: Option<i32>,
+    max_active_unpaid: Option<i32>,
+    expires_in_secs: Option<i64>,
+    #[serde(default)]
+    require_pre_screen: bool,
 }
 
 async fn bridge_create_link(
@@ -674,21 +748,38 @@ async fn bridge_create_link(
     verify_bridge_auth(&state, &Method::POST, "/v1/links", &body, &headers).await?;
     let payload: CreateLinkRequest = serde_json::from_slice(&body)
         .map_err(|_| ServerError::BadRequest("invalid create link JSON"))?;
-    let title = payload.title.trim();
-    if title.is_empty() || title.len() > 140 {
-        return Err(ServerError::BadRequest("link title must be 1..=140 chars"));
-    }
+    let link = create_sanitized_link(&state, payload).await?;
+    Ok((StatusCode::CREATED, Json(link)))
+}
+
+async fn create_sanitized_link(
+    state: &AppState,
+    payload: CreateLinkRequest,
+) -> Result<PaymentLinkRow, ServerError> {
+    let title = sanitize_merchant_text(&payload.title, 140)?;
+    let desc = match payload.description {
+        Some(d) if !d.trim().is_empty() => Some(sanitize_merchant_text(&d, 400)?),
+        _ => None,
+    };
+    let expires_at = payload
+        .expires_in_secs
+        .filter(|&s| s > 0)
+        .map(|s| Utc::now() + chrono::Duration::seconds(s.min(365 * 86_400)));
     let wallets = state.wallets.load();
-    let link = repo::create_payment_link(
+    repo::create_hardened_payment_link(
         &state.pool,
         &wallets.merchant_id,
-        title,
-        payload.description.as_deref(),
+        &title,
+        desc.as_deref(),
         payload.fixed_usd_cents,
+        payload.min_usd_cents,
+        payload.max_usd_cents,
         payload.max_uses,
+        payload.max_active_unpaid,
+        expires_at,
+        payload.require_pre_screen,
     )
-    .await?;
-    Ok((StatusCode::CREATED, Json(link)))
+    .await
 }
 
 // ============================================================================
@@ -709,10 +800,19 @@ async fn admin_login(
 ) -> Result<Response, ServerError> {
     state.txid_limiter.check(&format!("adm:{ip}")).await?;
 
-    let user = repo::find_admin_user(&state.pool, payload.username.trim())
-        .await?
-        .ok_or(ServerError::Unauthorized)?;
+    let Some(user) = repo::find_admin_user(&state.pool, payload.username.trim()).await? else {
+        // Constant-time Timing-Oracle Defense: ALWAYS run dummy Argon2id work on unknown usernames!
+        let _ = state
+            .argon2_gate
+            .verify_password(&payload.password, &state.risk_config.dummy_argon2_phc)
+            .await;
+        return Err(ServerError::Unauthorized);
+    };
     if !user.totp_enabled {
+        let _ = state
+            .argon2_gate
+            .verify_password(&payload.password, &state.risk_config.dummy_argon2_phc)
+            .await;
         return Err(ServerError::Unauthorized);
     }
 
@@ -778,20 +878,7 @@ async fn admin_create_link(
     Json(payload): Json<CreateLinkRequest>,
 ) -> Result<(StatusCode, Json<PaymentLinkRow>), ServerError> {
     let _username = require_admin_session(&state, &headers)?;
-    let title = payload.title.trim();
-    if title.is_empty() || title.len() > 140 {
-        return Err(ServerError::BadRequest("link title must be 1..=140 chars"));
-    }
-    let wallets = state.wallets.load();
-    let link = repo::create_payment_link(
-        &state.pool,
-        &wallets.merchant_id,
-        title,
-        payload.description.as_deref(),
-        payload.fixed_usd_cents,
-        payload.max_uses,
-    )
-    .await?;
+    let link = create_sanitized_link(&state, payload).await?;
     Ok((StatusCode::CREATED, Json(link)))
 }
 
@@ -860,7 +947,7 @@ async fn verify_bridge_auth(
     Ok(())
 }
 
-fn require_admin_session(state: &AppState, headers: &HeaderMap) -> Result<String, ServerError> {
+pub(crate) fn require_admin_session(state: &AppState, headers: &HeaderMap) -> Result<String, ServerError> {
     let cookie_hdr = headers
         .get(header::COOKIE)
         .and_then(|v| v.to_str().ok())
@@ -876,7 +963,7 @@ fn require_admin_session(state: &AppState, headers: &HeaderMap) -> Result<String
     Err(ServerError::Unauthorized)
 }
 
-async fn build_checkout_snapshot(
+pub(crate) async fn build_checkout_snapshot(
     state: &AppState,
     inv: InvoiceRow,
 ) -> Result<CheckoutSnapshotDto, ServerError> {
@@ -886,7 +973,7 @@ async fn build_checkout_snapshot(
         let breakers = state.breakers.read().await;
         let candidates: Vec<_> = ALLOWED_RAILS
             .iter()
-            .filter(|spec| !wallets.active_addresses_for_chain(spec.rail.chain).is_empty())
+            .filter(|spec| wallets.supports_chain(spec.rail.chain))
             .collect();
         rank_healthy_rails(&candidates, &state.oracle, &breakers, now_unix, MAX_ORACLE_AGE_SECS)
             .into_iter()
@@ -900,12 +987,31 @@ async fn build_checkout_snapshot(
             .collect()
     };
 
-    let (display_amount, qr_svg, visual_checksum, contract_tail, deep_link) =
+    let (display_amount, qr_svg, visual_checksum, visual_checksum_3zone, contract_tail, deep_link) =
         compute_invoice_display_fields(&inv);
     let delta_topup = if inv.status == "underpaid" {
         repo::get_delta_topup_child_id(&state.pool, &inv.id).await?
     } else {
         None
+    };
+
+    let canonical_origin = state.keys.public_base_url.trim_end_matches('/').to_owned();
+    let checkout_sig_hex = match (
+        inv.deposit_address.as_deref(),
+        inv.chain.as_deref(),
+        inv.asset.as_deref(),
+        inv.expected_atomic.as_deref(),
+    ) {
+        (Some(addr), Some(ch), Some(ast), Some(exp)) => Some(sign_checkout_envelope(
+            &state.keys.server_ed25519_seed,
+            &inv.id,
+            &canonical_origin,
+            addr,
+            ch,
+            ast,
+            exp,
+        )),
+        _ => None,
     };
 
     Ok(CheckoutSnapshotDto {
@@ -922,12 +1028,21 @@ async fn build_checkout_snapshot(
         received_atomic: inv.received_atomic,
         qr_svg,
         visual_checksum,
+        visual_checksum_3zone,
         token_contract_tail_6: contract_tail,
         wallet_deep_link: deep_link,
         signed_receipt_paseto: inv.signed_receipt_paseto,
         delta_topup_invoice_id: delta_topup,
         metadata_x25519_pubkey_hex: wallets.metadata_x25519_pubkey_hex.clone(),
         return_url: inv.return_url,
+        airlock_mode: inv.airlock_mode,
+        airlock_status: inv.airlock_status,
+        risk_score: inv.risk_score,
+        order_context_title: inv.order_context_title,
+        masked_buyer_hint: inv.masked_buyer_hint,
+        canonical_origin,
+        server_pubkey_hex: hex::encode(state.keys.server_ed25519_pubkey),
+        checkout_sig_hex,
         expires_at: inv.expires_at,
         confirmed_at: inv.confirmed_at,
         available_rails,
@@ -938,6 +1053,7 @@ type DisplayTuple = (
     Option<String>,
     Option<String>,
     Option<(String, String, String)>,
+    Option<(String, String, String, String, String)>,
     Option<String>,
     Option<String>,
 );
@@ -949,17 +1065,17 @@ fn compute_invoice_display_fields(inv: &InvoiceRow) -> DisplayTuple {
         inv.deposit_address.as_deref(),
         inv.expected_atomic.as_deref(),
     ) else {
-        return (None, None, None, None, None);
+        return (None, None, None, None, None, None);
     };
     let (Ok(chain), Ok(asset), Ok(exp_u128)) = (
         parse_chain_str(chain_s),
         parse_asset_str(asset_s),
         exp_s.parse::<u128>(),
     ) else {
-        return (None, None, None, None, None);
+        return (None, None, None, None, None, None);
     };
     let Ok(spec) = (PaymentRail { chain, asset }).spec() else {
-        return (None, None, None, None, None);
+        return (None, None, None, None, None, None);
     };
     let display_dec: u8 = if asset.is_stablecoin() || asset == Asset::Trx {
         2
@@ -972,29 +1088,30 @@ fn compute_invoice_display_fields(inv: &InvoiceRow) -> DisplayTuple {
     let qr_svg = render_qr_svg(addr_s);
     let contract_tail = spec.contract.map(|c| c.tail_6().to_owned());
 
-    let (visual_chk, deep_link) = if chain.is_evm() {
-        EvmAddress::parse(addr_s).ok().map_or((None, None), |evm| {
-            let chk = CanonicalAddress::Evm(evm).visual_checksum_parts();
+    let (visual_chk, visual_chk_3z, deep_link) = if chain.is_evm() {
+        EvmAddress::parse(addr_s).ok().map_or((None, None, None), |evm| {
+            let ca = CanonicalAddress::Evm(evm);
             let dl = build_eip681_uri(chain, asset, evm, AtomicAmount(exp_u128)).ok();
-            (Some(chk), dl)
+            (Some(ca.visual_checksum_parts()), Some(ca.visual_checksum_3zone()), dl)
         })
     } else if chain == Chain::Tron {
-        TronAddress::parse_base58(addr_s).ok().map_or((None, None), |tron_a| {
-            (Some(CanonicalAddress::Tron(tron_a).visual_checksum_parts()), None)
+        TronAddress::parse_base58(addr_s).ok().map_or((None, None, None), |tron_a| {
+            let ca = CanonicalAddress::Tron(tron_a);
+            (Some(ca.visual_checksum_parts()), Some(ca.visual_checksum_3zone()), None)
         })
     } else {
-        TonAddress::parse(addr_s).ok().map_or((None, None), |ton_a| {
-            let chk = CanonicalAddress::Ton(ton_a).visual_checksum_parts();
+        TonAddress::parse(addr_s).ok().map_or((None, None, None), |ton_a| {
+            let ca = CanonicalAddress::Ton(ton_a);
             let dl = if asset == Asset::Usdt {
                 build_ton_jetton_deep_link(ton_a, AtomicAmount(exp_u128), inv.ton_memo.as_deref()).ok()
             } else {
                 Some(build_ton_native_deep_link(ton_a, AtomicAmount(exp_u128), inv.ton_memo.as_deref()))
             };
-            (Some(chk), dl)
+            (Some(ca.visual_checksum_parts()), Some(ca.visual_checksum_3zone()), dl)
         })
     };
 
-    (Some(display_amount), Some(qr_svg), visual_chk, contract_tail, deep_link)
+    (Some(display_amount), Some(qr_svg), visual_chk, visual_chk_3z, contract_tail, deep_link)
 }
 
 async fn verify_tx_on_quorum(
@@ -1120,9 +1237,6 @@ async fn verify_ton_quorum(
     canonical_hash: &str,
     created_unix: u64,
 ) -> Result<Vec<IncomingSettlement>, ServerError> {
-    if asset != Asset::Usdt {
-        return Err(ServerError::BadRequest("manual TXID check on TON currently requires USDT Jetton"));
-    }
     let recipient = TonAddress::parse(deposit_addr)?;
     let toncenter_ep = pool
         .providers
@@ -1136,15 +1250,29 @@ async fn verify_ton_quorum(
         .find(|p| p.name.contains("tonapi"))
         .or_else(|| pool.providers.get(1))
         .ok_or(ServerError::Overloaded("missing tonapi endpoint"))?;
-    let quorum = fetch_and_verify_ton_jetton_tx(
-        &state.http_client,
-        &toncenter_ep.url,
-        &tonapi_ep.url,
-        canonical_hash,
-        recipient,
-        created_unix,
-    )
-    .await?;
+    let quorum = if asset == Asset::Usdt {
+        fetch_and_verify_ton_jetton_tx(
+            &state.http_client,
+            &toncenter_ep.url,
+            &tonapi_ep.url,
+            canonical_hash,
+            recipient,
+            created_unix,
+        )
+        .await?
+    } else if asset == Asset::Ton {
+        fetch_and_verify_ton_native_tx(
+            &state.http_client,
+            &toncenter_ep.url,
+            &tonapi_ep.url,
+            canonical_hash,
+            recipient,
+            created_unix,
+        )
+        .await?
+    } else {
+        return Err(ServerError::BadRequest("unsupported asset on TON"));
+    };
     let t = quorum.value;
     Ok(vec![IncomingSettlement {
         chain: Chain::Ton,
@@ -1168,7 +1296,7 @@ async fn verify_ton_quorum(
     }])
 }
 
-fn broadcast_snapshot(state: &AppState, snap: &CheckoutSnapshotDto, is_terminal: bool) {
+pub(crate) fn broadcast_snapshot(state: &AppState, snap: &CheckoutSnapshotDto, is_terminal: bool) {
     if let Ok(payload_json) = serde_json::to_string(snap) {
         let _ = state.sse_tx.send(InvoiceBroadcast {
             invoice_id: snap.id.clone(),
@@ -1195,33 +1323,38 @@ fn canonicalize_tx_hash(chain: Chain, raw: &str) -> Result<String, ServerError> 
     }
 }
 
-fn parse_chain_str(s: &str) -> Result<Chain, ServerError> {
+pub(crate) fn parse_chain_str(s: &str) -> Result<Chain, ServerError> {
     serde_json::from_str(&format!("\"{s}\"")).map_err(|_| ServerError::BadRequest("invalid chain"))
 }
 
-fn parse_asset_str(s: &str) -> Result<Asset, ServerError> {
+pub(crate) fn parse_asset_str(s: &str) -> Result<Asset, ServerError> {
     serde_json::from_str(&format!("\"{s}\"")).map_err(|_| ServerError::BadRequest("invalid asset"))
 }
 
-fn validate_safe_return_url(raw: &str) -> Result<String, ServerError> {
+async fn validate_safe_return_url(state: &AppState, raw: &str) -> Result<String, ServerError> {
     let trimmed = raw.trim();
     if trimmed.is_empty() || trimmed.len() > 512 {
         return Err(ServerError::BadRequest("invalid return_url length"));
     }
     let parsed = url::Url::parse(trimmed).map_err(|_| ServerError::BadRequest("invalid return_url"))?;
-    let host = parsed.host_str().unwrap_or_default().to_ascii_lowercase();
-    let ok = match parsed.scheme() {
-        "https" => !host.is_empty(),
-        "http" => host == "127.0.0.1" || host == "localhost" || host == "[::1]",
-        _ => false,
+    let is_local_http = parsed.scheme() == "http"
+        && matches!(parsed.host_str().unwrap_or_default(), "127.0.0.1" | "localhost" | "[::1]")
+        && parsed.username().is_empty()
+        && parsed.password().is_none();
+
+    let domain = if is_local_http {
+        extract_ascii_domain(trimmed)?
+    } else {
+        risk_validate_return_url(trimmed)?
     };
-    if !ok {
-        return Err(ServerError::BadRequest("return_url must use https:// (or localhost http://)"));
+    if repo::is_threat_domain(&state.pool, &domain).await? {
+        return Err(ServerError::BadRequest("return_url domain blocked by threat intelligence"));
     }
     Ok(parsed.into())
 }
 
-struct ClientIp(IpAddr);
+#[derive(Debug, Clone, Copy)]
+pub struct ClientIp(pub IpAddr);
 
 impl<S: Send + Sync> FromRequestParts<S> for ClientIp {
     type Rejection = Infallible;
@@ -1243,6 +1376,6 @@ fn compute_accsell_outcome(inv: &InvoiceRow) -> Result<AccsellGatewayOutcome, Se
     Ok(inv.parsed_state()?.to_accsell_outcome(now_unix_u64(), grace_unix))
 }
 
-fn now_unix_u64() -> u64 {
+pub(crate) fn now_unix_u64() -> u64 {
     u64::try_from(Utc::now().timestamp().max(0)).unwrap_or(0)
 }

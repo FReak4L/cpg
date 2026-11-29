@@ -16,6 +16,7 @@ base64.workspace = true
 chrono.workspace = true
 cryptopay-chains = { path = "../cryptopay-chains" }
 cryptopay-crypto = { path = "../cryptopay-crypto" }
+cryptopay-risk = { path = "../cryptopay-risk" }
 cryptopay-types = { path = "../cryptopay-types" }
 ed25519-dalek.workspace = true
 futures-util.workspace = true

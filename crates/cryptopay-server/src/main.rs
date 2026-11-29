@@ -12,12 +12,16 @@ use cryptopay_chains::{
     fetch_ton_dual_dex_price_usd_micros,
 };
 use cryptopay_crypto::{Argon2Gate, NonceReplayCache, SplitMasterKek};
+use cryptopay_risk::ThreatBloom;
 use cryptopay_server::guards::{
     GcraRateLimiter, NegativeTxidCache, SseConnectionTracker, TxidSingleflight,
 };
-use cryptopay_server::{AppState, RuntimeKeys, WalletRegistry, build_router, outbox, repo};
+use cryptopay_server::{
+    AppState, RiskRuntimeConfig, RuntimeKeys, WalletRegistry, build_router, outbox, repo, watcher,
+};
 use cryptopay_types::{Asset, Chain};
 use ed25519_dalek::SigningKey;
+use sha2::{Digest, Sha256};
 use sqlx::postgres::PgPoolOptions;
 use tokio::sync::{Mutex, RwLock, broadcast};
 use zeroize::Zeroizing;
@@ -66,16 +70,31 @@ async fn async_main() -> Result<(), Box<dyn std::error::Error>> {
     }
 
     let http_client = build_safe_http_client(Duration::from_secs(6))?;
+    let argon2_gate = Argon2Gate::new();
+    let dummy_argon2_phc = argon2_gate
+        .hash_password("cryptopay_constant_time_dummy_guard_v54")
+        .await?;
+    let allowed_hosts: Vec<String> = std::env::var("CRYPTOPAY_ALLOWED_HOSTS")
+        .ok()
+        .map(|s| s.split(',').map(|x| x.trim().to_owned()).filter(|x| !x.is_empty()).collect())
+        .unwrap_or_default();
+    let pow_hmac_secret = load_or_derive_pow_secret(&keys.server_ed25519_seed);
+    let risk_config = RiskRuntimeConfig::production_default(allowed_hosts, pow_hmac_secret, dummy_argon2_phc);
+    let initial_bloom = repo::rebuild_bloom_from_pg(&pool).await.unwrap_or_else(|_| ThreatBloom::new());
+
     let (sse_tx, _) = broadcast::channel(128);
     let state = Arc::new(AppState {
         pool,
         wallets: ArcSwap::from_pointee(wallets),
         oracle: OracleStore::new(),
+        threat_bloom: ArcSwap::from_pointee(initial_bloom),
+        risk_config,
+        kyt_credentials: RwLock::new(None),
         rpc_pools,
         breakers: RwLock::new(breakers),
         http_client,
         keys,
-        argon2_gate: Argon2Gate::new(),
+        argon2_gate,
         public_limiter: GcraRateLimiter::new(120, 30),
         txid_limiter: GcraRateLimiter::new(20, 5),
         negative_txid_cache: NegativeTxidCache::new(),
@@ -97,6 +116,16 @@ async fn async_main() -> Result<(), Box<dyn std::error::Error>> {
     Ok(())
 }
 
+fn load_or_derive_pow_secret(server_seed: &[u8; 32]) -> Zeroizing<[u8; 32]> {
+    if let Ok(arr) = decode_hex_32("CRYPTOPAY_POW_HMAC_SECRET_HEX") {
+        return Zeroizing::new(arr);
+    }
+    let mut h = Sha256::new();
+    h.update(b"cryptopay:pow_hmac_secret:v1:");
+    h.update(server_seed);
+    Zeroizing::new(h.finalize().into())
+}
+
 fn spawn_background_loops(state: Arc<AppState>) {
     // 1. Decentralized Zero-CEX Oracle Refresh Loop (every 45s)
     let oracle_state = state.clone();
@@ -108,18 +137,55 @@ fn spawn_background_loops(state: Arc<AppState>) {
         }
     });
 
-    // 2. Transactional Ed25519 Webhook Outbox Worker (every 5s)
-    let outbox_state = state;
+    // 2. Transactional Ed25519 Webhook Outbox Worker with Threat-Domain Egress Guard (every 5s)
+    let outbox_state = state.clone();
     tokio::spawn(async move {
         loop {
-            let _ = outbox::process_due_webhooks(
+            let _ = outbox::process_due_webhooks_guarded(
                 &outbox_state.pool,
                 &outbox_state.http_client,
                 &outbox_state.keys.server_ed25519_seed,
                 16,
+                Some(&outbox_state.threat_bloom),
             )
             .await;
             tokio::time::sleep(Duration::from_secs(5)).await;
+        }
+    });
+
+    // 3. Stale Invoice Expiry Sweeper (every 15s — frees active unique-amount slots immediately!)
+    let exp_state = state.clone();
+    tokio::spawn(async move {
+        loop {
+            let _ = watcher::run_expiry_sweeper_once(&exp_state).await;
+            tokio::time::sleep(Duration::from_secs(15)).await;
+        }
+    });
+
+    // 4. Demand-Only On-Chain Poller (every 12s — 0 RPC calls when idle!)
+    let poll_state = state.clone();
+    tokio::spawn(async move {
+        loop {
+            let _ = watcher::run_demand_poller_once(&poll_state).await;
+            tokio::time::sleep(Duration::from_secs(12)).await;
+        }
+    });
+
+    // 5. Post-Confirmation High-Value Reorg Monitor (every 60s for >= $500 confirmed < 15m!)
+    let reorg_state = state.clone();
+    tokio::spawn(async move {
+        loop {
+            let _ = watcher::run_reorg_monitor_once(&reorg_state).await;
+            tokio::time::sleep(Duration::from_secs(60)).await;
+        }
+    });
+
+    // 6. Permissive Threat-Intel Feed Syncer (every 6h — streaming 5 MiB cap + 256 KiB Bloom swap!)
+    let feed_state = state;
+    tokio::spawn(async move {
+        loop {
+            let _ = watcher::run_threat_feed_sync_once(&feed_state).await;
+            tokio::time::sleep(Duration::from_hours(6)).await;
         }
     });
 }
