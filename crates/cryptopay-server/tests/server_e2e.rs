@@ -524,9 +524,9 @@ async fn test_2_post_v1_invoices_p99_under_15ms_idempotency_and_replay_guard() {
     assert_eq!(saw_evm_1, 20, "first 20 $10.00 slots fill primary cold address");
     assert_eq!(saw_evm_2, 5, "invoices 21..=25 must auto-overflow cleanly to secondary cold address");
 
-    // 2. Measure 40 live Ed25519-signed POST /v1/invoices requests (P99 < 15ms gate!)
-    let mut latencies_us: Vec<u128> = Vec::with_capacity(40);
-    for i in 0..40_u64 {
+    // 2. Measure 100 live Ed25519-signed POST /v1/invoices requests (true P99 = sorted[98] < 15ms gate!)
+    let mut latencies_us: Vec<u128> = Vec::with_capacity(100);
+    for i in 0..100_u64 {
         let body = json!({
             "external_order_id": format!("bench_{i}_{}", generate_opaque_id("b").unwrap()),
             "usd_cents": 5000 + i * 250,
@@ -540,12 +540,12 @@ async fn test_2_post_v1_invoices_p99_under_15ms_idempotency_and_replay_guard() {
         latencies_us.push(elapsed_us);
     }
     latencies_us.sort_unstable();
-    let p50_us = latencies_us[latencies_us.len() / 2];
-    let p95_us = latencies_us[(latencies_us.len() * 95) / 100];
-    let p99_us = latencies_us[(latencies_us.len() * 99) / 100];
-    let max_us = *latencies_us.last().unwrap_or(&0);
+    let p50_us = latencies_us[50];
+    let p95_us = latencies_us[94];
+    let p99_us = latencies_us[98];
+    let max_us = latencies_us[99];
     println!(
-        "BENCH_POST_V1_INVOICES: n=40 p50_us={p50_us} p95_us={p95_us} p99_us={p99_us} max_us={max_us}"
+        "BENCH_POST_V1_INVOICES: n=100 p50_us={p50_us} p95_us={p95_us} p99_us={p99_us} max_us={max_us}"
     );
     assert!(
         p99_us < 15_000,
