@@ -1,0 +1,47 @@
+<!doctype html>
+<html lang="fa" dir="rtl">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<meta name="robots" content="noindex,nofollow">
+<title>لینک پرداخت | CryptoPay</title>
+<style>
+:root{--bg:#0b1020;--card:#12192e;--muted:#94a3b8;--txt:#f1f5f9;--pri:#22c55e;--bd:#233052}
+*{box-sizing:border-box}body{margin:0;font-family:system-ui,sans-serif;background:var(--bg);color:var(--txt);padding:20px}
+.card{max-width:420px;margin:24px auto;background:var(--card);border:1px solid var(--bd);border-radius:16px;padding:20px}
+h1{font-size:19px;margin:0 0 8px}p{color:var(--muted);font-size:13px;margin:0 0 14px}
+label{display:block;font-size:12px;color:var(--muted);margin:10px 0 4px}
+input{width:100%;padding:11px;border-radius:10px;border:1px solid var(--bd);background:#0f172a;color:var(--txt);font-size:14px}
+button{width:100%;margin-top:16px;padding:12px;border:0;border-radius:10px;background:var(--pri);color:#052e16;font-weight:800;font-size:15px;cursor:pointer}
+.err{color:#fca5a5;font-size:12px;margin-top:10px}
+</style>
+</head>
+<body>
+<div class="card">
+  <h1 id="title">در حال بارگذاری...</h1>
+  <p id="desc"></p>
+  <div id="amtWrap"><label>مبلغ (دلار USD)</label><input id="usd" type="number" min="1" step="0.01" placeholder="10.00"></div>
+  <button id="go" type="button">ادامه به صفحه پرداخت</button>
+  <div class="err" id="err"></div>
+</div>
+<script>
+(function(){
+const ID=location.pathname.split('/').pop();
+let L=null;
+fetch('/v1/links/'+encodeURIComponent(ID)).then(r=>r.json()).then(d=>{
+ L=d;document.getElementById('title').textContent=d.title||'Payment Link';
+ document.getElementById('desc').textContent=d.description||'';
+ if(d.fixed_usd_cents){document.getElementById('usd').value=(d.fixed_usd_cents/100).toFixed(2);document.getElementById('usd').readOnly=true;}
+});
+document.getElementById('go').onclick=async()=>{
+ const v=Math.round(Number(document.getElementById('usd').value)*100);
+ if(!Number.isFinite(v)||v<100){document.getElementById('err').textContent='مبلغ باید حداقل ۱ دلار باشد.';return;}
+ const r=await fetch('/v1/links/'+encodeURIComponent(ID)+'/start',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({usd_cents:v})});
+ const j=await r.json();
+ if(r.ok&&j.checkout_url)location.href=j.checkout_url;
+ else document.getElementById('err').textContent=j.message_fa||'خطا در ایجاد فاکتور';
+};
+})();
+</script>
+</body>
+</html>
