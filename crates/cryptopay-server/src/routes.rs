@@ -1,0 +1,1248 @@
+use std::convert::Infallible;
+use std::fmt::Write as _;
+use std::net::{IpAddr, Ipv4Addr, SocketAddr};
+use std::sync::Arc;
+use std::time::Duration;
+
+use axum::body::Bytes;
+use axum::extract::{ConnectInfo, DefaultBodyLimit, FromRequestParts, Path, Request, State};
+use axum::http::header::{self, HeaderMap, HeaderName, HeaderValue};
+use axum::http::request::Parts;
+use axum::http::{Method, StatusCode};
+use axum::middleware::{self, Next};
+use axum::response::sse::{Event, KeepAlive, Sse};
+use axum::response::{Html, IntoResponse, Response};
+use axum::routing::{get, post};
+use axum::{Json, Router};
+use base64::Engine as _;
+use base64::engine::general_purpose::STANDARD as B64_STD;
+use chrono::{DateTime, Utc};
+use cryptopay_chains::{
+    ChainError, EvmInvoiceTarget, build_eip681_uri, build_ton_jetton_deep_link,
+    build_ton_native_deep_link, canonicalize_ton_hash, fetch_and_verify_evm_tx,
+    fetch_and_verify_ton_jetton_tx, fetch_and_verify_tron_tx, probe_wrong_evm_network_hint,
+    rank_healthy_rails, validate_evm_tx_hash, validate_tron_tx_hash,
+};
+use cryptopay_crypto::{
+    BridgeHeaders, CustomerMetadataEnvelope, decrypt_record, issue_admin_session,
+    verify_admin_session, verify_bridge_request, verify_totp_code_with_step,
+};
+use cryptopay_types::asset::ALLOWED_RAILS;
+use cryptopay_types::{
+    AccsellGatewayOutcome, Asset, AtomicAmount, CanonicalAddress, Chain, EvmAddress, PaymentRail,
+    TonAddress, TronAddress, UsdCents, format_atomic, rials_to_usd_cents_ceil,
+};
+use futures_util::stream::{self, Stream};
+use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
+
+use crate::error::ServerError;
+use crate::guards::SseGuard;
+use crate::repo::{self, CreateInvoiceParams, IncomingSettlement, InvoiceRow, PaymentLinkRow};
+use crate::state::{AppState, InvoiceBroadcast, render_qr_svg};
+
+/// Hard HTTP request body ceiling (`16 KiB` — prevents RAM exhaustion attacks).
+pub const MAX_BODY_BYTES: usize = 16 * 1024;
+/// Maximum allowed oracle quote age before new checkouts fail closed (`180s`).
+pub const MAX_ORACLE_AGE_SECS: u64 = 180;
+/// Admin session cookie lifetime (`1 hour`).
+pub const ADMIN_SESSION_TTL_SECS: u64 = 3_600;
+/// Embedded zero-CDN Persian/English Checkout SPA HTML.
+pub const CHECKOUT_HTML: &str = include_str!("../webui/checkout.html");
+/// Embedded zero-CDN Shareable Payment Link SPA HTML.
+pub const LINK_HTML: &str = include_str!("../webui/link.html");
+/// Embedded zero-CDN Argon2id + TOTP 2FA Admin Console SPA HTML.
+pub const ADMIN_HTML: &str = include_str!("../webui/admin.html");
+
+/// Builds the complete hardened Axum router (public checkout, SSE, shareable links,
+/// Ed25519-signed `Accsell` bridge API, and Argon2id + TOTP 2FA admin console).
+pub fn build_router(state: Arc<AppState>) -> Router {
+    Router::new()
+        // Operational endpoints
+        .route("/healthz", get(healthz))
+        .route("/metrics", get(metrics))
+        // Embedded zero-CDN WebUI pages
+        .route("/pay/{id}", get(serve_checkout_html))
+        .route("/l/{id}", get(serve_link_html))
+        .route("/admin", get(serve_admin_html))
+        // Public Checkout & SSE API
+        .route("/v1/checkout/{id}", get(get_checkout_snapshot))
+        .route("/v1/checkout/{id}/select-rail", post(select_checkout_rail))
+        .route("/v1/checkout/{id}/metadata", post(upload_checkout_metadata))
+        .route("/v1/checkout/{id}/txid", post(submit_checkout_txid))
+        .route("/v1/sse/{id}", get(stream_invoice_sse))
+        // Public Shareable Payment Links API
+        .route("/v1/links/{id}", get(get_public_link))
+        .route("/v1/links/{id}/start", post(start_link_checkout))
+        // Ed25519-Signed Accsell Bridge API
+        .route("/v1/invoices", post(bridge_create_invoice))
+        .route("/v1/invoices/recover", get(bridge_recover_invoices))
+        .route("/v1/invoices/{id}/status", get(bridge_invoice_status))
+        .route("/v1/links", post(bridge_create_link))
+        // Standalone Admin Console API (Argon2id + RFC 6238 TOTP 2FA + PASETO v4 HttpOnly Cookie)
+        .route("/admin/login", post(admin_login))
+        .route("/admin/api/overview", get(admin_overview))
+        .route("/admin/api/links", post(admin_create_link))
+        .route("/admin/api/ledger.csv", get(admin_export_ledger_csv))
+        .layer(DefaultBodyLimit::max(MAX_BODY_BYTES))
+        .layer(middleware::from_fn(security_headers_middleware))
+        .with_state(state)
+}
+
+async fn security_headers_middleware(request: Request, next: Next) -> Response {
+    let mut response = next.run(request).await;
+    let headers = response.headers_mut();
+
+    if !headers.contains_key(header::CONTENT_SECURITY_POLICY) {
+        headers.insert(
+            header::CONTENT_SECURITY_POLICY,
+            HeaderValue::from_static("default-src 'none'; frame-ancestors 'none'; base-uri 'none'"),
+        );
+    }
+    headers.insert(header::X_CONTENT_TYPE_OPTIONS, HeaderValue::from_static("nosniff"));
+    headers.insert(header::REFERRER_POLICY, HeaderValue::from_static("no-referrer"));
+    headers.insert(header::X_FRAME_OPTIONS, HeaderValue::from_static("DENY"));
+    headers.insert(
+        HeaderName::from_static("x-robots-tag"),
+        HeaderValue::from_static("noindex, nofollow"),
+    );
+    headers.insert(
+        HeaderName::from_static("permissions-policy"),
+        HeaderValue::from_static("camera=(), microphone=(), geolocation=(), payment=()"),
+    );
+    if !headers.contains_key(header::CACHE_CONTROL) {
+        headers.insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
+    }
+    response
+}
+
+fn sha256_csp_tag(html: &str, open_tag: &str, close_tag: &str) -> Option<String> {
+    let start = html.find(open_tag)? + open_tag.len();
+    let end = html[start..].find(close_tag)? + start;
+    let digest = Sha256::digest(&html.as_bytes()[start..end]);
+    Some(format!("'sha256-{}'", B64_STD.encode(digest)))
+}
+
+fn html_with_strict_csp(html: &'static str) -> Response {
+    let script_src = sha256_csp_tag(html, "<script>", "</script>").unwrap_or_else(|| "'none'".to_owned());
+    let style_src = sha256_csp_tag(html, "<style>", "</style>").unwrap_or_else(|| "'none'".to_owned());
+    let csp = format!(
+        "default-src 'none'; script-src {script_src}; style-src {style_src}; img-src 'self' data:; connect-src 'self'; font-src 'none'; object-src 'none'; frame-ancestors 'none'; base-uri 'none'; form-action 'self'"
+    );
+    let mut resp = Html(html).into_response();
+    if let Ok(hv) = HeaderValue::from_str(&csp) {
+        resp.headers_mut().insert(header::CONTENT_SECURITY_POLICY, hv);
+    }
+    resp
+}
+
+async fn serve_checkout_html() -> Response {
+    html_with_strict_csp(CHECKOUT_HTML)
+}
+
+async fn serve_link_html() -> Response {
+    html_with_strict_csp(LINK_HTML)
+}
+
+async fn serve_admin_html() -> Response {
+    html_with_strict_csp(ADMIN_HTML)
+}
+
+async fn healthz(State(state): State<Arc<AppState>>) -> Result<Json<serde_json::Value>, ServerError> {
+    let db_ok: i32 = sqlx::query_scalar("SELECT 1").fetch_one(&state.pool).await?;
+    let oracle_snap = state.oracle.snapshot();
+    Ok(Json(serde_json::json!({
+        "status": "ok",
+        "db": db_ok == 1,
+        "oracle_assets": oracle_snap.quotes.len(),
+        "sse_connections": state.sse_tracker.global_open(),
+    })))
+}
+
+async fn metrics(State(state): State<Arc<AppState>>) -> Response {
+    let now_unix = now_unix_u64();
+    let oracle_snap = state.oracle.snapshot();
+    let breakers = state.breakers.read().await;
+    let mut body = String::with_capacity(512);
+    body.push_str("# TYPE cryptopay_sse_open_connections gauge\n");
+    let _ = writeln!(body, "cryptopay_sse_open_connections {}", state.sse_tracker.global_open());
+    body.push_str("# TYPE cryptopay_oracle_assets_loaded gauge\n");
+    let _ = writeln!(body, "cryptopay_oracle_assets_loaded {}", oracle_snap.quotes.len());
+    body.push_str("# TYPE cryptopay_chain_healthy_rpcs gauge\n");
+    for (chain, cb) in breakers.iter() {
+        let _ = writeln!(
+            body,
+            "cryptopay_chain_healthy_rpcs{{chain=\"{}\"}} {}",
+            chain.as_str(),
+            cb.healthy_provider_count(now_unix)
+        );
+    }
+    (
+        StatusCode::OK,
+        [(header::CONTENT_TYPE, "text/plain; version=0.0.4; charset=utf-8")],
+        body,
+    )
+        .into_response()
+}
+
+// ============================================================================
+// Public Checkout & Real-Time SSE Endpoints
+// ============================================================================
+
+#[derive(Debug, Clone, Serialize)]
+pub struct AvailableRailDto {
+    pub chain: &'static str,
+    pub asset: &'static str,
+    pub typical_eta_secs: u16,
+    pub best_rpc_latency_ms: u64,
+    pub recommended: bool,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct CheckoutSnapshotDto {
+    pub id: String,
+    pub status: String,
+    pub base_usd_cents: i64,
+    pub quoted_usd_cents: i64,
+    pub chain: Option<String>,
+    pub asset: Option<String>,
+    pub deposit_address: Option<String>,
+    pub ton_memo: Option<String>,
+    pub display_amount: Option<String>,
+    pub expected_atomic: Option<String>,
+    pub received_atomic: String,
+    pub qr_svg: Option<String>,
+    pub visual_checksum: Option<(String, String, String)>,
+    pub token_contract_tail_6: Option<String>,
+    pub wallet_deep_link: Option<String>,
+    pub signed_receipt_paseto: Option<String>,
+    pub delta_topup_invoice_id: Option<String>,
+    pub metadata_x25519_pubkey_hex: String,
+    pub return_url: Option<String>,
+    pub expires_at: DateTime<Utc>,
+    pub confirmed_at: Option<DateTime<Utc>>,
+    pub available_rails: Vec<AvailableRailDto>,
+}
+
+async fn get_checkout_snapshot(
+    State(state): State<Arc<AppState>>,
+    ClientIp(ip): ClientIp,
+    Path(invoice_id): Path<String>,
+) -> Result<Json<CheckoutSnapshotDto>, ServerError> {
+    state.public_limiter.check(&format!("chk:{ip}")).await?;
+    let inv = repo::get_invoice_by_id(&state.pool, &invoice_id)
+        .await?
+        .ok_or(ServerError::NotFound)?;
+    let snap = build_checkout_snapshot(&state, inv).await?;
+    Ok(Json(snap))
+}
+
+#[derive(Debug, Deserialize)]
+struct SelectRailRequest {
+    chain: Chain,
+    asset: Asset,
+}
+
+async fn select_checkout_rail(
+    State(state): State<Arc<AppState>>,
+    ClientIp(ip): ClientIp,
+    Path(invoice_id): Path<String>,
+    Json(payload): Json<SelectRailRequest>,
+) -> Result<Json<CheckoutSnapshotDto>, ServerError> {
+    state.public_limiter.check(&format!("rail:{ip}")).await?;
+
+    let rail = PaymentRail { chain: payload.chain, asset: payload.asset };
+    let _ = rail.spec()?;
+    let now_unix = now_unix_u64();
+    {
+        let breakers = state.breakers.read().await;
+        if let Some(cb) = breakers.get(&rail.chain) {
+            cb.ensure_quorum_available(now_unix)?;
+        }
+    }
+    let price_micros = state.oracle.get_fresh_price(rail.asset, now_unix, MAX_ORACLE_AGE_SECS)?;
+    let wallets = state.wallets.load();
+    let (updated, _) = repo::select_rail_tx(&state.pool, &wallets, &invoice_id, rail, price_micros).await?;
+    let snap = build_checkout_snapshot(&state, updated).await?;
+    broadcast_snapshot(&state, &snap, false);
+    Ok(Json(snap))
+}
+
+async fn upload_checkout_metadata(
+    State(state): State<Arc<AppState>>,
+    ClientIp(ip): ClientIp,
+    Path(invoice_id): Path<String>,
+    Json(envelope): Json<CustomerMetadataEnvelope>,
+) -> Result<StatusCode, ServerError> {
+    state.public_limiter.check(&format!("meta:{ip}")).await?;
+    if envelope.version != 1
+        || envelope.ephemeral_pubkey_hex.len() != 64
+        || envelope.nonce_hex.len() != 24
+        || envelope.ciphertext_hex.len() > 8_192
+    {
+        return Err(ServerError::BadRequest("invalid E2E customer metadata envelope"));
+    }
+    repo::save_customer_metadata(&state.pool, &invoice_id, &envelope).await?;
+    Ok(StatusCode::NO_CONTENT)
+}
+
+#[derive(Debug, Deserialize)]
+struct SubmitTxidRequest {
+    tx_hash: String,
+}
+
+async fn submit_checkout_txid(
+    State(state): State<Arc<AppState>>,
+    ClientIp(ip): ClientIp,
+    Path(invoice_id): Path<String>,
+    Json(payload): Json<SubmitTxidRequest>,
+) -> Result<Json<CheckoutSnapshotDto>, ServerError> {
+    state.txid_limiter.check(&format!("txid:{ip}")).await?;
+
+    let inv = repo::get_invoice_by_id(&state.pool, &invoice_id)
+        .await?
+        .ok_or(ServerError::NotFound)?;
+    let (chain, asset, deposit_addr) = extract_invoice_rail(&inv)?;
+
+    // 1. Pre-RPC syntax validation (stops random junk before touching cache or RPCs!)
+    let canonical_hash = canonicalize_tx_hash(chain, &payload.tx_hash)?;
+    let cache_key = format!("{}:{canonical_hash}", chain.as_str());
+    let now_unix = now_unix_u64();
+
+    // 2. Bounded 60s Negative TXID Cache (0 RPC calls on repeated unfound TXID!)
+    if state.negative_txid_cache.is_cached_negative(&cache_key, now_unix).await {
+        return Err(ServerError::Chain(ChainError::TxNotFound));
+    }
+
+    // 3. Singleflight Coalescer (10 simultaneous taps -> 1 single 2-of-N Quorum check!)
+    let permit = match state.txid_singleflight.acquire_or_wait(&cache_key).await {
+        Ok(leader) => leader,
+        Err(mut done_rx) => {
+            let _ = tokio::time::timeout(
+                Duration::from_secs(12),
+                done_rx.wait_for(|&done| done),
+            )
+            .await;
+            let reloaded = repo::get_invoice_by_id(&state.pool, &invoice_id)
+                .await?
+                .ok_or(ServerError::NotFound)?;
+            if reloaded.parsed_state()?.is_settled() || reloaded.status == "underpaid" {
+                return Ok(Json(build_checkout_snapshot(&state, reloaded).await?));
+            }
+            return Err(ServerError::Chain(ChainError::TxNotFound));
+        }
+    };
+
+    // 4. Execute live 2-of-N Quorum verification on the selected chain
+    let verify_result = verify_tx_on_quorum(&state, &inv, chain, asset, &deposit_addr, &canonical_hash).await;
+    let transfers = match verify_result {
+        Ok(list) => list,
+        Err(err) => {
+            let not_found_like = matches!(
+                err,
+                ServerError::Chain(
+                    ChainError::TxNotFound | ChainError::QuorumNotReached { agreed: 0, .. }
+                )
+            );
+            if not_found_like {
+                state.negative_txid_cache.record_not_found(&cache_key, now_unix).await;
+                if chain.is_evm()
+                    && let Some(other) = probe_wrong_evm_network_hint(
+                        &state.http_client,
+                        &state.rpc_pools,
+                        chain,
+                        &canonical_hash,
+                    )
+                    .await
+                {
+                    permit.release().await;
+                    return Err(ServerError::WrongChainDetected(other.as_str()));
+                }
+            }
+            permit.release().await;
+            return Err(err);
+        }
+    };
+
+    // 5. Atomically settle every verified transfer in PostgreSQL 16 + broadcast live SSE!
+    let mut final_row = inv;
+    for transfer in &transfers {
+        let outcome = repo::settle_transfer_tx(&state.pool, &state.keys, &invoice_id, transfer).await?;
+        final_row = outcome.invoice;
+    }
+    permit.release().await;
+
+    let is_terminal = final_row.parsed_state()?.is_settled();
+    let snap = build_checkout_snapshot(&state, final_row).await?;
+    broadcast_snapshot(&state, &snap, is_terminal);
+    Ok(Json(snap))
+}
+
+struct SseLoopState {
+    _guard: SseGuard,
+    invoice_id: String,
+    rx: tokio::sync::broadcast::Receiver<InvoiceBroadcast>,
+    initial_payload: Option<String>,
+    done: bool,
+}
+
+async fn stream_invoice_sse(
+    State(state): State<Arc<AppState>>,
+    ClientIp(ip): ClientIp,
+    Path(invoice_id): Path<String>,
+) -> Result<Sse<impl Stream<Item = Result<Event, Infallible>>>, ServerError> {
+    let sse_guard = state.sse_tracker.acquire(ip).await?;
+    // Subscribe BEFORE reading PG16 snapshot so zero updates can be missed between load and stream!
+    let rx = state.sse_tx.subscribe();
+    let inv = repo::get_invoice_by_id(&state.pool, &invoice_id)
+        .await?
+        .ok_or(ServerError::NotFound)?;
+    let initial_terminal = inv.parsed_state()?.is_settled();
+    let initial_snap = build_checkout_snapshot(&state, inv).await?;
+    let initial_json = serde_json::to_string(&initial_snap).unwrap_or_else(|_| "{}".to_owned());
+
+    let loop_state = SseLoopState {
+        _guard: sse_guard,
+        invoice_id,
+        rx,
+        initial_payload: Some(initial_json),
+        done: initial_terminal,
+    };
+
+    let event_stream = stream::unfold(loop_state, |mut st| async move {
+        if let Some(first) = st.initial_payload.take() {
+            return Some((Ok(Event::default().data(first)), st));
+        }
+        if st.done {
+            return None;
+        }
+        loop {
+            match st.rx.recv().await {
+                Ok(msg) if msg.invoice_id == st.invoice_id => {
+                    st.done = msg.is_terminal;
+                    return Some((Ok(Event::default().data(msg.payload_json)), st));
+                }
+                Ok(_) | Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => {}
+                Err(tokio::sync::broadcast::error::RecvError::Closed) => return None,
+            }
+        }
+    });
+
+    Ok(Sse::new(event_stream)
+        .keep_alive(KeepAlive::new().interval(Duration::from_secs(15)).text("ping")))
+}
+
+// ============================================================================
+// Public Shareable Payment Links (`/l/{id}`)
+// ============================================================================
+
+async fn get_public_link(
+    State(state): State<Arc<AppState>>,
+    ClientIp(ip): ClientIp,
+    Path(link_id): Path<String>,
+) -> Result<Json<PaymentLinkRow>, ServerError> {
+    state.public_limiter.check(&format!("lnk:{ip}")).await?;
+    let link = repo::get_payment_link(&state.pool, &link_id)
+        .await?
+        .ok_or(ServerError::NotFound)?;
+    if !link.active {
+        return Err(ServerError::Conflict("payment link is inactive"));
+    }
+    Ok(Json(link))
+}
+
+#[derive(Debug, Deserialize)]
+struct StartLinkRequest {
+    usd_cents: Option<u64>,
+}
+
+#[derive(Debug, Serialize)]
+struct StartLinkResponse {
+    invoice_id: String,
+    checkout_url: String,
+}
+
+async fn start_link_checkout(
+    State(state): State<Arc<AppState>>,
+    ClientIp(ip): ClientIp,
+    Path(link_id): Path<String>,
+    Json(payload): Json<StartLinkRequest>,
+) -> Result<(StatusCode, Json<StartLinkResponse>), ServerError> {
+    state.public_limiter.check(&format!("lstart:{ip}")).await?;
+
+    let link = repo::consume_payment_link_use(&state.pool, &link_id).await?;
+    let cents_raw = match link.fixed_usd_cents {
+        Some(fixed) => u64::try_from(fixed).map_err(|_| ServerError::BadRequest("invalid fixed link amount"))?,
+        None => payload.usd_cents.ok_or(ServerError::BadRequest("usd_cents required for open link"))?,
+    };
+    let base_usd_cents = UsdCents::new(cents_raw)?;
+    let wallets = state.wallets.load();
+    let (inv, _) = repo::create_invoice_tx(
+        &state.pool,
+        &wallets,
+        CreateInvoiceParams {
+            merchant_id: link.merchant_id,
+            external_order_id: None,
+            payment_link_id: Some(link.id),
+            base_usd_cents,
+            initial_rail: None,
+            return_url: None,
+        },
+    )
+    .await?;
+
+    let checkout_url = format!("{}/pay/{}", state.keys.public_base_url.trim_end_matches('/'), inv.id);
+    Ok((
+        StatusCode::CREATED,
+        Json(StartLinkResponse { invoice_id: inv.id, checkout_url }),
+    ))
+}
+
+// ============================================================================
+// Ed25519-Signed Accsell Bridge API (`/v1/invoices*`, `/v1/links`)
+// ============================================================================
+
+#[derive(Debug, Deserialize)]
+struct BridgeCreateInvoiceRequest {
+    external_order_id: Option<String>,
+    usd_cents: Option<u64>,
+    amount_rials: Option<u64>,
+    rial_per_usd: Option<u64>,
+    chain: Option<Chain>,
+    asset: Option<Asset>,
+    return_url: Option<String>,
+}
+
+#[derive(Debug, Serialize)]
+struct BridgeCreateInvoiceResponse {
+    id: String,
+    checkout_url: String,
+    status: String,
+    accsell_outcome: AccsellGatewayOutcome,
+    base_usd_cents: i64,
+    quoted_usd_cents: i64,
+    expires_at: DateTime<Utc>,
+}
+
+async fn bridge_create_invoice(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    body: Bytes,
+) -> Result<(StatusCode, Json<BridgeCreateInvoiceResponse>), ServerError> {
+    verify_bridge_auth(&state, &Method::POST, "/v1/invoices", &body, &headers).await?;
+    let payload: BridgeCreateInvoiceRequest = serde_json::from_slice(&body)
+        .map_err(|_| ServerError::BadRequest("invalid create invoice JSON"))?;
+
+    let base_usd_cents = if let Some(cents) = payload.usd_cents {
+        UsdCents::new(cents)?
+    } else if let (Some(rials), Some(rate)) = (payload.amount_rials, payload.rial_per_usd) {
+        rials_to_usd_cents_ceil(rials, rate)?
+    } else {
+        return Err(ServerError::BadRequest("usd_cents or (amount_rials, rial_per_usd) required"));
+    };
+
+    let initial_rail = match (payload.chain, payload.asset) {
+        (Some(chain), Some(asset)) => {
+            let rail = PaymentRail { chain, asset };
+            let _ = rail.spec()?;
+            let now_unix = now_unix_u64();
+            let price = state.oracle.get_fresh_price(asset, now_unix, MAX_ORACLE_AGE_SECS)?;
+            Some((rail, price))
+        }
+        (None, None) => None,
+        _ => return Err(ServerError::BadRequest("chain and asset must both be provided or both omitted")),
+    };
+
+    let safe_return_url = match payload.return_url {
+        Some(u) => Some(validate_safe_return_url(&u)?),
+        None => None,
+    };
+
+    let wallets = state.wallets.load();
+    let (inv, _) = repo::create_invoice_tx(
+        &state.pool,
+        &wallets,
+        CreateInvoiceParams {
+            merchant_id: wallets.merchant_id.clone(),
+            external_order_id: payload.external_order_id,
+            payment_link_id: None,
+            base_usd_cents,
+            initial_rail,
+            return_url: safe_return_url,
+        },
+    )
+    .await?;
+
+    let accsell_outcome = compute_accsell_outcome(&inv)?;
+    let checkout_url = format!("{}/pay/{}", state.keys.public_base_url.trim_end_matches('/'), inv.id);
+    Ok((
+        StatusCode::CREATED,
+        Json(BridgeCreateInvoiceResponse {
+            id: inv.id,
+            checkout_url,
+            status: inv.status,
+            accsell_outcome,
+            base_usd_cents: inv.base_usd_cents,
+            quoted_usd_cents: inv.quoted_usd_cents,
+            expires_at: inv.expires_at,
+        }),
+    ))
+}
+
+#[derive(Debug, Serialize)]
+struct BridgeInvoiceStatusResponse {
+    id: String,
+    external_order_id: Option<String>,
+    status: String,
+    accsell_outcome: AccsellGatewayOutcome,
+    base_usd_cents: i64,
+    quoted_usd_cents: i64,
+    chain: Option<String>,
+    asset: Option<String>,
+    expected_atomic: Option<String>,
+    received_atomic: String,
+    tx_hash: Option<String>,
+    signed_receipt_paseto: Option<String>,
+    delta_topup_invoice_id: Option<String>,
+    merchant_root_pubkey_hex: String,
+    server_receipt_pubkey_hex: String,
+    confirmed_at: Option<DateTime<Utc>>,
+}
+
+async fn bridge_invoice_status(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    Path(invoice_id): Path<String>,
+) -> Result<Json<BridgeInvoiceStatusResponse>, ServerError> {
+    let path = format!("/v1/invoices/{invoice_id}/status");
+    verify_bridge_auth(&state, &Method::GET, &path, &[], &headers).await?;
+
+    let inv = repo::get_invoice_by_id(&state.pool, &invoice_id)
+        .await?
+        .ok_or(ServerError::NotFound)?;
+    let accsell_outcome = compute_accsell_outcome(&inv)?;
+    let tx_hash = repo::get_latest_tx_hash_for_invoice(&state.pool, &invoice_id).await?;
+    let delta_topup = repo::get_delta_topup_child_id(&state.pool, &invoice_id).await?;
+
+    Ok(Json(BridgeInvoiceStatusResponse {
+        id: inv.id,
+        external_order_id: inv.external_order_id,
+        status: inv.status,
+        accsell_outcome,
+        base_usd_cents: inv.base_usd_cents,
+        quoted_usd_cents: inv.quoted_usd_cents,
+        chain: inv.chain,
+        asset: inv.asset,
+        expected_atomic: inv.expected_atomic,
+        received_atomic: inv.received_atomic,
+        tx_hash,
+        signed_receipt_paseto: inv.signed_receipt_paseto,
+        delta_topup_invoice_id: delta_topup,
+        merchant_root_pubkey_hex: hex::encode(state.keys.merchant_root_ed25519_pubkey),
+        server_receipt_pubkey_hex: hex::encode(state.keys.server_ed25519_pubkey),
+        confirmed_at: inv.confirmed_at,
+    }))
+}
+
+#[derive(Debug, Serialize)]
+struct BridgeRecoverResponse {
+    settled_invoice_ids: Vec<String>,
+}
+
+async fn bridge_recover_invoices(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+) -> Result<Json<BridgeRecoverResponse>, ServerError> {
+    verify_bridge_auth(&state, &Method::GET, "/v1/invoices/recover", &[], &headers).await?;
+    let ids = repo::list_recent_settled_for_recovery(&state.pool).await?;
+    Ok(Json(BridgeRecoverResponse { settled_invoice_ids: ids }))
+}
+
+#[derive(Debug, Deserialize)]
+struct CreateLinkRequest {
+    title: String,
+    description: Option<String>,
+    fixed_usd_cents: Option<i64>,
+    max_uses: Option<i32>,
+}
+
+async fn bridge_create_link(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    body: Bytes,
+) -> Result<(StatusCode, Json<PaymentLinkRow>), ServerError> {
+    verify_bridge_auth(&state, &Method::POST, "/v1/links", &body, &headers).await?;
+    let payload: CreateLinkRequest = serde_json::from_slice(&body)
+        .map_err(|_| ServerError::BadRequest("invalid create link JSON"))?;
+    let title = payload.title.trim();
+    if title.is_empty() || title.len() > 140 {
+        return Err(ServerError::BadRequest("link title must be 1..=140 chars"));
+    }
+    let wallets = state.wallets.load();
+    let link = repo::create_payment_link(
+        &state.pool,
+        &wallets.merchant_id,
+        title,
+        payload.description.as_deref(),
+        payload.fixed_usd_cents,
+        payload.max_uses,
+    )
+    .await?;
+    Ok((StatusCode::CREATED, Json(link)))
+}
+
+// ============================================================================
+// Standalone Admin Console API (Argon2id + RFC 6238 TOTP 2FA + PASETO Cookie)
+// ============================================================================
+
+#[derive(Debug, Deserialize)]
+struct AdminLoginRequest {
+    username: String,
+    password: String,
+    totp_code: String,
+}
+
+async fn admin_login(
+    State(state): State<Arc<AppState>>,
+    ClientIp(ip): ClientIp,
+    Json(payload): Json<AdminLoginRequest>,
+) -> Result<Response, ServerError> {
+    state.txid_limiter.check(&format!("adm:{ip}")).await?;
+
+    let user = repo::find_admin_user(&state.pool, payload.username.trim())
+        .await?
+        .ok_or(ServerError::Unauthorized)?;
+    if !user.totp_enabled {
+        return Err(ServerError::Unauthorized);
+    }
+
+    let pw_ok = state
+        .argon2_gate
+        .verify_password(&payload.password, &user.password_argon2_phc)
+        .await?;
+    if !pw_ok {
+        return Err(ServerError::Unauthorized);
+    }
+
+    let aad = format!("admin_totp:{}", user.username);
+    let totp_secret = decrypt_record(&state.keys.split_kek, aad.as_bytes(), &user.totp_secret_encrypted)
+        .map_err(|_| ServerError::Unauthorized)?;
+    let now_unix = now_unix_u64();
+
+    let mut steps = state.admin_last_totp_step.lock().await;
+    let prev_step = steps.get(&user.username).copied();
+    let Some(matched_step) =
+        verify_totp_code_with_step(&totp_secret, payload.totp_code.trim(), now_unix, prev_step)?
+    else {
+        return Err(ServerError::Unauthorized);
+    };
+    steps.insert(user.username.clone(), matched_step);
+    drop(steps);
+
+    let session_token = issue_admin_session(
+        &state.keys.server_ed25519_seed,
+        &state.keys.server_ed25519_pubkey,
+        &user.username,
+        ADMIN_SESSION_TTL_SECS,
+    )?;
+
+    let cookie = format!(
+        "__Host-cp_admin={session_token}; Path=/; HttpOnly; Secure; SameSite=Strict; Max-Age={ADMIN_SESSION_TTL_SECS}"
+    );
+    let mut resp = (StatusCode::OK, Json(serde_json::json!({ "ok": true, "username": user.username }))).into_response();
+    if let Ok(hv) = HeaderValue::from_str(&cookie) {
+        resp.headers_mut().insert(header::SET_COOKIE, hv);
+    }
+    Ok(resp)
+}
+
+async fn admin_overview(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+) -> Result<Json<serde_json::Value>, ServerError> {
+    let username = require_admin_session(&state, &headers)?;
+    let overview = repo::get_admin_overview(&state.pool).await?;
+    let oracle_snap = state.oracle.snapshot();
+    let wallets = state.wallets.load();
+    Ok(Json(serde_json::json!({
+        "admin_user": username,
+        "merchant_id": wallets.merchant_id,
+        "overview": overview,
+        "oracle_quotes": oracle_snap.quotes,
+    })))
+}
+
+async fn admin_create_link(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    Json(payload): Json<CreateLinkRequest>,
+) -> Result<(StatusCode, Json<PaymentLinkRow>), ServerError> {
+    let _username = require_admin_session(&state, &headers)?;
+    let title = payload.title.trim();
+    if title.is_empty() || title.len() > 140 {
+        return Err(ServerError::BadRequest("link title must be 1..=140 chars"));
+    }
+    let wallets = state.wallets.load();
+    let link = repo::create_payment_link(
+        &state.pool,
+        &wallets.merchant_id,
+        title,
+        payload.description.as_deref(),
+        payload.fixed_usd_cents,
+        payload.max_uses,
+    )
+    .await?;
+    Ok((StatusCode::CREATED, Json(link)))
+}
+
+async fn admin_export_ledger_csv(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+) -> Result<Response, ServerError> {
+    let _username = require_admin_session(&state, &headers)?;
+    let csv = repo::export_ledger_csv(&state.pool).await?;
+    Ok((
+        StatusCode::OK,
+        [
+            (header::CONTENT_TYPE, "text/csv; charset=utf-8"),
+            (header::CONTENT_DISPOSITION, "attachment; filename=\"cryptopay-ledger.csv\""),
+        ],
+        csv,
+    )
+        .into_response())
+}
+
+// ============================================================================
+// Internal Helpers
+// ============================================================================
+
+async fn verify_bridge_auth(
+    state: &AppState,
+    method: &Method,
+    path: &str,
+    body: &[u8],
+    headers: &HeaderMap,
+) -> Result<(), ServerError> {
+    let ts_raw = headers
+        .get("x-cryptopay-timestamp")
+        .and_then(|v| v.to_str().ok())
+        .ok_or(ServerError::Unauthorized)?;
+    let timestamp_unix: i64 = ts_raw.parse().map_err(|_| ServerError::Unauthorized)?;
+    let nonce_hex = headers
+        .get("x-cryptopay-nonce")
+        .and_then(|v| v.to_str().ok())
+        .ok_or(ServerError::Unauthorized)?
+        .to_owned();
+    let signature_hex = headers
+        .get("x-cryptopay-signature")
+        .and_then(|v| v.to_str().ok())
+        .ok_or(ServerError::Unauthorized)?
+        .to_owned();
+
+    let bridge_hdrs = BridgeHeaders { timestamp_unix, nonce_hex: nonce_hex.clone(), signature_hex };
+    let now_unix = Utc::now().timestamp();
+    {
+        let mut cache = state.bridge_replay_cache.lock().await;
+        verify_bridge_request(
+            &state.keys.bridge_ed25519_verifying_pubkey,
+            method.as_str(),
+            path,
+            body,
+            &bridge_hdrs,
+            now_unix,
+            &mut cache,
+        )?;
+    }
+    let fresh = repo::record_persisted_replay_nonce(&state.pool, &nonce_hex).await?;
+    if !fresh {
+        return Err(ServerError::Crypto(cryptopay_crypto::CryptoError::ReplayDetected));
+    }
+    Ok(())
+}
+
+fn require_admin_session(state: &AppState, headers: &HeaderMap) -> Result<String, ServerError> {
+    let cookie_hdr = headers
+        .get(header::COOKIE)
+        .and_then(|v| v.to_str().ok())
+        .ok_or(ServerError::Unauthorized)?;
+    for part in cookie_hdr.split(';') {
+        if let Some((k, v)) = part.trim().split_once('=')
+            && k.trim() == "__Host-cp_admin"
+        {
+            return verify_admin_session(&state.keys.server_ed25519_pubkey, v.trim())
+                .map_err(|_| ServerError::Unauthorized);
+        }
+    }
+    Err(ServerError::Unauthorized)
+}
+
+async fn build_checkout_snapshot(
+    state: &AppState,
+    inv: InvoiceRow,
+) -> Result<CheckoutSnapshotDto, ServerError> {
+    let now_unix = now_unix_u64();
+    let wallets = state.wallets.load();
+    let available_rails = {
+        let breakers = state.breakers.read().await;
+        let candidates: Vec<_> = ALLOWED_RAILS
+            .iter()
+            .filter(|spec| !wallets.active_addresses_for_chain(spec.rail.chain).is_empty())
+            .collect();
+        rank_healthy_rails(&candidates, &state.oracle, &breakers, now_unix, MAX_ORACLE_AGE_SECS)
+            .into_iter()
+            .map(|r| AvailableRailDto {
+                chain: r.spec.rail.chain.as_str(),
+                asset: r.spec.rail.asset.as_str(),
+                typical_eta_secs: r.spec.typical_eta_secs,
+                best_rpc_latency_ms: r.best_rpc_latency_ms,
+                recommended: r.recommended,
+            })
+            .collect()
+    };
+
+    let (display_amount, qr_svg, visual_checksum, contract_tail, deep_link) =
+        compute_invoice_display_fields(&inv);
+    let delta_topup = if inv.status == "underpaid" {
+        repo::get_delta_topup_child_id(&state.pool, &inv.id).await?
+    } else {
+        None
+    };
+
+    Ok(CheckoutSnapshotDto {
+        id: inv.id,
+        status: inv.status,
+        base_usd_cents: inv.base_usd_cents,
+        quoted_usd_cents: inv.quoted_usd_cents,
+        chain: inv.chain,
+        asset: inv.asset,
+        deposit_address: inv.deposit_address,
+        ton_memo: inv.ton_memo,
+        display_amount,
+        expected_atomic: inv.expected_atomic,
+        received_atomic: inv.received_atomic,
+        qr_svg,
+        visual_checksum,
+        token_contract_tail_6: contract_tail,
+        wallet_deep_link: deep_link,
+        signed_receipt_paseto: inv.signed_receipt_paseto,
+        delta_topup_invoice_id: delta_topup,
+        metadata_x25519_pubkey_hex: wallets.metadata_x25519_pubkey_hex.clone(),
+        return_url: inv.return_url,
+        expires_at: inv.expires_at,
+        confirmed_at: inv.confirmed_at,
+        available_rails,
+    })
+}
+
+type DisplayTuple = (
+    Option<String>,
+    Option<String>,
+    Option<(String, String, String)>,
+    Option<String>,
+    Option<String>,
+);
+
+fn compute_invoice_display_fields(inv: &InvoiceRow) -> DisplayTuple {
+    let (Some(chain_s), Some(asset_s), Some(addr_s), Some(exp_s)) = (
+        inv.chain.as_deref(),
+        inv.asset.as_deref(),
+        inv.deposit_address.as_deref(),
+        inv.expected_atomic.as_deref(),
+    ) else {
+        return (None, None, None, None, None);
+    };
+    let (Ok(chain), Ok(asset), Ok(exp_u128)) = (
+        parse_chain_str(chain_s),
+        parse_asset_str(asset_s),
+        exp_s.parse::<u128>(),
+    ) else {
+        return (None, None, None, None, None);
+    };
+    let Ok(spec) = (PaymentRail { chain, asset }).spec() else {
+        return (None, None, None, None, None);
+    };
+    let display_dec: u8 = if asset.is_stablecoin() || asset == Asset::Trx {
+        2
+    } else if asset == Asset::Ton {
+        4
+    } else {
+        6
+    };
+    let display_amount = format_atomic(AtomicAmount(exp_u128), spec.decimals, display_dec);
+    let qr_svg = render_qr_svg(addr_s);
+    let contract_tail = spec.contract.map(|c| c.tail_6().to_owned());
+
+    let (visual_chk, deep_link) = if chain.is_evm() {
+        EvmAddress::parse(addr_s).ok().map_or((None, None), |evm| {
+            let chk = CanonicalAddress::Evm(evm).visual_checksum_parts();
+            let dl = build_eip681_uri(chain, asset, evm, AtomicAmount(exp_u128)).ok();
+            (Some(chk), dl)
+        })
+    } else if chain == Chain::Tron {
+        TronAddress::parse_base58(addr_s).ok().map_or((None, None), |tron_a| {
+            (Some(CanonicalAddress::Tron(tron_a).visual_checksum_parts()), None)
+        })
+    } else {
+        TonAddress::parse(addr_s).ok().map_or((None, None), |ton_a| {
+            let chk = CanonicalAddress::Ton(ton_a).visual_checksum_parts();
+            let dl = if asset == Asset::Usdt {
+                build_ton_jetton_deep_link(ton_a, AtomicAmount(exp_u128), inv.ton_memo.as_deref()).ok()
+            } else {
+                Some(build_ton_native_deep_link(ton_a, AtomicAmount(exp_u128), inv.ton_memo.as_deref()))
+            };
+            (Some(chk), dl)
+        })
+    };
+
+    (Some(display_amount), Some(qr_svg), visual_chk, contract_tail, deep_link)
+}
+
+async fn verify_tx_on_quorum(
+    state: &AppState,
+    inv: &InvoiceRow,
+    chain: Chain,
+    asset: Asset,
+    deposit_addr: &str,
+    canonical_hash: &str,
+) -> Result<Vec<IncomingSettlement>, ServerError> {
+    let pool = state
+        .rpc_pools
+        .get(&chain)
+        .ok_or(ServerError::Overloaded("chain RPC pool not configured"))?;
+    let created_unix = u64::try_from(inv.created_at.timestamp().max(0)).unwrap_or(0);
+
+    if chain.is_evm() {
+        return verify_evm_quorum(state, inv, pool, chain, asset, deposit_addr, canonical_hash, created_unix).await;
+    }
+    if chain == Chain::Tron {
+        return verify_tron_quorum(state, pool, asset, deposit_addr, canonical_hash, created_unix).await;
+    }
+    verify_ton_quorum(state, pool, asset, deposit_addr, canonical_hash, created_unix).await
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn verify_evm_quorum(
+    state: &AppState,
+    inv: &InvoiceRow,
+    pool: &cryptopay_chains::ChainRpcPool,
+    chain: Chain,
+    asset: Asset,
+    deposit_addr: &str,
+    canonical_hash: &str,
+    created_unix: u64,
+) -> Result<Vec<IncomingSettlement>, ServerError> {
+    let recipient = EvmAddress::parse(deposit_addr)?;
+    let target = EvmInvoiceTarget {
+        chain,
+        asset,
+        recipient,
+        invoice_usd_cents: u64::try_from(inv.quoted_usd_cents.max(0)).unwrap_or(0),
+        invoice_created_unix: created_unix,
+    };
+    let quorum = fetch_and_verify_evm_tx(&state.http_client, &pool.providers, target, canonical_hash).await?;
+    let providers = quorum.agreed_providers;
+    Ok(quorum
+        .value
+        .into_iter()
+        .map(|t| IncomingSettlement {
+            chain: t.chain,
+            asset: t.asset,
+            tx_hash: t.tx_hash,
+            log_index: t.log_index,
+            ton_lt: None,
+            ton_msg_hash: None,
+            block_number: t.block_number,
+            block_hash: t.block_hash,
+            block_timestamp: DateTime::from_timestamp(
+                i64::try_from(t.block_timestamp_unix).unwrap_or(0),
+                0,
+            )
+            .unwrap_or_else(Utc::now),
+            from_address: Some(t.from.to_eip55()),
+            to_address: t.to.to_eip55(),
+            contract_address: t.contract.as_ref().map(EvmAddress::to_eip55),
+            amount_atomic: t.amount,
+            quorum_providers: providers.clone(),
+        })
+        .collect())
+}
+
+async fn verify_tron_quorum(
+    state: &AppState,
+    pool: &cryptopay_chains::ChainRpcPool,
+    asset: Asset,
+    deposit_addr: &str,
+    canonical_hash: &str,
+    created_unix: u64,
+) -> Result<Vec<IncomingSettlement>, ServerError> {
+    let recipient = TronAddress::parse_base58(deposit_addr)?;
+    let quorum = fetch_and_verify_tron_tx(
+        &state.http_client,
+        &pool.providers,
+        asset,
+        canonical_hash,
+        recipient,
+        created_unix,
+    )
+    .await?;
+    let providers = quorum.agreed_providers;
+    Ok(quorum
+        .value
+        .into_iter()
+        .map(|t| IncomingSettlement {
+            chain: Chain::Tron,
+            asset: t.asset,
+            tx_hash: t.tx_hash,
+            log_index: t.log_index,
+            ton_lt: None,
+            ton_msg_hash: None,
+            block_number: t.block_number,
+            block_hash: t.block_hash,
+            block_timestamp: DateTime::from_timestamp(
+                i64::try_from(t.block_timestamp_unix).unwrap_or(0),
+                0,
+            )
+            .unwrap_or_else(Utc::now),
+            from_address: Some(t.from.to_base58()),
+            to_address: t.to.to_base58(),
+            contract_address: t.contract.as_ref().map(TronAddress::to_base58),
+            amount_atomic: t.amount,
+            quorum_providers: providers.clone(),
+        })
+        .collect())
+}
+
+async fn verify_ton_quorum(
+    state: &AppState,
+    pool: &cryptopay_chains::ChainRpcPool,
+    asset: Asset,
+    deposit_addr: &str,
+    canonical_hash: &str,
+    created_unix: u64,
+) -> Result<Vec<IncomingSettlement>, ServerError> {
+    if asset != Asset::Usdt {
+        return Err(ServerError::BadRequest("manual TXID check on TON currently requires USDT Jetton"));
+    }
+    let recipient = TonAddress::parse(deposit_addr)?;
+    let toncenter_ep = pool
+        .providers
+        .iter()
+        .find(|p| p.name.contains("toncenter"))
+        .or_else(|| pool.providers.first())
+        .ok_or(ServerError::Overloaded("missing toncenter endpoint"))?;
+    let tonapi_ep = pool
+        .providers
+        .iter()
+        .find(|p| p.name.contains("tonapi"))
+        .or_else(|| pool.providers.get(1))
+        .ok_or(ServerError::Overloaded("missing tonapi endpoint"))?;
+    let quorum = fetch_and_verify_ton_jetton_tx(
+        &state.http_client,
+        &toncenter_ep.url,
+        &tonapi_ep.url,
+        canonical_hash,
+        recipient,
+        created_unix,
+    )
+    .await?;
+    let t = quorum.value;
+    Ok(vec![IncomingSettlement {
+        chain: Chain::Ton,
+        asset: t.asset,
+        tx_hash: t.tx_hash,
+        log_index: 0,
+        ton_lt: Some(t.ton_lt),
+        ton_msg_hash: Some(t.ton_msg_hash),
+        block_number: 0,
+        block_hash: String::new(),
+        block_timestamp: DateTime::from_timestamp(
+            i64::try_from(t.block_timestamp_unix).unwrap_or(0),
+            0,
+        )
+        .unwrap_or_else(Utc::now),
+        from_address: Some(t.from.to_non_bounceable_uq()),
+        to_address: t.to.to_non_bounceable_uq(),
+        contract_address: t.jetton_master.as_ref().map(TonAddress::to_non_bounceable_uq),
+        amount_atomic: t.amount,
+        quorum_providers: quorum.agreed_providers,
+    }])
+}
+
+fn broadcast_snapshot(state: &AppState, snap: &CheckoutSnapshotDto, is_terminal: bool) {
+    if let Ok(payload_json) = serde_json::to_string(snap) {
+        let _ = state.sse_tx.send(InvoiceBroadcast {
+            invoice_id: snap.id.clone(),
+            payload_json,
+            is_terminal,
+        });
+    }
+}
+
+fn extract_invoice_rail(inv: &InvoiceRow) -> Result<(Chain, Asset, String), ServerError> {
+    let chain_s = inv.chain.as_deref().ok_or(ServerError::Conflict("select a payment rail first"))?;
+    let asset_s = inv.asset.as_deref().ok_or(ServerError::Conflict("select a payment rail first"))?;
+    let addr_s = inv.deposit_address.clone().ok_or(ServerError::Conflict("missing deposit address"))?;
+    Ok((parse_chain_str(chain_s)?, parse_asset_str(asset_s)?, addr_s))
+}
+
+fn canonicalize_tx_hash(chain: Chain, raw: &str) -> Result<String, ServerError> {
+    if chain.is_evm() {
+        Ok(validate_evm_tx_hash(raw)?)
+    } else if chain == Chain::Tron {
+        Ok(validate_tron_tx_hash(raw)?)
+    } else {
+        Ok(canonicalize_ton_hash(raw)?)
+    }
+}
+
+fn parse_chain_str(s: &str) -> Result<Chain, ServerError> {
+    serde_json::from_str(&format!("\"{s}\"")).map_err(|_| ServerError::BadRequest("invalid chain"))
+}
+
+fn parse_asset_str(s: &str) -> Result<Asset, ServerError> {
+    serde_json::from_str(&format!("\"{s}\"")).map_err(|_| ServerError::BadRequest("invalid asset"))
+}
+
+fn validate_safe_return_url(raw: &str) -> Result<String, ServerError> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() || trimmed.len() > 512 {
+        return Err(ServerError::BadRequest("invalid return_url length"));
+    }
+    let parsed = url::Url::parse(trimmed).map_err(|_| ServerError::BadRequest("invalid return_url"))?;
+    let host = parsed.host_str().unwrap_or_default().to_ascii_lowercase();
+    let ok = match parsed.scheme() {
+        "https" => !host.is_empty(),
+        "http" => host == "127.0.0.1" || host == "localhost" || host == "[::1]",
+        _ => false,
+    };
+    if !ok {
+        return Err(ServerError::BadRequest("return_url must use https:// (or localhost http://)"));
+    }
+    Ok(parsed.into())
+}
+
+struct ClientIp(IpAddr);
+
+impl<S: Send + Sync> FromRequestParts<S> for ClientIp {
+    type Rejection = Infallible;
+
+    fn from_request_parts(
+        parts: &mut Parts,
+        _state: &S,
+    ) -> impl std::future::Future<Output = Result<Self, Self::Rejection>> + Send {
+        let ip = parts
+            .extensions
+            .get::<ConnectInfo<SocketAddr>>()
+            .map_or(IpAddr::V4(Ipv4Addr::LOCALHOST), |ci| ci.0.ip());
+        std::future::ready(Ok(Self(ip)))
+    }
+}
+
+fn compute_accsell_outcome(inv: &InvoiceRow) -> Result<AccsellGatewayOutcome, ServerError> {
+    let grace_unix = u64::try_from(inv.late_grace_until.timestamp().max(0)).unwrap_or(0);
+    Ok(inv.parsed_state()?.to_accsell_outcome(now_unix_u64(), grace_unix))
+}
+
+fn now_unix_u64() -> u64 {
+    u64::try_from(Utc::now().timestamp().max(0)).unwrap_or(0)
+}

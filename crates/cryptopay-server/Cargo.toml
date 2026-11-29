@@ -1,0 +1,39 @@
+[package]
+name = "cryptopay-server"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+description = "Standalone ultra-low-RAM single-binary Zero-CEX crypto payment gateway with embedded Persian/English UI"
+
+[lints]
+workspace = true
+
+[dependencies]
+arc-swap.workspace = true
+axum.workspace = true
+base64.workspace = true
+chrono.workspace = true
+cryptopay-chains = { path = "../cryptopay-chains" }
+cryptopay-crypto = { path = "../cryptopay-crypto" }
+cryptopay-types = { path = "../cryptopay-types" }
+ed25519-dalek.workspace = true
+futures-util.workspace = true
+hex.workspace = true
+qrcode.workspace = true
+reqwest.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+sha2.workspace = true
+sqlx.workspace = true
+thiserror.workspace = true
+tokio.workspace = true
+toml.workspace = true
+url.workspace = true
+uuid.workspace = true
+zeroize.workspace = true
+
+[dev-dependencies]
+getrandom.workspace = true
+totp-rs.workspace = true
+x25519-dalek.workspace = true

@@ -75,6 +75,59 @@ pub fn verify_signed_receipt(
     serde_json::from_value(val.clone()).map_err(|_| CryptoError::InvalidReceipt)
 }
 
+/// Issues a short-lived `PASETO v4.public` Admin Console session token (`exp` strictly enforced).
+/// Uses a distinct implicit assertion (`cryptopay-admin-session-v1`) and issuer (`cryptopay-admin`)
+/// so a payment receipt token can NEVER be replayed as an admin session!
+pub fn issue_admin_session(
+    ed25519_seed_32: &[u8; 32],
+    ed25519_pubkey_32: &[u8; 32],
+    username: &str,
+    ttl_secs: u64,
+) -> Result<String, CryptoError> {
+    if username.trim().is_empty() || ttl_secs == 0 || ttl_secs > 86_400 {
+        return Err(CryptoError::InvalidReceipt);
+    }
+    let derived_pub = SigningKey::from_bytes(ed25519_seed_32).verifying_key().to_bytes();
+    if derived_pub != *ed25519_pubkey_32 {
+        return Err(CryptoError::InvalidKey("Ed25519 seed/pubkey mismatch"));
+    }
+    let mut kp = Zeroizing::new([0_u8; 64]);
+    kp[..32].copy_from_slice(ed25519_seed_32);
+    kp[32..].copy_from_slice(&derived_pub);
+    let sk = AsymmetricSecretKey::<V4>::from(&*kp)
+        .map_err(|_| CryptoError::InvalidKey("bad PASETO v4 secret key"))?;
+
+    let mut claims = Claims::new_expires_in(&std::time::Duration::from_secs(ttl_secs))
+        .map_err(|_| CryptoError::InvalidReceipt)?;
+    claims.issuer("cryptopay-admin").map_err(|_| CryptoError::InvalidReceipt)?;
+    claims.subject(username).map_err(|_| CryptoError::InvalidReceipt)?;
+
+    public::sign(&sk, &claims, None, Some(b"cryptopay-admin-session-v1"))
+        .map_err(|_| CryptoError::InvalidReceipt)
+}
+
+/// Verifies a `PASETO v4.public` Admin Console session token, returning the authenticated `username`.
+pub fn verify_admin_session(
+    ed25519_pubkey_32: &[u8; 32],
+    token_str: &str,
+) -> Result<String, CryptoError> {
+    let pk = AsymmetricPublicKey::<V4>::from(ed25519_pubkey_32)
+        .map_err(|_| CryptoError::InvalidKey("bad PASETO v4 public key"))?;
+    let untrusted = UntrustedToken::<Public, V4>::try_from(token_str)
+        .map_err(|_| CryptoError::InvalidReceipt)?;
+    let mut rules = ClaimsValidationRules::new();
+    rules.validate_issuer_with("cryptopay-admin");
+
+    let trusted = public::verify(&pk, &untrusted, &rules, None, Some(b"cryptopay-admin-session-v1"))
+        .map_err(|_| CryptoError::InvalidReceipt)?;
+    let sub = trusted
+        .payload_claims()
+        .and_then(|c| c.get_claim("sub"))
+        .and_then(serde_json::Value::as_str)
+        .ok_or(CryptoError::InvalidReceipt)?;
+    Ok(sub.to_owned())
+}
+
 #[cfg(test)]
 mod tests {
     use ed25519_dalek::SigningKey;
@@ -114,5 +167,12 @@ mod tests {
         let mut wrong_pk = pk;
         wrong_pk[0] ^= 0xff;
         assert!(issue_signed_receipt(&seed, &wrong_pk, &claims).is_err());
+
+        // Domain separation: payment receipt MUST NEVER verify as an Admin Session token!
+        assert!(verify_admin_session(&pk, &token).is_err());
+        let admin_tok = issue_admin_session(&seed, &pk, "owner", 3600).unwrap();
+        assert_eq!(verify_admin_session(&pk, &admin_tok).unwrap(), "owner");
+        // And an Admin Session token MUST NEVER verify as a Payment Receipt!
+        assert!(verify_signed_receipt(&pk, &admin_tok).is_err());
     }
 }

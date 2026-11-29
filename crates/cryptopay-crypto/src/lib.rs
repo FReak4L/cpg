@@ -22,7 +22,10 @@ pub use auth::{
 };
 pub use error::CryptoError;
 pub use keyguard::reject_secret_material;
-pub use receipt::{PaymentReceiptClaims, issue_signed_receipt, verify_signed_receipt};
+pub use receipt::{
+    PaymentReceiptClaims, issue_admin_session, issue_signed_receipt, verify_admin_session,
+    verify_signed_receipt,
+};
 pub use signing::{
     BridgeHeaders, NonceReplayCache, sign_bridge_request, sign_wallet_manifest,
     verify_bridge_request, verify_wallet_manifest,
