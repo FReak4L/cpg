@@ -9,6 +9,8 @@ use crate::error::RiskError;
 pub const DEFAULT_ALTCHA_MAX_NUMBER: u32 = 25_000;
 /// Maximum allowed `PoW` challenge TTL (`300s` = 5 minutes).
 pub const MAX_ALTCHA_TTL_SECS: u64 = 300;
+/// Maximum allowed `salt` byte length (prevents giant-salt SHA-256 CPU `DoS`!).
+const MAX_ALTCHA_SALT_BYTES: usize = 128;
 
 /// Self-hosted MIT `ALTCHA`-compatible SHA-256 Proof-of-Work challenge sent to `link.html`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -31,12 +33,23 @@ pub struct AltchaSolution {
 }
 
 /// Issues a fresh stateless `ALTCHA` SHA-256 Proof-of-Work challenge signed with server `hmac_secret`.
-/// Embeds `expires=<unix>` inside `salt` so expired challenges are rejected before hashing.
 pub fn issue_altcha_challenge(
     hmac_secret: &[u8; 32],
     max_number: u32,
     ttl_secs: u64,
     now_unix: i64,
+) -> Result<AltchaChallenge, RiskError> {
+    issue_altcha_challenge_scoped(hmac_secret, max_number, ttl_secs, now_unix, None)
+}
+
+/// Issues a scope-bound `ALTCHA` `PoW` challenge (e.g. `scope = Some("lnk_abc123")`) where HMAC-SHA256
+/// cryptographically binds BOTH `salt` (containing `expires` + `scope`) AND `challenge`!
+pub fn issue_altcha_challenge_scoped(
+    hmac_secret: &[u8; 32],
+    max_number: u32,
+    ttl_secs: u64,
+    now_unix: i64,
+    scope: Option<&str>,
 ) -> Result<AltchaChallenge, RiskError> {
     let bounded_max = max_number.clamp(100, 200_000);
     let bounded_ttl = ttl_secs.clamp(30, MAX_ALTCHA_TTL_SECS);
@@ -46,9 +59,19 @@ pub fn issue_altcha_challenge(
     let secret_num_raw = u32::from_le_bytes([rnd[0], rnd[1], rnd[2], rnd[3]]);
     let secret_number = secret_num_raw % bounded_max;
     let expires_unix = now_unix.saturating_add(i64::try_from(bounded_ttl).unwrap_or(300));
-    let salt = format!("{}?expires={expires_unix}", hex::encode(&rnd[4..16]));
+    let salt = if let Some(sc) = scope {
+        if sc.is_empty()
+            || sc.len() > 64
+            || !sc.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-' | b':'))
+        {
+            return Err(RiskError::InvalidPow("invalid ALTCHA scope"));
+        }
+        format!("{}?expires={expires_unix}&scope={sc}", hex::encode(&rnd[4..16]))
+    } else {
+        format!("{}?expires={expires_unix}", hex::encode(&rnd[4..16]))
+    };
     let challenge = sha256_challenge_hex(&salt, secret_number);
-    let signature = hmac_sha256_hex(hmac_secret, challenge.as_bytes());
+    let signature = sign_altcha_envelope(hmac_secret, &salt, &challenge);
 
     Ok(AltchaChallenge {
         algorithm: "SHA-256".to_owned(),
@@ -59,25 +82,51 @@ pub fn issue_altcha_challenge(
     })
 }
 
-/// Verifies an [`AltchaSolution`] in constant time (algorithm, expiry, HMAC signature, and SHA-256 preimage).
-/// Returns the unique 64-char `challenge` hex on success so callers can insert it into `replay_nonces`!
+/// Verifies an [`AltchaSolution`] in constant time (unscoped wrapper around [`verify_altcha_solution_scoped`]).
 pub fn verify_altcha_solution(
     hmac_secret: &[u8; 32],
     sol: &AltchaSolution,
     now_unix: i64,
 ) -> Result<String, RiskError> {
-    if sol.algorithm != "SHA-256" || sol.challenge.len() != 64 || sol.signature.len() != 64 {
+    verify_altcha_solution_scoped(hmac_secret, sol, now_unix, None)
+}
+
+/// Verifies an [`AltchaSolution`] in constant time:
+/// 1. Validates algorithm, hex lengths, and `salt` length (`<= 128` bytes, ASCII graphic only — zero CPU `DoS`!).
+/// 2. Verifies HMAC-SHA256 over `("altcha:v1:" || salt || "|" || challenge)` BEFORE trusting `expires`/`scope` or hashing!
+/// 3. Enforces `now_unix <= expires_unix` and exact `expected_scope` match (prevents cross-link `PoW` replay!).
+/// 4. Verifies SHA-256 preimage `SHA256(salt || number) == challenge`.
+///
+/// Returns the unique 64-char `challenge` hex on success so callers can insert it into `replay_nonces`.
+pub fn verify_altcha_solution_scoped(
+    hmac_secret: &[u8; 32],
+    sol: &AltchaSolution,
+    now_unix: i64,
+    expected_scope: Option<&str>,
+) -> Result<String, RiskError> {
+    if sol.algorithm != "SHA-256"
+        || sol.challenge.len() != 64
+        || sol.signature.len() != 64
+        || sol.salt.is_empty()
+        || sol.salt.len() > MAX_ALTCHA_SALT_BYTES
+        || !sol.salt.bytes().all(|b| b.is_ascii_graphic())
+    {
         return Err(RiskError::InvalidPow("malformed ALTCHA solution"));
     }
-    let expires_unix = parse_salt_expires(&sol.salt)?;
-    if now_unix > expires_unix {
-        return Err(RiskError::InvalidPow("ALTCHA challenge expired"));
-    }
 
-    let expected_sig = hmac_sha256_hex(hmac_secret, sol.challenge.as_bytes());
+    // Verify HMAC FIRST so untrusted/tampered salt or forged expires can NEVER bypass auth or trigger SHA-256 work!
+    let expected_sig = sign_altcha_envelope(hmac_secret, &sol.salt, &sol.challenge);
     let sig_ok: bool = expected_sig.as_bytes().ct_eq(sol.signature.as_bytes()).into();
     if !sig_ok {
         return Err(RiskError::InvalidPow("ALTCHA HMAC signature mismatch"));
+    }
+
+    let (expires_unix, salt_scope) = parse_salt_params(&sol.salt)?;
+    if now_unix > expires_unix {
+        return Err(RiskError::InvalidPow("ALTCHA challenge expired"));
+    }
+    if salt_scope != expected_scope {
+        return Err(RiskError::InvalidPow("ALTCHA scope mismatch"));
     }
 
     let computed = sha256_challenge_hex(&sol.salt, sol.number);
@@ -104,6 +153,11 @@ pub fn solve_altcha_challenge(ch: &AltchaChallenge) -> Option<AltchaSolution> {
     None
 }
 
+fn sign_altcha_envelope(hmac_secret: &[u8; 32], salt: &str, challenge: &str) -> String {
+    let envelope = format!("altcha:v1:{salt}|{challenge}");
+    hmac_sha256_hex(hmac_secret, envelope.as_bytes())
+}
+
 fn sha256_challenge_hex(salt: &str, number: u32) -> String {
     let mut hasher = Sha256::new();
     hasher.update(salt.as_bytes());
@@ -111,13 +165,31 @@ fn sha256_challenge_hex(salt: &str, number: u32) -> String {
     hex::encode(hasher.finalize())
 }
 
-fn parse_salt_expires(salt: &str) -> Result<i64, RiskError> {
+fn parse_salt_params(salt: &str) -> Result<(i64, Option<&str>), RiskError> {
     let (_, query) = salt
-        .split_once("?expires=")
-        .ok_or(RiskError::InvalidPow("ALTCHA salt missing expires"))?;
-    query
-        .parse::<i64>()
-        .map_err(|_| RiskError::InvalidPow("ALTCHA salt invalid expires"))
+        .split_once('?')
+        .ok_or(RiskError::InvalidPow("ALTCHA salt missing query"))?;
+    let mut expires: Option<i64> = None;
+    let mut scope: Option<&str> = None;
+    for pair in query.split('&') {
+        let Some((k, v)) = pair.split_once('=') else {
+            return Err(RiskError::InvalidPow("ALTCHA salt malformed param"));
+        };
+        match k {
+            "expires" => {
+                expires = Some(
+                    v.parse::<i64>()
+                        .map_err(|_| RiskError::InvalidPow("ALTCHA salt invalid expires"))?,
+                );
+            }
+            "scope" => {
+                scope = Some(v);
+            }
+            _ => return Err(RiskError::InvalidPow("ALTCHA salt unexpected param")),
+        }
+    }
+    let exp = expires.ok_or(RiskError::InvalidPow("ALTCHA salt missing expires"))?;
+    Ok((exp, scope))
 }
 
 /// Pure RFC 2104 `HMAC-SHA256` using workspace `sha2` (zero extra dependencies!).

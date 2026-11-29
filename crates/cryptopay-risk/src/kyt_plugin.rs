@@ -108,26 +108,34 @@ pub async fn query_commercial_kyt_unchecked_url(
     sender_address: &str,
     tx_hash: Option<&str>,
 ) -> Result<KytReport, RiskError> {
+    let key = creds.api_key.as_str().trim();
+    if key.is_empty() || key.bytes().any(|b| b < 0x20 || b == 0x7f) {
+        return Err(RiskError::UnsafeInput("invalid commercial KYT API key"));
+    }
+    let addr = sender_address.trim();
+    if addr.is_empty() || addr.len() > 128 || addr.bytes().any(|b| b < 0x20 || b == 0x7f) {
+        return Err(RiskError::UnsafeInput("invalid sender address for commercial KYT"));
+    }
     let body = json!({
         "chain": chain.as_str(),
-        "address": sender_address.trim(),
+        "address": addr,
         "tx_hash": tx_hash,
     });
     let resp = client
         .post(&creds.endpoint_url)
         .timeout(KYT_TIMEOUT)
-        .header("Authorization", format!("Bearer {}", creds.api_key.as_str()))
+        .header("Authorization", format!("Bearer {key}"))
         .json(&body)
         .send()
         .await
         .map_err(|e| RiskError::UpstreamUnavailable {
             provider: creds.kind.as_str().to_owned(),
-            detail: e.to_string(),
+            detail: if e.is_timeout() { "timeout".to_owned() } else { "transport_error".to_owned() },
         })?
         .error_for_status()
         .map_err(|e| RiskError::UpstreamUnavailable {
             provider: creds.kind.as_str().to_owned(),
-            detail: e.to_string(),
+            detail: format!("http_status_{}", e.status().map_or(0, |s| s.as_u16())),
         })?;
     let val = read_bounded_json(resp, creds.kind.as_str(), MAX_KYT_BYTES)
         .await
@@ -139,7 +147,10 @@ pub async fn query_commercial_kyt_unchecked_url(
     let raw_score = val
         .get("risk_score")
         .or_else(|| val.get("score"))
-        .and_then(serde_json::Value::as_u64)
+        .and_then(|v| {
+            v.as_u64()
+                .or_else(|| v.as_str().and_then(|s| s.trim().parse::<u64>().ok()))
+        })
         .ok_or_else(|| RiskError::UpstreamUnavailable {
             provider: creds.kind.as_str().to_owned(),
             detail: "missing integer risk_score".to_owned(),
@@ -151,6 +162,7 @@ pub async fn query_commercial_kyt_unchecked_url(
         .and_then(serde_json::Value::as_str)
         .unwrap_or("commercial_kyt")
         .chars()
+        .filter(|c| !c.is_control())
         .take(120)
         .collect();
     Ok(KytReport {

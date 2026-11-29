@@ -17,14 +17,15 @@ pub mod scoring;
 
 pub use altcha::{
     AltchaChallenge, AltchaSolution, DEFAULT_ALTCHA_MAX_NUMBER, issue_altcha_challenge,
-    solve_altcha_challenge, verify_altcha_solution,
+    issue_altcha_challenge_scoped, solve_altcha_challenge, verify_altcha_solution,
+    verify_altcha_solution_scoped,
 };
-pub use bloom::{BLOOM_BYTES, ThreatBloom, normalize_addr};
+pub use bloom::{BLOOM_BYTES, ThreatBloom, normalize_addr, normalize_ip};
 pub use error::RiskError;
 pub use feeds::{
-    DEFAULT_PERMISSIVE_FEEDS, FeedKind, MAX_FEED_BYTES, ParsedThreatRecords, PermissiveFeedSpec,
-    build_bloom_from_records, fetch_bounded_bytes, fetch_bounded_bytes_unchecked_url,
-    parse_feed_bytes,
+    CexAllowlistEntry, DEFAULT_PERMISSIVE_FEEDS, FEED_REQUEST_TIMEOUT, FeedKind, MAX_FEED_BYTES,
+    ParsedThreatRecords, PermissiveFeedSpec, build_bloom_from_records, fetch_bounded_bytes,
+    fetch_bounded_bytes_unchecked_url, parse_cex_allowlist_json, parse_feed_bytes,
 };
 pub use goplus::{
     GOPLUS_DEFAULT_BASE_URL, GoPlusFlags, parse_goplus_response, query_goplus_address_security,
@@ -34,10 +35,13 @@ pub use kyt_plugin::{
     query_commercial_kyt_unchecked_url, should_invoke_commercial_kyt,
 };
 pub use onchain::{
-    CHAINALYSIS_SANCTIONS_ORACLE, ETH_USDT_CONTRACT, OnChainScreenResult, TON_USDT_MASTER,
-    TRON_USDT_CONTRACT, decode_abi_bool, screen_sender_onchain,
+    CHAINALYSIS_SANCTIONS_ORACLE, ETH_USDC_CONTRACT, ETH_USDT_CONTRACT, OnChainScreenResult,
+    TON_USDT_MASTER, TRON_USDT_CONTRACT, decode_abi_bool, parse_ton_stack_num,
+    screen_sender_onchain,
 };
-pub use sanitize::{extract_ascii_domain, sanitize_merchant_text, validate_allowed_host};
+pub use sanitize::{
+    extract_ascii_domain, sanitize_merchant_text, validate_allowed_host, validate_safe_return_url,
+};
 pub use scoring::{
     BehavioralRiskSignals, OnChainRiskSignals, RiskBand, RiskVerdict, evaluate_risk,
 };

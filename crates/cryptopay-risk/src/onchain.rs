@@ -13,6 +13,8 @@ pub const CHAINALYSIS_IS_SANCTIONED_SELECTOR: &str = "0xdf592f7d";
 /// Ethereum L1 Tether USDT `isBlackListed(address)` selector (`0xe47d6060`).
 pub const ETH_USDT_CONTRACT: &str = "0xdAC17F958D2ee523a2206206994597C13D831ec7";
 pub const USDT_IS_BLACKLISTED_SELECTOR: &str = "0xe47d6060";
+/// Ethereum L1 Circle USDC contract (cross-checked for ALL EVM chains including BSC!).
+pub const ETH_USDC_CONTRACT: &str = "0xA0b86991c6218b36c1d19D4a2e9Eb0cE3606eB48";
 /// Circle Native USDC `isBlacklisted(address)` selector (`0xfe575a87`, live on ETH/Arb/Base/Polygon).
 pub const USDC_IS_BLACKLISTED_SELECTOR: &str = "0xfe575a87";
 /// Official TRON TRC-20 USDT contract (`getBlackListStatus(address)`).
@@ -30,17 +32,27 @@ pub struct OnChainScreenResult {
     pub checked_sources: Vec<String>,
 }
 
-/// Runs free, zero-API-key on-chain screening directly against our independent RPC pools:
-/// - **EVM:** Chainalysis Sanctions Oracle (automatically cross-querying Ethereum when `chain == Base`,
-///   where the oracle is not deployed!) + Ethereum USDT `isBlackListed` (cross-checked for all EVM chains!)
-///   + chain-native USDC `isBlacklisted` + `eth_getTransactionCount` fresh-wallet nonce!
-/// - **TRON:** `TR7NHq...` USDT `getBlackListStatus(address)` via `/wallet/triggerconstantcontract`.
-/// - **TON:** `TONAPI v2` `/accounts/{addr}` (`is_scam`, `status`) + `Toncenter v3` USDT `JettonWallet::get_status`.
+impl OnChainScreenResult {
+    /// Returns `true` when ZERO on-chain screening sources responded (network/RPC outage or invalid address),
+    /// feeding `OnChainRiskSignals::onchain_screening_degraded` so the risk engine fails SAFE instead of `Green/0`!
+    pub fn all_critical_checks_failed(&self) -> bool {
+        self.checked_sources.is_empty()
+    }
+}
+
+/// Runs free, zero-API-key on-chain screening concurrently against our independent RPC pools:
+/// - **EVM:** Chainalysis Sanctions Oracle (full fallback `[Ethereum, Arbitrum, Polygon, Bsc]` for Base & outages)
+///   plus Ethereum L1 USDT `isBlackListed`, Ethereum L1 Circle USDC `isBlacklisted` (cross-checked for ALL EVM
+///   chains including BSC), native-chain Circle USDC `isBlacklisted`, and `eth_getTransactionCount`.
+///   Security queries check up to 2 providers in parallel so ANY `true` flags sanctioned/frozen.
+/// - **TRON:** `TR7NHq...` USDT `getBlackListStatus(address)` across up to 2 independent TRON RPCs concurrently.
+/// - **TON:** `TONAPI v2` `/accounts/{addr}` (`is_scam`) + `Toncenter v3` USDT `JettonWallet::get_status`
+///   (checked for BOTH `USDT` and native `TON` deposits, with full multi-provider failover).
 pub async fn screen_sender_onchain<S: BuildHasher>(
     client: &reqwest::Client,
     pools: &HashMap<Chain, ChainRpcPool, S>,
     chain: Chain,
-    asset: Asset,
+    _asset: Asset,
     sender_addr: &str,
 ) -> OnChainScreenResult {
     if chain.is_evm() {
@@ -49,7 +61,7 @@ pub async fn screen_sender_onchain<S: BuildHasher>(
     if chain == Chain::Tron {
         return screen_tron_sender(client, pools, sender_addr).await;
     }
-    screen_ton_sender(client, pools, asset, sender_addr).await
+    screen_ton_sender(client, pools, sender_addr).await
 }
 
 async fn screen_evm_sender<S: BuildHasher>(
@@ -66,52 +78,91 @@ async fn screen_evm_sender<S: BuildHasher>(
     let oracle_data = format!("{CHAINALYSIS_IS_SANCTIONED_SELECTOR}{padded_20}");
     let tether_calldata = format!("{USDT_IS_BLACKLISTED_SELECTOR}{padded_20}");
     let circle_calldata = format!("{USDC_IS_BLACKLISTED_SELECTOR}{padded_20}");
+    let eip55 = evm_addr.to_eip55();
 
-    // 1. Chainalysis Sanctions Oracle: Base has NO deployment (`0x`) -> cross-query Ethereum (fallback Arbitrum)!
-    let oracle_chain = if chain == Chain::Base {
-        if pools.contains_key(&Chain::Ethereum) { Chain::Ethereum } else { Chain::Arbitrum }
+    // 1. Chainalysis Sanctions Oracle fallback order (Base has NO bytecode -> try ETH, Arb, Poly, BSC!)
+    let oracle_candidates: Vec<Chain> = if chain == Chain::Base {
+        vec![Chain::Ethereum, Chain::Arbitrum, Chain::Polygon, Chain::Bsc]
     } else {
-        chain
+        let mut v = vec![chain];
+        for fb in [Chain::Ethereum, Chain::Arbitrum] {
+            if fb != chain {
+                v.push(fb);
+            }
+        }
+        v
     };
-    if let Some(pool) = pools.get(&oracle_chain)
-        && let Some(hit) = evm_call_bool_failover(client, &pool.providers, CHAINALYSIS_SANCTIONS_ORACLE, &oracle_data).await
-    {
-        out.checked_sources.push(format!("chainalysis_oracle:{}", oracle_chain.as_str()));
+
+    let oracle_fut = async {
+        for cand in oracle_candidates {
+            if let Some(pool) = pools.get(&cand)
+                && let Some(hit) =
+                    evm_call_bool_fail_safe(client, &pool.providers, CHAINALYSIS_SANCTIONS_ORACLE, &oracle_data)
+                        .await
+            {
+                return Some((cand, hit));
+            }
+        }
+        None
+    };
+
+    // 2. Ethereum L1 USDT `isBlackListed` (cross-checked for ALL EVM chains!)
+    let tether_l1_fut = async {
+        let pool = pools.get(&Chain::Ethereum)?;
+        evm_call_bool_fail_safe(client, &pool.providers, ETH_USDT_CONTRACT, &tether_calldata).await
+    };
+
+    // 3. Ethereum L1 Circle USDC `isBlacklisted` (cross-checked for ALL EVM chains — closes BSC gap!)
+    let circle_l1_fut = async {
+        let pool = pools.get(&Chain::Ethereum)?;
+        evm_call_bool_fail_safe(client, &pool.providers, ETH_USDC_CONTRACT, &circle_calldata).await
+    };
+
+    // 4. Native-chain Circle USDC `isBlacklisted` (for Arbitrum, Base, Polygon — Ethereum already checked above)
+    let native_circle_fut = async {
+        if matches!(chain, Chain::Ethereum | Chain::Bsc) {
+            return None;
+        }
+        let usdc_spec = (PaymentRail { chain, asset: Asset::Usdc }).spec().ok()?;
+        let contract = usdc_spec.contract?;
+        let pool = pools.get(&chain)?;
+        evm_call_bool_fail_safe(client, &pool.providers, contract.address, &circle_calldata).await
+    };
+
+    // 5. Fresh-wallet nonce heuristic (`eth_getTransactionCount`)
+    let nonce_fut = async {
+        let pool = pools.get(&chain)?;
+        evm_tx_count_failover(client, &pool.providers, &eip55).await
+    };
+
+    let (oracle_res, tether_l1_res, circle_l1_res, native_circle_res, nonce_res) =
+        tokio::join!(oracle_fut, tether_l1_fut, circle_l1_fut, native_circle_fut, nonce_fut);
+
+    if let Some((used_chain, hit)) = oracle_res {
+        out.checked_sources.push(format!("chainalysis_oracle:{}", used_chain.as_str()));
         if hit {
             out.is_sanctioned = true;
         }
     }
-
-    // 2. Ethereum L1 USDT `isBlackListed` (cross-checked for ALL EVM chains since BSC/Arb/Poly USDT revert!)
-    if let Some(eth_pool) = pools.get(&Chain::Ethereum)
-        && let Some(hit) = evm_call_bool_failover(client, &eth_pool.providers, ETH_USDT_CONTRACT, &tether_calldata).await
-    {
+    if let Some(hit) = tether_l1_res {
         out.checked_sources.push("eth_usdt_blacklist".to_owned());
         if hit {
             out.is_token_frozen = true;
         }
     }
-
-    // 3. Native Circle USDC `isBlacklisted` (live-supported on ETH, Arbitrum, Base, Polygon)
-    if let Ok(usdc_spec) = (PaymentRail { chain, asset: Asset::Usdc }).spec()
-        && let Some(contract) = usdc_spec.contract
-        && chain != Chain::Bsc
-        && let Some(pool) = pools.get(&chain)
-        && let Some(hit) = evm_call_bool_failover(client, &pool.providers, contract.address, &circle_calldata).await
-    {
+    if let Some(hit) = circle_l1_res {
+        out.checked_sources.push("eth_usdc_blacklist".to_owned());
+        if hit {
+            out.is_token_frozen = true;
+        }
+    }
+    if let Some(hit) = native_circle_res {
         out.checked_sources.push(format!("{}_usdc_blacklist", chain.as_str()));
         if hit {
             out.is_token_frozen = true;
         }
     }
-
-    // 4. Fresh-wallet nonce heuristic (`eth_getTransactionCount`)
-    if let Some(pool) = pools.get(&chain)
-        && let Some(nonce) = evm_tx_count_failover(client, &pool.providers, &evm_addr.to_eip55()).await
-    {
-        out.sender_tx_count = Some(nonce);
-    }
-
+    out.sender_tx_count = nonce_res;
     out
 }
 
@@ -136,32 +187,70 @@ async fn screen_tron_sender<S: BuildHasher>(
         "visible": true
     });
 
-    for ep in &pool.providers {
-        let url = format!("{}/wallet/triggerconstantcontract", ep.url.trim_end_matches('/'));
-        let Ok(resp) = client.post(&url).json(&payload).send().await else { continue };
-        let Ok(resp_ok) = resp.error_for_status() else { continue };
-        let Ok(val) = read_bounded_json(resp_ok, &ep.name, MAX_RPC_RESPONSE_BYTES).await else { continue };
-        if let Some(hex_word) = val
-            .get("constant_result")
-            .and_then(serde_json::Value::as_array)
-            .and_then(|arr| arr.first())
-            .and_then(serde_json::Value::as_str)
-            && let Some(is_bl) = decode_abi_bool(hex_word)
-        {
-            out.checked_sources.push(format!("tron_usdt_blacklist:{}", ep.name));
-            if is_bl {
-                out.is_token_frozen = true;
+    // Query up to 2 providers concurrently so a single stale/rogue RPC returning false cannot mask a true freeze!
+    let mut any_ok = false;
+    let mut any_true = false;
+    if pool.providers.len() >= 2 {
+        let (r1, r2) = tokio::join!(
+            tron_blacklist_once(client, &pool.providers[0], &payload),
+            tron_blacklist_once(client, &pool.providers[1], &payload),
+        );
+        for (ep, res) in [(&pool.providers[0], r1), (&pool.providers[1], r2)] {
+            if let Some(is_bl) = res {
+                any_ok = true;
+                out.checked_sources.push(format!("tron_usdt_blacklist:{}", ep.name));
+                if is_bl {
+                    any_true = true;
+                }
             }
-            break;
+        }
+        if !any_ok {
+            for ep in &pool.providers[2..] {
+                if let Some(is_bl) = tron_blacklist_once(client, ep, &payload).await {
+                    any_ok = true;
+                    out.checked_sources.push(format!("tron_usdt_blacklist:{}", ep.name));
+                    if is_bl {
+                        any_true = true;
+                    }
+                    break;
+                }
+            }
+        }
+    } else if let Some(ep) = pool.providers.first()
+        && let Some(is_bl) = tron_blacklist_once(client, ep, &payload).await
+    {
+        any_ok = true;
+        out.checked_sources.push(format!("tron_usdt_blacklist:{}", ep.name));
+        if is_bl {
+            any_true = true;
         }
     }
+    if any_ok && any_true {
+        out.is_token_frozen = true;
+    }
     out
+}
+
+async fn tron_blacklist_once(
+    client: &reqwest::Client,
+    ep: &ProviderEndpoint,
+    payload: &serde_json::Value,
+) -> Option<bool> {
+    let url = format!("{}/wallet/triggerconstantcontract", ep.url.trim_end_matches('/'));
+    let resp = client.post(&url).json(payload).send().await.ok()?;
+    let resp_ok = resp.error_for_status().ok()?;
+    let val = read_bounded_json(resp_ok, &ep.name, MAX_RPC_RESPONSE_BYTES).await.ok()?;
+    let hex_word = val
+        .get("constant_result")
+        .and_then(serde_json::Value::as_array)
+        .and_then(|arr| arr.first())
+        .and_then(serde_json::Value::as_str)?;
+    decode_abi_bool(hex_word)
 }
 
 async fn screen_ton_sender<S: BuildHasher>(
     client: &reqwest::Client,
     pools: &HashMap<Chain, ChainRpcPool, S>,
-    asset: Asset,
     sender_addr: &str,
 ) -> OnChainScreenResult {
     let mut out = OnChainScreenResult::default();
@@ -173,62 +262,78 @@ async fn screen_ton_sender<S: BuildHasher>(
     };
     let uq = ton_addr.to_non_bounceable_uq();
 
-    // 1. TONAPI v2 free account reputation (`is_scam` + account status)
-    if let Some(ta) = pool.providers.iter().find(|p| p.name.contains("tonapi")) {
-        let url = format!("{}/accounts/{uq}", ta.url.trim_end_matches('/'));
-        if let Ok(resp) = client.get(&url).send().await
-            && let Ok(resp_ok) = resp.error_for_status()
-            && let Ok(val) = read_bounded_json(resp_ok, &ta.name, MAX_RPC_RESPONSE_BYTES).await
-        {
-            out.checked_sources.push("tonapi_account_reputation".to_owned());
-            if val.get("is_scam").and_then(serde_json::Value::as_bool) == Some(true) {
-                out.is_ton_scam = true;
-            }
+    // 1. TONAPI v2 free account reputation (`is_scam`) with full multi-provider failover
+    let tonapi_fut = async {
+        for ta in pool.providers.iter().filter(|p| p.name.contains("tonapi")) {
+            let url = format!("{}/accounts/{uq}", ta.url.trim_end_matches('/'));
+            let Ok(resp) = client.get(&url).send().await else { continue };
+            let Ok(resp_ok) = resp.error_for_status() else { continue };
+            let Ok(val) = read_bounded_json(resp_ok, &ta.name, MAX_RPC_RESPONSE_BYTES).await else { continue };
+            let is_scam = val.get("is_scam").and_then(serde_json::Value::as_bool) == Some(true);
+            return Some(is_scam);
         }
-    }
+        None
+    };
 
-    // 2. Toncenter v3 TON USDT JettonWallet `get_status` (non-zero = issuer frozen!)
-    if asset == Asset::Usdt
-        && let Some(tc) = pool.providers.iter().find(|p| p.name.contains("toncenter"))
-    {
-        let base = tc.url.trim_end_matches('/');
-        let jw_url = format!("{base}/jetton/wallets?owner_address={uq}&jetton_address={TON_USDT_MASTER}&limit=1");
-        if let Ok(resp) = client.get(&jw_url).send().await
-            && let Ok(resp_ok) = resp.error_for_status()
-            && let Ok(val) = read_bounded_json(resp_ok, &tc.name, MAX_RPC_RESPONSE_BYTES).await
-            && let Some(jw_addr) = val
+    // 2. Toncenter v3 TON USDT JettonWallet `get_status` (checked for BOTH USDT & native TON senders!)
+    let toncenter_fut = async {
+        for tc in pool.providers.iter().filter(|p| p.name.contains("toncenter")) {
+            let base = tc.url.trim_end_matches('/');
+            let jw_url = format!("{base}/jetton/wallets?owner_address={uq}&jetton_address={TON_USDT_MASTER}&limit=1");
+            let Ok(resp) = client.get(&jw_url).send().await else { continue };
+            let Ok(resp_ok) = resp.error_for_status() else { continue };
+            let Ok(val) = read_bounded_json(resp_ok, &tc.name, MAX_RPC_RESPONSE_BYTES).await else { continue };
+            let Some(jw_addr) = val
                 .get("jetton_wallets")
                 .and_then(serde_json::Value::as_array)
                 .and_then(|a| a.first())
                 .and_then(|w| w.get("address"))
                 .and_then(serde_json::Value::as_str)
-        {
+            else {
+                // Sender has no TON USDT jetton wallet -> cleanly checked, not frozen
+                return Some(false);
+            };
             let run_url = format!("{base}/runGetMethod");
             let body = json!({ "address": jw_addr, "method": "get_status", "stack": [] });
-            if let Ok(st_resp) = client.post(&run_url).json(&body).send().await
-                && let Ok(st_ok) = st_resp.error_for_status()
-                && let Ok(st_val) = read_bounded_json(st_ok, &tc.name, MAX_RPC_RESPONSE_BYTES).await
-                && st_val.get("exit_code").and_then(serde_json::Value::as_i64) == Some(0)
-            {
-                out.checked_sources.push("ton_usdt_jetton_get_status".to_owned());
-                if let Some(status_hex) = st_val
-                    .get("stack")
-                    .and_then(serde_json::Value::as_array)
-                    .and_then(|s| s.first())
-                    .and_then(|item| item.get("value"))
-                    .and_then(serde_json::Value::as_str)
-                    && status_hex != "0x0"
-                    && status_hex != "0"
-                {
-                    out.is_token_frozen = true;
-                }
+            let Ok(st_resp) = client.post(&run_url).json(&body).send().await else { continue };
+            let Ok(st_ok) = st_resp.error_for_status() else { continue };
+            let Ok(st_val) = read_bounded_json(st_ok, &tc.name, MAX_RPC_RESPONSE_BYTES).await else { continue };
+            if st_val.get("exit_code").and_then(serde_json::Value::as_i64) != Some(0) {
+                continue;
             }
+            if let Some(status_raw) = st_val
+                .get("stack")
+                .and_then(serde_json::Value::as_array)
+                .and_then(|s| s.first())
+                .and_then(|item| item.get("value"))
+                .and_then(serde_json::Value::as_str)
+                && let Some(status_num) = parse_ton_stack_num(status_raw)
+            {
+                return Some(status_num != 0);
+            }
+        }
+        None
+    };
+
+    let (tonapi_res, toncenter_res) = tokio::join!(tonapi_fut, toncenter_fut);
+    if let Some(is_scam) = tonapi_res {
+        out.checked_sources.push("tonapi_account_reputation".to_owned());
+        if is_scam {
+            out.is_ton_scam = true;
+        }
+    }
+    if let Some(is_frozen) = toncenter_res {
+        out.checked_sources.push("ton_usdt_jetton_get_status".to_owned());
+        if is_frozen {
+            out.is_token_frozen = true;
         }
     }
     out
 }
 
-async fn evm_call_bool_failover(
+/// Fail-safe EVM `eth_call` boolean check: queries up to 2 providers concurrently and returns `Some(true)`
+/// if **ANY** responding provider flags `true` (defeats a single stale/rogue RPC masking a sanctions hit!).
+async fn evm_call_bool_fail_safe(
     client: &reqwest::Client,
     providers: &[ProviderEndpoint],
     contract: &str,
@@ -240,17 +345,52 @@ async fn evm_call_bool_failover(
         "method": "eth_call",
         "params": [{ "to": contract, "data": data }, "latest"]
     });
+    if providers.len() >= 2 {
+        let (r1, r2) = tokio::join!(
+            evm_call_bool_once(client, &providers[0], &payload),
+            evm_call_bool_once(client, &providers[1], &payload),
+        );
+        match (r1, r2) {
+            (Some(true), _) | (_, Some(true)) => return Some(true),
+            (Some(false), _) | (_, Some(false)) => return Some(false),
+            (None, None) => {
+                for ep in &providers[2..] {
+                    if let Some(parsed) = evm_call_bool_once(client, ep, &payload).await {
+                        return Some(parsed);
+                    }
+                }
+                return None;
+            }
+        }
+    }
     for ep in providers {
-        let Ok(resp) = client.post(&ep.url).json(&payload).send().await else { continue };
-        let Ok(resp_ok) = resp.error_for_status() else { continue };
-        let Ok(val) = read_bounded_json(resp_ok, &ep.name, MAX_RPC_RESPONSE_BYTES).await else { continue };
-        if let Some(hex_res) = val.get("result").and_then(serde_json::Value::as_str)
-            && let Some(parsed) = decode_abi_bool(hex_res)
-        {
+        if let Some(parsed) = evm_call_bool_once(client, ep, &payload).await {
             return Some(parsed);
         }
     }
     None
+}
+
+async fn evm_call_bool_once(
+    client: &reqwest::Client,
+    ep: &ProviderEndpoint,
+    payload: &serde_json::Value,
+) -> Option<bool> {
+    let resp = client.post(&ep.url).json(payload).send().await.ok()?;
+    let resp_ok = resp.error_for_status().ok()?;
+    let val = read_bounded_json(resp_ok, &ep.name, MAX_RPC_RESPONSE_BYTES).await.ok()?;
+    let hex_res = val.get("result").and_then(serde_json::Value::as_str)?;
+    decode_abi_bool(hex_res)
+}
+
+/// Parses a `Toncenter v3` `runGetMethod` numeric stack value (`"0x0"`, `"0x00"`, `"0"`, `"0x3"`, `"3"`).
+pub fn parse_ton_stack_num(raw: &str) -> Option<u64> {
+    let trimmed = raw.trim();
+    if let Some(hex_body) = trimmed.strip_prefix("0x").or_else(|| trimmed.strip_prefix("0X")) {
+        u64::from_str_radix(hex_body, 16).ok()
+    } else {
+        trimmed.parse::<u64>().ok()
+    }
 }
 
 async fn evm_tx_count_failover(

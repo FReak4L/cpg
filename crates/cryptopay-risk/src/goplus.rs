@@ -1,7 +1,7 @@
 use std::time::Duration;
 
 use cryptopay_chains::read_bounded_json;
-use cryptopay_types::Chain;
+use cryptopay_types::{Chain, EvmAddress, TronAddress};
 use serde::{Deserialize, Serialize};
 
 use crate::error::RiskError;
@@ -39,8 +39,9 @@ pub struct GoPlusFlags {
     pub triggered_names: Vec<String>,
 }
 
-/// Queries `GoPlus` free `/api/v1/address_security/{addr}?chain_id={id}` with strict `2.5s` timeout
-/// and `128 KiB` response cap. Returns empty flags cleanly for unsupported chains (`TON`).
+/// Queries `GoPlus` free `/api/v1/address_security/{addr}?chain_id={id}` with strict `2.5s` timeout,
+/// strict canonical address validation, `128 KiB` response cap, and HTTP-200 soft-error detection (`code != 1`).
+/// Returns empty flags cleanly for unsupported chains (`TON`).
 pub async fn query_goplus_address_security(
     client: &reqwest::Client,
     base_url: &str,
@@ -50,10 +51,15 @@ pub async fn query_goplus_address_security(
     let Some(chain_id) = goplus_chain_id(chain) else {
         return Ok(GoPlusFlags::default());
     };
-    let clean_addr = address.trim();
-    if clean_addr.is_empty() || clean_addr.contains(['/', '?', '#', '&']) {
-        return Err(RiskError::UnsafeInput("invalid address for GoPlus query"));
-    }
+    let clean_addr = if chain.is_evm() {
+        EvmAddress::parse(address)
+            .map_err(|_| RiskError::UnsafeInput("invalid EVM address for GoPlus query"))?
+            .to_eip55()
+    } else {
+        TronAddress::parse_base58(address)
+            .map_err(|_| RiskError::UnsafeInput("invalid TRON address for GoPlus query"))?
+            .to_base58()
+    };
     let url = format!(
         "{}/api/v1/address_security/{clean_addr}?chain_id={chain_id}",
         base_url.trim_end_matches('/')
@@ -65,16 +71,23 @@ pub async fn query_goplus_address_security(
         .await
         .map_err(|e| RiskError::UpstreamUnavailable {
             provider: "goplus".to_owned(),
-            detail: e.to_string(),
+            detail: if e.is_timeout() { "timeout".to_owned() } else { "transport_error".to_owned() },
         })?
         .error_for_status()
         .map_err(|e| RiskError::UpstreamUnavailable {
             provider: "goplus".to_owned(),
-            detail: e.to_string(),
+            detail: format!("http_status_{}", e.status().map_or(0, |s| s.as_u16())),
         })?;
     let json_val = read_bounded_json(resp, "goplus", MAX_GOPLUS_BYTES).await.map_err(|e| {
         RiskError::UpstreamUnavailable { provider: "goplus".to_owned(), detail: e.to_string() }
     })?;
+    let api_code = json_val.get("code").and_then(serde_json::Value::as_i64);
+    if api_code != Some(1) {
+        return Err(RiskError::UpstreamUnavailable {
+            provider: "goplus".to_owned(),
+            detail: format!("goplus_api_code_{}", api_code.unwrap_or(-1)),
+        });
+    }
     Ok(parse_goplus_response(&json_val))
 }
 

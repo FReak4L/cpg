@@ -52,6 +52,9 @@ pub struct OnChainRiskSignals {
     pub verified_cex_sender: bool,
     /// Sender wallet is brand-new (`< 24h` / `nonce <= 3`) AND funded by a no-KYC bridge/swap on high-value order (`>= $150`).
     pub fresh_bridge_funded_high_value: bool,
+    /// Fail-safe signal: ALL critical on-chain screening RPCs failed (`checked_sources.is_empty()`),
+    /// preventing silent fail-open `Green/0` settlement during an RPC outage or attack.
+    pub onchain_screening_degraded: bool,
 }
 
 /// Behavioral, network-layer & anti-triangle-scam signals observed at HTTP checkout time.
@@ -111,7 +114,7 @@ pub fn evaluate_risk(
         reasons.push("stablecoin_issuer_blacklisted".to_owned());
     }
     if onchain.ton_scam_flag {
-        score = score.saturating_add(85);
+        score = score.saturating_add(100);
         hard_veto = true;
         reasons.push("ton_scam_flagged".to_owned());
     }
@@ -136,6 +139,12 @@ pub fn evaluate_risk(
             score = score.saturating_add(35);
             reasons.push("commercial_kyt_medium_risk".to_owned());
         }
+    }
+
+    // --- 2b. Fail-Safe Guard when ALL live on-chain screening sources failed ---
+    if onchain.onchain_screening_degraded {
+        score = score.saturating_add(40);
+        reasons.push("onchain_screening_unavailable_fail_safe".to_owned());
     }
 
     // --- 3. CEX-Attenuated On-Chain Heuristics ---
@@ -174,6 +183,9 @@ pub fn evaluate_risk(
         reasons.push("overpayment_anomaly_gt_120pct".to_owned());
     }
 
+    if hard_veto {
+        score = 100;
+    }
     let capped = u8::try_from(score.min(100)).unwrap_or(100);
     let band = match capped {
         0..=29 => RiskBand::Green,

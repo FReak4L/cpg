@@ -1,3 +1,6 @@
+use std::net::IpAddr;
+
+use cryptopay_types::{EvmAddress, TonAddress, TronAddress};
 use sha2::{Digest, Sha256};
 
 /// Exact in-RAM size of the lock-free `ThreatBloom` filter: `256 KiB` (`2,097,152` bits = `2^21`).
@@ -74,14 +77,14 @@ impl ThreatBloom {
         self.might_contain_raw(key.as_bytes())
     }
 
-    /// Inserts an exact IP string (`IPv4` or `IPv6`) into the bad-IP namespace.
+    /// Inserts an exact IP string (`IPv4`, `IPv6`, or IPv4-mapped `::ffff:a.b.c.d`) into the bad-IP namespace.
     pub fn insert_ip(&mut self, ip: &str) {
-        let key = format!("ip:{}", ip.trim().to_ascii_lowercase());
+        let key = format!("ip:{}", normalize_ip(ip));
         self.insert_raw(key.as_bytes());
     }
 
     pub fn might_contain_ip(&self, ip: &str) -> bool {
-        let key = format!("ip:{}", ip.trim().to_ascii_lowercase());
+        let key = format!("ip:{}", normalize_ip(ip));
         self.might_contain_raw(key.as_bytes())
     }
 
@@ -106,14 +109,45 @@ impl ThreatBloom {
     }
 }
 
-/// Normalizes addresses deterministically (lowercase for EVM hex; case-preserving Base58/Base64 for TRON/TON).
+/// Canonicalizes addresses deterministically across ALL wire representations to prevent cross-format AML evasion:
+/// - `"evm"`: strict lowercase `0x<40-hex>` (identical across EIP-55, lowercase, and `0X` inputs).
+/// - `"tron"`: canonical `Base58Check` `T...` (identical across `T...` and `41<40-hex>` inputs).
+/// - `"ton"`: canonical raw `<wc>:<64-lowercase-hex>` (identical across `EQ...`, `UQ...`, and `0:...` inputs!).
 pub fn normalize_addr(chain_family: &str, raw: &str) -> String {
     let trimmed = raw.trim();
     if chain_family.eq_ignore_ascii_case("evm") {
-        trimmed.to_ascii_lowercase()
-    } else {
-        trimmed.to_owned()
+        if let Ok(a) = EvmAddress::parse(trimmed) {
+            return format!("0x{}", hex::encode(a.as_bytes()));
+        }
+        return trimmed.to_ascii_lowercase();
     }
+    if chain_family.eq_ignore_ascii_case("tron") {
+        if let Ok(a) = TronAddress::parse(trimmed) {
+            return a.to_base58();
+        }
+        return trimmed.to_owned();
+    }
+    if chain_family.eq_ignore_ascii_case("ton") {
+        if let Ok(a) = TonAddress::parse(trimmed) {
+            return a.to_raw();
+        }
+        return trimmed.to_owned();
+    }
+    trimmed.to_owned()
+}
+
+/// Canonicalizes IP strings via `IpAddr`, unwrapping IPv4-mapped IPv6 (`::ffff:1.2.3.4` -> `1.2.3.4`)
+/// and compressing leading-zero IPv6 (`2001:0db8::1` -> `2001:db8::1`).
+pub fn normalize_ip(raw: &str) -> String {
+    let trimmed = raw.trim();
+    if let Ok(ip) = trimmed.parse::<IpAddr>() {
+        let canonical = match ip {
+            IpAddr::V4(v4) => IpAddr::V4(v4),
+            IpAddr::V6(v6) => v6.to_ipv4_mapped().map_or(IpAddr::V6(v6), IpAddr::V4),
+        };
+        return canonical.to_string();
+    }
+    trimmed.to_ascii_lowercase()
 }
 
 fn hash_pair(bytes: &[u8]) -> (u64, u64) {
