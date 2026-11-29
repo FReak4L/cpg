@@ -717,6 +717,26 @@ dependencies = [
 ]
 
 [[package]]
+name = "cryptopay-risk"
+version = "0.1.0"
+dependencies = [
+ "arc-swap",
+ "cryptopay-chains",
+ "cryptopay-types",
+ "getrandom 0.4.3",
+ "hex",
+ "reqwest",
+ "serde",
+ "serde_json",
+ "sha2 0.11.2",
+ "subtle",
+ "thiserror",
+ "tokio",
+ "url",
+ "zeroize",
+]
+
+[[package]]
 name = "cryptopay-server"
 version = "0.1.0"
 dependencies = [

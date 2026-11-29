@@ -4,6 +4,7 @@ members = [
     "crates/cryptopay-types",
     "crates/cryptopay-crypto",
     "crates/cryptopay-chains",
+    "crates/cryptopay-risk",
     "crates/cryptopay-server",
     "crates/cryptopay-offline-keygen",
 ]
