@@ -322,6 +322,25 @@ impl CanonicalAddress {
         let last = full[full.len() - 6..].to_owned();
         (first, mid, last)
     }
+
+    /// 3-zone 16-character visual checksum `(first_6, pre_mid, mid_4, post_mid, last_6)` defeating
+    /// vanity Address-Poisoning attacks that only spoof the first 6 and last 6 characters.
+    pub fn visual_checksum_3zone(&self) -> (String, String, String, String, String) {
+        let full = self.to_display_string();
+        if full.len() < 18 {
+            return (full, String::new(), String::new(), String::new(), String::new());
+        }
+        let mid_start = (full.len() / 2).saturating_sub(2);
+        let mid_end = mid_start + 4;
+        let tail_start = full.len() - 6;
+        (
+            full[..6].to_owned(),
+            full[6..mid_start].to_owned(),
+            full[mid_start..mid_end].to_owned(),
+            full[mid_end..tail_start].to_owned(),
+            full[tail_start..].to_owned(),
+        )
+    }
 }
 
 #[cfg(test)]
@@ -362,6 +381,19 @@ mod tests {
         // Bare EVM 0x address MUST be rejected by TronAddress::parse & parse_base58!
         assert!(TronAddress::parse("0xA0b86991c6218b36c1d19D4a2e9Eb0cE3606eB48").is_err());
         assert!(TronAddress::parse_base58("0xA0b86991c6218b36c1d19D4a2e9Eb0cE3606eB48").is_err());
+
+        // 3-zone 16-char visual checksum reconstructs exact address across EVM, TRON, TON
+        for canon in [
+            CanonicalAddress::Evm(EvmAddress::parse("0x71C7656EC7ab88b098defB751B7401B5f6d8976F").unwrap()),
+            CanonicalAddress::Tron(TronAddress::parse_base58("TR7NHqjeKQxGTCi8q8ZY4pL8otSzgjLj6t").unwrap()),
+            CanonicalAddress::Ton(TonAddress::new(0, [0x42_u8; 32])),
+        ] {
+            let (head, pre, mid, post, tail) = canon.visual_checksum_3zone();
+            assert_eq!(head.len(), 6);
+            assert_eq!(mid.len(), 4);
+            assert_eq!(tail.len(), 6);
+            assert_eq!(format!("{head}{pre}{mid}{post}{tail}"), canon.to_display_string());
+        }
 
         // Extreme boundaries [0x00; 20] & [0xff; 20] MUST always encode to 34-char Base58 starting with 'T'
         let min_tron = TronAddress::from_bytes([0x00; 20]).to_base58();

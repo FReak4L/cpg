@@ -19,16 +19,36 @@ use crate::error::ServerError;
 
 /// Embedded initial PostgreSQL 16 schema (`migrations/0001_init.sql`).
 pub const INIT_SQL: &str = include_str!("../../../migrations/0001_init.sql");
+/// Embedded v5.4 additive Airlock, Risk, Threat-Intel & Hardened Link migration (`migrations/0002_v54_airlock_risk_antiphishing.sql`).
+pub const V54_MIGRATION_SQL: &str =
+    include_str!("../../../migrations/0002_v54_airlock_risk_antiphishing.sql");
 
-/// Applies `0001_init.sql` idempotently when the `invoices` table does not yet exist.
+/// Applies `0001_init.sql` and `0002_v54_airlock_risk_antiphishing.sql` idempotently via `schema_migrations`.
 pub async fn ensure_schema(pool: &PgPool) -> Result<(), ServerError> {
-    let exists: bool = sqlx::query_scalar(
+    let has_invoices: bool = sqlx::query_scalar(
         "SELECT EXISTS (SELECT 1 FROM information_schema.tables WHERE table_schema = 'public' AND table_name = 'invoices')",
     )
     .fetch_one(pool)
     .await?;
-    if !exists {
+    if !has_invoices {
         sqlx::raw_sql(INIT_SQL).execute(pool).await?;
+    }
+    let has_migrations_table: bool = sqlx::query_scalar(
+        "SELECT EXISTS (SELECT 1 FROM information_schema.tables WHERE table_schema = 'public' AND table_name = 'schema_migrations')",
+    )
+    .fetch_one(pool)
+    .await?;
+    let v54_applied: bool = if has_migrations_table {
+        sqlx::query_scalar(
+            "SELECT EXISTS (SELECT 1 FROM schema_migrations WHERE version = '0002_v54_airlock_risk_antiphishing')",
+        )
+        .fetch_one(pool)
+        .await?
+    } else {
+        false
+    };
+    if !v54_applied {
+        sqlx::raw_sql(V54_MIGRATION_SQL).execute(pool).await?;
     }
     Ok(())
 }

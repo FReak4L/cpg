@@ -19,6 +19,26 @@ pub enum InvoiceState {
     Expired,
     LatePaymentDetected,
     ReorgedHold,
+    /// Isolated on-chain deposit held on an Airlock child address due to AML/KYT risk (`score >= 60` or hard veto).
+    /// NEVER auto-delivers goods and NEVER sweeps into the clean Cold Vault without explicit admin clearance!
+    QuarantinedAmlHold,
+}
+
+/// Airlock vault custody/cleanliness lifecycle state for per-invoice isolated deposit addresses.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum AirlockStatus {
+    PendingScreening,
+    CleanReadyToSweep,
+    QuarantinedBurned,
+    SweptToCold,
+}
+
+impl AirlockStatus {
+    /// Returns `true` ONLY when this Airlock address passed AML screening and is safe to sweep into the clean Cold Vault.
+    pub const fn is_sweepable(self) -> bool {
+        matches!(self, Self::CleanReadyToSweep)
+    }
 }
 
 impl InvoiceState {
@@ -49,7 +69,8 @@ impl InvoiceState {
                         | Self::Confirmed
                         | Self::Underpaid
                         | Self::Overpaid
-                        | Self::Expired,
+                        | Self::Expired
+                        | Self::QuarantinedAmlHold,
                 )
                 | (
                     Self::DetectedUnconfirmed,
@@ -57,20 +78,33 @@ impl InvoiceState {
                         | Self::Confirmed
                         | Self::Underpaid
                         | Self::Overpaid
-                        | Self::Expired,
+                        | Self::Expired
+                        | Self::QuarantinedAmlHold,
                 )
                 | (
                     Self::Confirming,
-                    Self::Confirmed | Self::Underpaid | Self::Overpaid | Self::ReorgedHold,
+                    Self::Confirmed
+                        | Self::Underpaid
+                        | Self::Overpaid
+                        | Self::ReorgedHold
+                        | Self::QuarantinedAmlHold,
                 )
                 | (
                     Self::Underpaid,
-                    Self::Confirming | Self::Confirmed | Self::Overpaid | Self::Expired,
+                    Self::Confirming
+                        | Self::Confirmed
+                        | Self::Overpaid
+                        | Self::Expired
+                        | Self::QuarantinedAmlHold,
                 )
                 | (Self::Expired, Self::LatePaymentDetected)
-                | (Self::LatePaymentDetected, Self::Confirmed | Self::Overpaid | Self::Underpaid)
+                | (
+                    Self::LatePaymentDetected,
+                    Self::Confirmed | Self::Overpaid | Self::Underpaid | Self::QuarantinedAmlHold,
+                )
                 | (Self::Confirmed | Self::Overpaid, Self::ReorgedHold)
                 | (Self::ReorgedHold, Self::Confirmed | Self::Overpaid | Self::Expired)
+                | (Self::QuarantinedAmlHold, Self::Confirmed | Self::Overpaid | Self::Underpaid)
         );
         if allowed {
             Ok(next)
@@ -107,7 +141,7 @@ impl InvoiceState {
             }
             Self::Created | Self::AwaitingPayment => AccsellGatewayOutcome::CurrentlyUnpaid,
             Self::Underpaid => AccsellGatewayOutcome::AmountMismatch,
-            Self::ReorgedHold => AccsellGatewayOutcome::Unresolved,
+            Self::ReorgedHold | Self::QuarantinedAmlHold => AccsellGatewayOutcome::Unresolved,
             Self::Expired => {
                 if now_unix < late_grace_until_unix {
                     AccsellGatewayOutcome::CurrentlyUnpaid
@@ -170,5 +204,23 @@ mod tests {
         assert_eq!(InvoiceState::AwaitingPayment.check_rail_switch(0).unwrap(), 1);
         assert!(InvoiceState::AwaitingPayment.check_rail_switch(MAX_RAIL_SWITCHES).is_err());
         assert!(InvoiceState::DetectedUnconfirmed.check_rail_switch(0).is_err());
+    }
+
+    #[test]
+    fn quarantined_aml_hold_maps_to_accsell_unresolved_and_blocks_regression() {
+        let q = InvoiceState::AwaitingPayment
+            .transition_to(InvoiceState::QuarantinedAmlHold)
+            .unwrap();
+        assert!(!q.is_settled());
+        assert!(!q.holds_active_slot());
+        assert_eq!(q.to_accsell_outcome(1_000, 2_000), AccsellGatewayOutcome::Unresolved);
+        assert!(q.transition_to(InvoiceState::AwaitingPayment).is_err());
+        assert_eq!(q.transition_to(InvoiceState::Confirmed).unwrap(), InvoiceState::Confirmed);
+        assert_eq!(
+            serde_json::to_string(&AirlockStatus::QuarantinedBurned).unwrap(),
+            "\"quarantined_burned\""
+        );
+        assert!(AirlockStatus::CleanReadyToSweep.is_sweepable());
+        assert!(!AirlockStatus::QuarantinedBurned.is_sweepable());
     }
 }

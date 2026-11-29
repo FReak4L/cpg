@@ -25,6 +25,10 @@ pub enum ProblemCode {
     ChainTemporarilyUnavailable,
     OracleUnavailable,
     AmountBelowChainMinimum,
+    AmlQuarantined,
+    PowRequired,
+    OriginMismatch,
+    LinkExpiredOrRevoked,
 }
 
 impl ProblemCode {
@@ -51,6 +55,10 @@ impl ProblemCode {
             Self::ChainTemporarilyUnavailable => "ارتباط با نودهای این شبکه موقتاً ناپایدار است؛ لطفاً شبکه دیگری انتخاب کنید یا کمی بعد تلاش کنید.",
             Self::OracleUnavailable => "نرخ لحظه‌ای غیرمتمرکز این ارز موقتاً در دسترس نیست؛ لطفاً با استیبل‌کوین (USDT/USDC) پرداخت کنید.",
             Self::AmountBelowChainMinimum => "مبلغ کمتر از حداقل مجاز این شبکه برای پوشش هزینه فعال‌سازی کیف پول است.",
+            Self::AmlQuarantined => "این تراکنش در بررسی امنیتی و پاکی وجوه نیاز به تایید دستی دارد؛ لطفاً با پشتیبانی تماس بگیرید.",
+            Self::PowRequired => "اعتبارسنجی امنیتی ضد ربات نامعتبر یا منقضی شده است؛ لطفاً دوباره تلاش کنید.",
+            Self::OriginMismatch => "دامنه درخواست‌شده با دامنه رسمی درگاه مطابقت ندارد.",
+            Self::LinkExpiredOrRevoked => "این لینک پرداخت منقضی، غیرفعال یا تکمیل ظرفیت شده است.",
         }
     }
 }
@@ -83,6 +91,23 @@ impl TypesError {
             Self::SlotExhausted => ProblemCode::SlotExhausted,
             Self::InvalidTransition { .. } => ProblemCode::InvalidStateTransition,
             Self::RailSwitchLimitExceeded(_) => ProblemCode::RailSwitchLimitReached,
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn v54_problem_codes_expose_persian_messages() {
+        for code in [
+            ProblemCode::AmlQuarantined,
+            ProblemCode::PowRequired,
+            ProblemCode::OriginMismatch,
+            ProblemCode::LinkExpiredOrRevoked,
+        ] {
+            assert_ne!(code.message_fa(), "");
         }
     }
 }
