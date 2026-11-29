@@ -18,6 +18,13 @@ pub enum ProblemCode {
     TimestampSkewed,
     RateLimited,
     CryptoOperationFailed,
+    TxPendingFinality,
+    TxFailedOnChain,
+    FakeTokenContract,
+    PreInvoiceTxRejected,
+    ChainTemporarilyUnavailable,
+    OracleUnavailable,
+    AmountBelowChainMinimum,
 }
 
 impl ProblemCode {
@@ -37,6 +44,13 @@ impl ProblemCode {
             Self::TimestampSkewed => "اختلاف زمان درخواست بیش از حد مجاز است.",
             Self::RateLimited => "تعداد درخواست‌ها بیش از حد مجاز است؛ لطفاً کمی صبر کنید.",
             Self::CryptoOperationFailed => "خطا در عملیات رمزنگاری یا احراز هویت.",
+            Self::TxPendingFinality => "تراکنش در شبکه دیده شده اما هنوز به تایید نهایی نرسیده است؛ لطفاً چند لحظه صبر کنید.",
+            Self::TxFailedOnChain => "تراکنش در بلاک‌چین ناموفق (Revert / Out of Energy / Bounced) بوده و مبلغی واریز نشده است.",
+            Self::FakeTokenContract => "قرارداد توکن ارسال‌شده با قرارداد رسمی شبکه مطابقت ندارد و تایید نمی‌شود.",
+            Self::PreInvoiceTxRejected => "این تراکنش مربوط به قبل از ایجاد فاکتور است و قابل استفاده نیست.",
+            Self::ChainTemporarilyUnavailable => "ارتباط با نودهای این شبکه موقتاً ناپایدار است؛ لطفاً شبکه دیگری انتخاب کنید یا کمی بعد تلاش کنید.",
+            Self::OracleUnavailable => "نرخ لحظه‌ای غیرمتمرکز این ارز موقتاً در دسترس نیست؛ لطفاً با استیبل‌کوین (USDT/USDC) پرداخت کنید.",
+            Self::AmountBelowChainMinimum => "مبلغ کمتر از حداقل مجاز این شبکه برای پوشش هزینه فعال‌سازی کیف پول است.",
         }
     }
 }

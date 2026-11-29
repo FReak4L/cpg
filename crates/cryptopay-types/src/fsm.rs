@@ -89,6 +89,63 @@ impl InvoiceState {
         }
         Ok(current_switches + 1)
     }
+
+    /// Maps internal crypto invoice FSM state to Accsell's exact `Accsell.Api.Payments.GatewayOutcome`
+    /// while enforcing the **Zero-Fund-Loss Late-Payment Grace Invariant**:
+    /// - NEVER returns `CannotCollect` while inside the 24h CEX late-payment grace window, because
+    ///   Accsell `PaymentFlow.cs` marks `PaymentRow` permanently `Failed` on `CannotCollect` and would
+    ///   refuse to credit a late CEX withdrawal!
+    pub const fn to_accsell_outcome(
+        self,
+        now_unix: u64,
+        late_grace_until_unix: u64,
+    ) -> AccsellGatewayOutcome {
+        match self {
+            Self::Confirmed | Self::Overpaid => AccsellGatewayOutcome::VerifiedMoney,
+            Self::DetectedUnconfirmed | Self::Confirming | Self::LatePaymentDetected => {
+                AccsellGatewayOutcome::PaidAwaitingVerification
+            }
+            Self::Created | Self::AwaitingPayment => AccsellGatewayOutcome::CurrentlyUnpaid,
+            Self::Underpaid => AccsellGatewayOutcome::AmountMismatch,
+            Self::ReorgedHold => AccsellGatewayOutcome::Unresolved,
+            Self::Expired => {
+                if now_unix < late_grace_until_unix {
+                    AccsellGatewayOutcome::CurrentlyUnpaid
+                } else {
+                    AccsellGatewayOutcome::CannotCollect
+                }
+            }
+        }
+    }
+}
+
+/// Exact 1:1 mirror of `Accsell.Api.Payments.GatewayOutcome` (`backend/Accsell.Api/Payments/PaymentGateway.cs`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum AccsellGatewayOutcome {
+    VerifiedMoney,
+    PaidAwaitingVerification,
+    CannotCollect,
+    CurrentlyUnpaid,
+    Unresolved,
+    AmountMismatch,
+}
+
+/// Converts Accsell integer Rials (`long amountRials`) to `UsdCents` using `StoreSettings.ExchangeRates["USD"]`
+/// (integer Rials per `$1.00 USD`), strictly rounding **UP (ceiling)** so the merchant never loses dust.
+pub fn rials_to_usd_cents_ceil(
+    amount_rials: u64,
+    rials_per_usd: u64,
+) -> Result<crate::UsdCents, TypesError> {
+    if amount_rials == 0 || rials_per_usd == 0 {
+        return Err(TypesError::AmountOutOfRange);
+    }
+    let numerator = u128::from(amount_rials)
+        .checked_mul(100)
+        .ok_or(TypesError::ArithmeticOverflow)?;
+    let cents_u128 = numerator.div_ceil(u128::from(rials_per_usd));
+    let cents = u64::try_from(cents_u128).map_err(|_| TypesError::AmountOutOfRange)?;
+    crate::UsdCents::new(cents)
 }
 
 #[cfg(test)]

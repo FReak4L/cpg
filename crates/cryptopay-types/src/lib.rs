@@ -14,7 +14,7 @@ pub use asset::{
     Asset, Chain, FinalityPolicy, PaymentRail, RailSpec, TokenContract, is_official_token_contract,
 };
 pub use error::{ProblemCode, TypesError};
-pub use fsm::{InvoiceState, MAX_RAIL_SWITCHES};
+pub use fsm::{AccsellGatewayOutcome, InvoiceState, MAX_RAIL_SWITCHES, rials_to_usd_cents_ceil};
 pub use money::{
     AtomicAmount, AtomicPaymentMatch, DEFAULT_SLOT_STEP_CENTS, DEFAULT_TOLERANCE_CENTS,
     MAX_SLOTS_PER_ADDRESS, PaymentMatch, UsdCents, allocate_unique_slot, evaluate_atomic_payment,
