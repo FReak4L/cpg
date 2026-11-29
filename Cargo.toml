@@ -2,6 +2,7 @@
 resolver = "3"
 members = [
     "crates/cryptopay-types",
+    "crates/cryptopay-crypto",
 ]
 
 [workspace.package]
