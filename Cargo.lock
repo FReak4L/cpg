@@ -721,6 +721,7 @@ name = "cryptopay-risk"
 version = "0.1.0"
 dependencies = [
  "arc-swap",
+ "axum",
  "cryptopay-chains",
  "cryptopay-types",
  "getrandom 0.4.3",
