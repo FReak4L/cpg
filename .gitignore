@@ -1,0 +1,10 @@
+/target
+**/*.rs.bk
+*.pdb
+*.key
+*.pem
+wallets.toml
+wallets.toml.sig
+.env
+.env.*
+!.env.example
