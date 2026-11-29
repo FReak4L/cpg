@@ -64,7 +64,10 @@ pub async fn process_due_webhooks_guarded(
 
         // Anti-Phishing Egress Guard: NEVER send signed webhooks to a blacklisted phishing/drainer domain!
         if let Ok(dom) = extract_ascii_domain(&target_url) {
-            let bloom_hit = threat_bloom.is_none_or(|b| b.load().might_contain_domain(&dom));
+            let bloom_hit = threat_bloom.is_none_or(|b| {
+                let guard = b.load();
+                guard.inserted_count() == 0 || guard.might_contain_domain(&dom)
+            });
             if bloom_hit && repo::is_threat_domain(pool, &dom).await? {
                 mark_dead_letter(pool, id, attempts + 1, "blocked: threat_domain").await?;
                 continue;

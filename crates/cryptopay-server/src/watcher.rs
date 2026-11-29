@@ -121,9 +121,16 @@ pub async fn run_demand_poller_once(state: &AppState) -> Result<usize, ServerErr
             Vec::new()
         };
 
-        for tx_hash in candidates {
+        'cand: for tx_hash in candidates {
             if let Ok(transfers) = verify_discovered_tx(state, &inv, chain, asset, addr_s, &tx_hash).await {
-                for t in &transfers {
+                for (t, ton_memo_opt) in &transfers {
+                    // On shared pool addresses (non-HD), require TON memo match OR exact tolerance amount match
+                    // so the background poller NEVER misattributes invoice B's deposit onto invoice A!
+                    if inv.airlock_mode != "hd_per_invoice"
+                        && !matches_shared_pool_invoice(&inv, chain, asset, t.amount_atomic.raw(), ton_memo_opt.as_deref())
+                    {
+                        continue;
+                    }
                     if let Ok(outcome) = screen_and_settle_transfer(state, &inv, t, None).await
                         && !outcome.duplicate_tx_ignored
                     {
@@ -134,6 +141,9 @@ pub async fn run_demand_poller_once(state: &AppState) -> Result<usize, ServerErr
                             .is_ok_and(|s| s.is_settled() || s == cryptopay_types::InvoiceState::QuarantinedAmlHold);
                         if let Ok(snap) = build_checkout_snapshot(state, outcome.invoice).await {
                             broadcast_snapshot(state, &snap, is_term);
+                        }
+                        if is_term {
+                            break 'cand;
                         }
                     }
                 }
@@ -169,7 +179,12 @@ async fn discover_evm_erc20_tx_hashes(
         else {
             continue;
         };
-        let from_blk = format!("0x{:x}", head_num.saturating_sub(128));
+        let lookback = match chain {
+            Chain::Arbitrum => 1_000_u64,
+            Chain::Bsc | Chain::Base | Chain::Polygon => 500_u64,
+            _ => 128_u64,
+        };
+        let from_blk = format!("0x{:x}", head_num.saturating_sub(lookback));
         let logs_req = json!({
             "jsonrpc": "2.0",
             "id": 2,
@@ -225,6 +240,35 @@ async fn discover_ton_jetton_tx_hashes(state: &AppState, deposit_addr: &str) -> 
         .collect()
 }
 
+fn matches_shared_pool_invoice(
+    inv: &InvoiceRow,
+    chain: Chain,
+    asset: Asset,
+    received_atomic: u128,
+    ton_memo: Option<&str>,
+) -> bool {
+    if chain == Chain::Ton
+        && let Some(expected_memo) = inv.ton_memo.as_deref()
+        && let Some(actual_memo) = ton_memo
+    {
+        return actual_memo.eq_ignore_ascii_case(expected_memo);
+    }
+    let Some(expected_atomic) = inv.expected_atomic.as_deref().and_then(|s| s.parse::<u128>().ok()) else {
+        return false;
+    };
+    let Ok(spec) = (PaymentRail { chain, asset }).spec() else { return false };
+    let price = if asset.is_stablecoin() {
+        1_000_000_u128
+    } else {
+        u128::try_from(inv.oracle_price_usd_micros.unwrap_or(1_000_000).max(1)).unwrap_or(1_000_000)
+    };
+    let tol_cents = u64::try_from(inv.tolerance_cents.max(0)).unwrap_or(2);
+    let Ok(tol) = cryptopay_types::usd_cents_to_tolerance_atomic(tol_cents, price, spec.decimals) else {
+        return false;
+    };
+    received_atomic.abs_diff(expected_atomic) <= tol.raw()
+}
+
 async fn verify_discovered_tx(
     state: &AppState,
     inv: &InvoiceRow,
@@ -232,7 +276,7 @@ async fn verify_discovered_tx(
     asset: Asset,
     deposit_addr: &str,
     tx_hash: &str,
-) -> Result<Vec<IncomingSettlement>, ServerError> {
+) -> Result<Vec<(IncomingSettlement, Option<String>)>, ServerError> {
     let pool = state
         .rpc_pools
         .get(&chain)
@@ -253,22 +297,27 @@ async fn verify_discovered_tx(
         return Ok(q
             .value
             .into_iter()
-            .map(|t| IncomingSettlement {
-                chain: t.chain,
-                asset: t.asset,
-                tx_hash: t.tx_hash,
-                log_index: t.log_index,
-                ton_lt: None,
-                ton_msg_hash: None,
-                block_number: t.block_number,
-                block_hash: t.block_hash,
-                block_timestamp: DateTime::from_timestamp(i64::try_from(t.block_timestamp_unix).unwrap_or(0), 0)
-                    .unwrap_or_else(Utc::now),
-                from_address: Some(t.from.to_eip55()),
-                to_address: t.to.to_eip55(),
-                contract_address: t.contract.as_ref().map(EvmAddress::to_eip55),
-                amount_atomic: t.amount,
-                quorum_providers: provs.clone(),
+            .map(|t| {
+                (
+                    IncomingSettlement {
+                        chain: t.chain,
+                        asset: t.asset,
+                        tx_hash: t.tx_hash,
+                        log_index: t.log_index,
+                        ton_lt: None,
+                        ton_msg_hash: None,
+                        block_number: t.block_number,
+                        block_hash: t.block_hash,
+                        block_timestamp: DateTime::from_timestamp(i64::try_from(t.block_timestamp_unix).unwrap_or(0), 0)
+                            .unwrap_or_else(Utc::now),
+                        from_address: Some(t.from.to_eip55()),
+                        to_address: t.to.to_eip55(),
+                        contract_address: t.contract.as_ref().map(EvmAddress::to_eip55),
+                        amount_atomic: t.amount,
+                        quorum_providers: provs.clone(),
+                    },
+                    None,
+                )
             })
             .collect());
     }
@@ -279,23 +328,26 @@ async fn verify_discovered_tx(
         let ta = pool.providers.iter().find(|p| p.name.contains("tonapi")).ok_or(ServerError::Overloaded("missing tonapi"))?;
         let q = fetch_and_verify_ton_jetton_tx(&state.http_client, &tc.url, &ta.url, tx_hash, recipient, created_unix).await?;
         let t = q.value;
-        return Ok(vec![IncomingSettlement {
-            chain: Chain::Ton,
-            asset: t.asset,
-            tx_hash: t.tx_hash,
-            log_index: 0,
-            ton_lt: Some(t.ton_lt),
-            ton_msg_hash: Some(t.ton_msg_hash),
-            block_number: 0,
-            block_hash: String::new(),
-            block_timestamp: DateTime::from_timestamp(i64::try_from(t.block_timestamp_unix).unwrap_or(0), 0)
-                .unwrap_or_else(Utc::now),
-            from_address: Some(t.from.to_non_bounceable_uq()),
-            to_address: t.to.to_non_bounceable_uq(),
-            contract_address: t.jetton_master.as_ref().map(TonAddress::to_non_bounceable_uq),
-            amount_atomic: t.amount,
-            quorum_providers: q.agreed_providers,
-        }]);
+        return Ok(vec![(
+            IncomingSettlement {
+                chain: Chain::Ton,
+                asset: t.asset,
+                tx_hash: t.tx_hash,
+                log_index: 0,
+                ton_lt: Some(t.ton_lt),
+                ton_msg_hash: Some(t.ton_msg_hash),
+                block_number: 0,
+                block_hash: String::new(),
+                block_timestamp: DateTime::from_timestamp(i64::try_from(t.block_timestamp_unix).unwrap_or(0), 0)
+                    .unwrap_or_else(Utc::now),
+                from_address: Some(t.from.to_non_bounceable_uq()),
+                to_address: t.to.to_non_bounceable_uq(),
+                contract_address: t.jetton_master.as_ref().map(TonAddress::to_non_bounceable_uq),
+                amount_atomic: t.amount,
+                quorum_providers: q.agreed_providers,
+            },
+            t.memo,
+        )]);
     }
     Ok(Vec::new())
 }

@@ -556,6 +556,29 @@ pub async fn settle_transfer_with_risk_tx(
         .execute(&mut *tx)
         .await?;
 
+        // Zero-Contamination Taint Propagation: if this quarantined deposit arrived on a Delta Top-Up
+        // child sharing its parent's Airlock address, atomically burn & quarantine the parent too!
+        if let Some(ref parent) = parent_opt {
+            sqlx::query(
+                "UPDATE invoices SET status = 'quarantined_aml_hold', airlock_status = 'quarantined_burned', \
+                 risk_score = GREATEST(COALESCE(risk_score, 0), $2), updated_at = NOW() WHERE id = $1",
+            )
+            .bind(&parent.id)
+            .bind(i16::from(verdict.score))
+            .execute(&mut *tx)
+            .await?;
+            insert_risk_assessment_tx(
+                &mut tx,
+                Some(&parent.id),
+                "post_deposit",
+                transfer.chain,
+                transfer.from_address.as_deref(),
+                verdict,
+                risk_sources,
+            )
+            .await?;
+        }
+
         // Isolated escrow accounting: NEVER touches merchant_cold_treasury!
         let grp = Uuid::new_v4();
         let amt_s = transfer.amount_atomic.raw().to_string();
@@ -636,7 +659,8 @@ pub async fn settle_transfer_with_risk_tx(
         .and_then(|v| v.as_str().map(str::to_owned))
         .unwrap_or_else(|| "confirmed".to_owned());
 
-    let next_airlock_status = if next_state.is_settled() && verdict.band == RiskBand::Green {
+    // Both Green (0..=29) and Yellow (30..=59) cleared AML (< 60) -> eligible for Clean Sweep (score recorded on row)!
+    let next_airlock_status = if next_state.is_settled() {
         "clean_ready_to_sweep"
     } else {
         inv.airlock_status.as_str()
@@ -740,10 +764,15 @@ async fn auto_settle_delta_parent_tx(
     };
     let p_status_str = if p_state == InvoiceState::Overpaid { "overpaid" } else { "confirmed" };
     let p_receipt = maybe_issue_receipt(keys, parent, &parent.id, child_transfer, p_state, combined)?;
-    let p_airlock = if verdict.band == RiskBand::Green { "clean_ready_to_sweep" } else { parent.airlock_status.as_str() };
+    let p_airlock = if parent.airlock_status == "quarantined_burned" {
+        "quarantined_burned"
+    } else {
+        "clean_ready_to_sweep"
+    };
 
     sqlx::query(
         "UPDATE invoices SET status = $2, received_atomic = $3::numeric, airlock_status = $4, \
+         risk_score = GREATEST(COALESCE(risk_score, 0), $6), \
          signed_receipt_paseto = COALESCE($5, signed_receipt_paseto), \
          confirmed_at = COALESCE(confirmed_at, NOW()), updated_at = NOW() WHERE id = $1",
     )
@@ -752,6 +781,7 @@ async fn auto_settle_delta_parent_tx(
     .bind(combined.to_string())
     .bind(p_airlock)
     .bind(&p_receipt)
+    .bind(i16::from(verdict.score))
     .execute(&mut **tx)
     .await?;
 

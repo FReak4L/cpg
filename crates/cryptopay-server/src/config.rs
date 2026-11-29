@@ -100,13 +100,15 @@ impl WalletRegistry {
         let retired_tron = parse_safe_tron_list(&raw.retired_watch_only.tron_addresses)?;
         let retired_ton_list = parse_safe_ton_list(&raw.retired_watch_only.ton_addresses)?;
 
-        // Zero-Contamination Guard: An Airlock intake address MUST NEVER overlap a Clean Cold Vault address!
+        // Zero-Contamination Guard: An Airlock intake address/xpub MUST NEVER overlap a Clean Cold Vault!
         if airlock_evm.iter().any(|a| active_evm.contains(a))
             || airlock_tron.iter().any(|a| active_tron.contains(a))
             || airlock_ton_list.iter().any(|a| active_ton_list.contains(a))
+            || (raw.airlock.evm_xpub.is_some() && raw.airlock.evm_xpub == raw.active.evm_xpub)
+            || (raw.airlock.tron_xpub.is_some() && raw.airlock.tron_xpub == raw.active.tron_xpub)
         {
             return Err(ServerError::BadRequest(
-                "airlock intake address overlaps clean cold vault active address",
+                "airlock intake address or xpub overlaps clean cold vault active wallet",
             ));
         }
 

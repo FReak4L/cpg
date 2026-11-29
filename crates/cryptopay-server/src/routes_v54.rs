@@ -127,7 +127,7 @@ pub async fn prescreen_checkout_sender(
 
     repo::record_prescreen_assessment(&state.pool, Some(&invoice_id), chain, sender, &verdict, &sources).await?;
 
-    if verdict.band == RiskBand::Red {
+    if verdict.band.requires_quarantine() {
         return Err(ServerError::AmlQuarantined);
     }
     Ok(Json(PrescreenResponse {

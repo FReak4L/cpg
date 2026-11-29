@@ -379,6 +379,18 @@ pub async fn decide_quarantined_invoice_tx(
 
     match decision {
         "approve_clean" => {
+            // Hard-veto AML hits (OFAC sanctions / stablecoin freeze) MUST NEVER be cleared into Clean Cold Vault!
+            let has_hard_veto: bool = sqlx::query_scalar(
+                "SELECT EXISTS (SELECT 1 FROM risk_assessments WHERE invoice_id = $1 AND hard_veto = TRUE)",
+            )
+            .bind(invoice_id)
+            .fetch_one(&mut *tx)
+            .await?;
+            if has_hard_veto {
+                return Err(ServerError::Conflict(
+                    "hard-veto OFAC/frozen deposit cannot be approved for Clean Cold Vault sweep",
+                ));
+            }
             let received: u128 = inv.received_atomic.parse().unwrap_or(0);
             let tx_row = sqlx::query(
                 "SELECT id, tx_hash, log_index, chain, asset, to_address FROM chain_txs WHERE invoice_id = $1 ORDER BY id DESC LIMIT 1",
@@ -407,8 +419,11 @@ pub async fn decide_quarantined_invoice_tx(
                 None
             };
 
+            // Reset effective risk_score to 0 after manual Admin clearance of a soft hold so the
+            // air-gapped sweep-manifest verifier accepts it (original score remains permanently in risk_assessments!).
             sqlx::query(
                 "UPDATE invoices SET status = 'confirmed', airlock_status = 'clean_ready_to_sweep', \
+                 risk_score = 0, \
                  signed_receipt_paseto = COALESCE($2, signed_receipt_paseto), \
                  confirmed_at = COALESCE(confirmed_at, NOW()), updated_at = NOW() WHERE id = $1",
             )
