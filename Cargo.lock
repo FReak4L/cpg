@@ -656,6 +656,7 @@ name = "cryptopay-chains"
 version = "0.1.0"
 dependencies = [
  "arc-swap",
+ "axum",
  "base64 0.22.1",
  "cryptopay-crypto",
  "cryptopay-types",

@@ -11,6 +11,7 @@ pub mod evm;
 pub mod oracle;
 pub mod quorum;
 pub mod quote;
+pub mod reorg;
 pub mod ssrf;
 pub mod ton;
 pub mod tron;
@@ -33,6 +34,7 @@ pub use quorum::{
     run_quorum_2_of_n,
 };
 pub use quote::{CheckoutQuote, RankedRail, build_checkout_quote, rank_healthy_rails};
+pub use reorg::{normalize_block_hash, verify_block_still_canonical};
 pub use ssrf::{
     MAX_RPC_RESPONSE_BYTES, SsrfSafeDnsResolver, build_safe_http_client, is_forbidden_ip,
     read_bounded_json, validate_public_url,
@@ -41,7 +43,7 @@ pub use ton::{
     JETTON_TRANSFER_NOTIFICATION_OPCODE, TonExecutionState, TonJettonTransferEvent,
     TonNativeTransferEvent, VerifiedTonTransfer, build_ton_jetton_deep_link,
     build_ton_native_deep_link, canonicalize_ton_hash, fetch_and_verify_ton_jetton_tx,
-    verify_ton_jetton_transfer, verify_ton_native_transfer,
+    fetch_and_verify_ton_native_tx, verify_ton_jetton_transfer, verify_ton_native_transfer,
 };
 pub use tron::{
     TronEventLog, TronTxInfo, TronTxRecord, VerifiedTronTransfer, fetch_and_verify_tron_tx,

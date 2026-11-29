@@ -242,6 +242,316 @@ pub fn build_ton_jetton_deep_link(
     Ok(format!("https://app.tonkeeper.com/transfer/{uq}?{}", serializer.finish()))
 }
 
+/// Live 2-of-2 Independent Operator Quorum verifier for **native TON** (`Asset::Ton`) transfers
+/// cross-verifying **Toncenter v3** (`/api/v3/transactions?hash={tx_hex}`) against **TONAPI v2**
+/// (`/v2/blockchain/transactions/{tx_hex}`) with canonical hash & address normalization, strict
+/// zero-opcode guard (blocks Jetton gas-attach spoofing), and `in_msg.bounced` rejection!
+pub async fn fetch_and_verify_ton_native_tx(
+    client: &reqwest::Client,
+    toncenter_v3_base: &str,
+    tonapi_v2_base: &str,
+    tx_hash_input: &str,
+    expected_recipient: TonAddress,
+    invoice_created_unix: u64,
+) -> Result<QuorumResult<VerifiedTonTransfer>, ChainError> {
+    let tx_hex = canonicalize_ton_hash(tx_hash_input)?;
+    let providers = vec![
+        ProviderEndpoint {
+            name: "toncenter_v3".to_owned(),
+            url: toncenter_v3_base.trim_end_matches('/').to_owned(),
+        },
+        ProviderEndpoint {
+            name: "tonapi".to_owned(),
+            url: tonapi_v2_base.trim_end_matches('/').to_owned(),
+        },
+    ];
+    let client_cloned = client.clone();
+
+    run_quorum_2_of_n(&providers, move |ep| {
+        let c = client_cloned.clone();
+        let h = tx_hex.clone();
+        async move {
+            let ev = if ep.name == "toncenter_v3" {
+                fetch_toncenter_native_event(&c, &ep.url, &h).await?
+            } else {
+                fetch_tonapi_native_event(&c, &ep.url, &h).await?
+            };
+            verify_ton_native_transfer(&ev, expected_recipient, invoice_created_unix)
+        }
+    })
+    .await
+}
+
+async fn fetch_toncenter_native_event(
+    client: &reqwest::Client,
+    base: &str,
+    tx_hex: &str,
+) -> Result<TonNativeTransferEvent, ChainError> {
+    let url = format!("{base}/transactions?hash={tx_hex}&limit=1");
+    let mut raw = client
+        .get(&url)
+        .send()
+        .await
+        .map_err(|e| ChainError::RpcTransport { provider: "toncenter_v3".to_owned(), detail: e.to_string() })?;
+    if raw.status() == reqwest::StatusCode::TOO_MANY_REQUESTS {
+        tokio::time::sleep(std::time::Duration::from_millis(1_150)).await;
+        raw = client
+            .get(&url)
+            .send()
+            .await
+            .map_err(|e| ChainError::RpcTransport { provider: "toncenter_v3".to_owned(), detail: e.to_string() })?;
+    }
+    let raw = raw
+        .error_for_status()
+        .map_err(|e| ChainError::RpcTransport { provider: "toncenter_v3".to_owned(), detail: e.to_string() })?;
+    let json = read_bounded_json(raw, "toncenter_v3", MAX_RPC_RESPONSE_BYTES).await?;
+    let tx = json
+        .get("transactions")
+        .and_then(serde_json::Value::as_array)
+        .and_then(|a| a.first())
+        .ok_or(ChainError::TxNotFound)?;
+
+    let raw_hash = tx
+        .get("hash")
+        .and_then(serde_json::Value::as_str)
+        .ok_or(ChainError::InvalidAbiData("Toncenter tx missing hash"))?;
+    if canonicalize_ton_hash(raw_hash)? != tx_hex {
+        return Err(ChainError::TxNotFound);
+    }
+    let lt = parse_json_i64(tx.get("lt"))
+        .ok_or(ChainError::InvalidAbiData("Toncenter tx missing lt"))?;
+    let utime = tx
+        .get("now")
+        .and_then(serde_json::Value::as_u64)
+        .ok_or(ChainError::InvalidAbiData("Toncenter tx missing now"))?;
+    let emulated = tx.get("emulated").and_then(serde_json::Value::as_bool).unwrap_or(false);
+    let finalized = !emulated
+        && (tx.get("finality").and_then(serde_json::Value::as_str) == Some("finalized")
+            || tx.get("mc_block_seqno").and_then(serde_json::Value::as_u64).unwrap_or(0) > 0);
+    let aborted = tx
+        .pointer("/description/aborted")
+        .and_then(serde_json::Value::as_bool)
+        .unwrap_or(false);
+
+    let in_msg = tx
+        .get("in_msg")
+        .ok_or(ChainError::InvalidAbiData("Toncenter native tx missing in_msg"))?;
+    let bounced = in_msg.get("bounced").and_then(serde_json::Value::as_bool).unwrap_or(false);
+    ensure_native_ton_zero_opcode(in_msg.get("opcode").and_then(serde_json::Value::as_str))?;
+
+    let msg_hash_raw = in_msg
+        .get("hash")
+        .and_then(serde_json::Value::as_str)
+        .ok_or(ChainError::InvalidAbiData("Toncenter in_msg missing hash"))?;
+    let msg_hash = canonicalize_ton_hash(msg_hash_raw)?;
+    let source = in_msg
+        .get("source")
+        .and_then(serde_json::Value::as_str)
+        .ok_or(ChainError::InvalidAbiData("Toncenter in_msg missing source"))?
+        .to_owned();
+    let destination = in_msg
+        .get("destination")
+        .and_then(serde_json::Value::as_str)
+        .ok_or(ChainError::InvalidAbiData("Toncenter in_msg missing destination"))?
+        .to_owned();
+    let amount_nanoton = parse_json_u128(in_msg.get("value"))
+        .ok_or(ChainError::InvalidAbiData("Toncenter in_msg missing value"))?;
+
+    let comment = in_msg
+        .pointer("/message_content/decoded/comment")
+        .or_else(|| in_msg.pointer("/message_content/decoded/text"))
+        .and_then(serde_json::Value::as_str)
+        .map(str::to_owned)
+        .or_else(|| {
+            in_msg
+                .pointer("/message_content/body")
+                .and_then(serde_json::Value::as_str)
+                .and_then(decode_simple_ton_comment_boc)
+        });
+
+    let state = if bounced {
+        TonExecutionState::Bounced
+    } else if aborted {
+        TonExecutionState::Aborted
+    } else if !finalized {
+        TonExecutionState::PendingUnfinalized
+    } else {
+        TonExecutionState::ConfirmedFinalized
+    };
+
+    Ok(TonNativeTransferEvent {
+        tx_hash: tx_hex.to_owned(),
+        lt,
+        msg_hash,
+        utime,
+        source,
+        destination,
+        amount_nanoton,
+        comment,
+        state,
+    })
+}
+
+async fn fetch_tonapi_native_event(
+    client: &reqwest::Client,
+    base: &str,
+    tx_hex: &str,
+) -> Result<TonNativeTransferEvent, ChainError> {
+    let url = format!("{base}/blockchain/transactions/{tx_hex}");
+    let resp = client
+        .get(&url)
+        .send()
+        .await
+        .map_err(|e| ChainError::RpcTransport { provider: "tonapi".to_owned(), detail: e.to_string() })?
+        .error_for_status()
+        .map_err(|e| ChainError::RpcTransport { provider: "tonapi".to_owned(), detail: e.to_string() })?;
+    let tx = read_bounded_json(resp, "tonapi", MAX_RPC_RESPONSE_BYTES).await?;
+
+    let raw_hash = tx
+        .get("hash")
+        .and_then(serde_json::Value::as_str)
+        .ok_or(ChainError::InvalidAbiData("TONAPI tx missing hash"))?;
+    if canonicalize_ton_hash(raw_hash)? != tx_hex {
+        return Err(ChainError::TxNotFound);
+    }
+    let lt = parse_json_i64(tx.get("lt"))
+        .ok_or(ChainError::InvalidAbiData("TONAPI tx missing lt"))?;
+    let utime = tx
+        .get("utime")
+        .and_then(serde_json::Value::as_u64)
+        .ok_or(ChainError::InvalidAbiData("TONAPI tx missing utime"))?;
+    let success = tx.get("success").and_then(serde_json::Value::as_bool).unwrap_or(false);
+    let aborted = tx.get("aborted").and_then(serde_json::Value::as_bool).unwrap_or(true);
+    let in_msg = tx
+        .get("in_msg")
+        .ok_or(ChainError::InvalidAbiData("TONAPI native tx missing in_msg"))?;
+    let bounced = tx.get("bounced").and_then(serde_json::Value::as_bool).unwrap_or(false)
+        || in_msg.get("bounced").and_then(serde_json::Value::as_bool).unwrap_or(false);
+
+    ensure_native_ton_zero_opcode(in_msg.get("op_code").and_then(serde_json::Value::as_str))?;
+
+    let msg_hash_raw = in_msg
+        .get("hash")
+        .and_then(serde_json::Value::as_str)
+        .ok_or(ChainError::InvalidAbiData("TONAPI in_msg missing hash"))?;
+    let msg_hash = canonicalize_ton_hash(msg_hash_raw)?;
+    let source = in_msg
+        .pointer("/source/address")
+        .or_else(|| in_msg.get("source"))
+        .and_then(serde_json::Value::as_str)
+        .ok_or(ChainError::InvalidAbiData("TONAPI in_msg missing source"))?
+        .to_owned();
+    let destination = in_msg
+        .pointer("/destination/address")
+        .or_else(|| in_msg.get("destination"))
+        .and_then(serde_json::Value::as_str)
+        .ok_or(ChainError::InvalidAbiData("TONAPI in_msg missing destination"))?
+        .to_owned();
+    let amount_nanoton = parse_json_u128(in_msg.get("value"))
+        .ok_or(ChainError::InvalidAbiData("TONAPI in_msg missing value"))?;
+
+    let comment = in_msg
+        .pointer("/decoded_body/text")
+        .or_else(|| in_msg.pointer("/decoded_body/comment"))
+        .and_then(serde_json::Value::as_str)
+        .map(str::to_owned);
+
+    let state = if bounced {
+        TonExecutionState::Bounced
+    } else if aborted {
+        TonExecutionState::Aborted
+    } else if !success {
+        TonExecutionState::Failed
+    } else {
+        TonExecutionState::ConfirmedFinalized
+    };
+
+    Ok(TonNativeTransferEvent {
+        tx_hash: tx_hex.to_owned(),
+        lt,
+        msg_hash,
+        utime,
+        source,
+        destination,
+        amount_nanoton,
+        comment,
+        state,
+    })
+}
+
+/// Rejects smart-contract calls & Jetton notifications (`opcode != 0x00000000`) so gas attached to a
+/// Jetton/contract message is NEVER miscredited as a native TON payment!
+fn ensure_native_ton_zero_opcode(raw: Option<&str>) -> Result<(), ChainError> {
+    let Some(s) = raw.map(str::trim).filter(|v| !v.is_empty()) else {
+        return Ok(());
+    };
+    let body = s.strip_prefix("0x").or_else(|| s.strip_prefix("0X")).unwrap_or(s);
+    let op = u32::from_str_radix(body, 16)
+        .map_err(|_| ChainError::InvalidAbiData("invalid TON in_msg opcode"))?;
+    if op != 0 {
+        return Err(ChainError::InvalidAbiData(
+            "non-zero TON opcode rejected for native TON payment (smart-contract or Jetton call)",
+        ));
+    }
+    Ok(())
+}
+
+fn parse_json_i64(val: Option<&serde_json::Value>) -> Option<i64> {
+    val.and_then(|v| v.as_i64().or_else(|| v.as_str().and_then(|s| s.parse::<i64>().ok())))
+}
+
+fn parse_json_u128(val: Option<&serde_json::Value>) -> Option<u128> {
+    val.and_then(|v| {
+        v.as_u64()
+            .map(u128::from)
+            .or_else(|| v.as_str().and_then(|s| s.parse::<u128>().ok()))
+    })
+}
+
+/// Minimal pure-Rust decoder for standard 1-cell TON BOC text comments (`b5ee9c72`, 0 refs,
+/// byte-aligned payload starting with 4-byte `0x00000000` text-comment tag followed by UTF-8).
+fn decode_simple_ton_comment_boc(b64: &str) -> Option<String> {
+    let bytes = STANDARD
+        .decode(b64.trim())
+        .or_else(|_| URL_SAFE.decode(b64.trim()))
+        .ok()?;
+    // Standard single-cell BOC header: magic(4) + flags(1) + off_bytes(1) + cells(1) + roots(1) + absent(1) + tot_size(1) + root_idx(1) = 11 bytes min
+    if bytes.len() < 17 || bytes[0..4] != [0xb5, 0xee, 0x9c, 0x72] {
+        return None;
+    }
+    let flags = bytes[4];
+    let has_idx = (flags & 0x80) != 0;
+    let has_crc = (flags & 0x40) != 0;
+    let size_bytes = usize::from(flags & 0x07);
+    let off_bytes = usize::from(bytes[5]);
+    if size_bytes != 1 || off_bytes != 1 || has_idx {
+        return None;
+    }
+    // cells=1, roots=1, absent=0
+    if bytes[6] != 1 || bytes[7] != 1 || bytes[8] != 0 {
+        return None;
+    }
+    let data_offset = 11;
+    let end = if has_crc { bytes.len().checked_sub(4)? } else { bytes.len() };
+    if data_offset + 2 >= end {
+        return None;
+    }
+    let d1 = bytes[data_offset];
+    let d2 = bytes[data_offset + 1];
+    // Only single ordinary cell with 0 refs and byte-aligned length (d2 even!)
+    if d1 != 0 || (d2 & 1) != 0 {
+        return None;
+    }
+    let payload_len = usize::from(d2 >> 1);
+    let start = data_offset + 2;
+    let payload = bytes.get(start..start + payload_len)?;
+    if payload.len() < 5 || payload[0..4] != [0, 0, 0, 0] {
+        return None;
+    }
+    let text = std::str::from_utf8(&payload[4..]).ok()?.trim();
+    if text.is_empty() { None } else { Some(text.to_owned()) }
+}
+
 /// Live 2-of-2 Independent Operator Quorum verifier for **TON USDT Jetton** transfers
 /// cross-verifying **Toncenter v3** (`/api/v3/jetton/transfers`) against **TONAPI**
 /// (`/v2/blockchain/transactions/{tx_hex}` + `/v2/events/{tx_hex}`) with canonical hash & address normalization!
@@ -418,7 +728,8 @@ async fn fetch_tonapi_jetton_event(
         .ok_or(ChainError::InvalidAbiData("TONAPI tx missing utime"))?;
     let success = tx_json.get("success").and_then(serde_json::Value::as_bool).unwrap_or(false);
     let aborted = tx_json.get("aborted").and_then(serde_json::Value::as_bool).unwrap_or(true);
-    let bounced = tx_json.get("bounced").and_then(serde_json::Value::as_bool).unwrap_or(false);
+    let bounced = tx_json.get("bounced").and_then(serde_json::Value::as_bool).unwrap_or(false)
+        || tx_json.pointer("/in_msg/bounced").and_then(serde_json::Value::as_bool).unwrap_or(false);
 
     let actions = ev_json
         .get("actions")
