@@ -1,0 +1,46 @@
+"crate:types":
+  - changed-files:
+      - any-glob-to-any-file: ["crates/cryptopay-types/**"]
+
+"crate:crypto":
+  - changed-files:
+      - any-glob-to-any-file: ["crates/cryptopay-crypto/**"]
+
+"crate:chains":
+  - changed-files:
+      - any-glob-to-any-file: ["crates/cryptopay-chains/**"]
+
+"crate:risk":
+  - changed-files:
+      - any-glob-to-any-file: ["crates/cryptopay-risk/**"]
+
+"crate:server":
+  - changed-files:
+      - any-glob-to-any-file: ["crates/cryptopay-server/src/**", "crates/cryptopay-server/migrations/**"]
+
+"crate:keygen":
+  - changed-files:
+      - any-glob-to-any-file: ["crates/cryptopay-offline-keygen/**"]
+
+"webui":
+  - changed-files:
+      - any-glob-to-any-file: ["crates/cryptopay-server/webui/**"]
+
+"security":
+  - changed-files:
+      - any-glob-to-any-file:
+          - "SECURITY.md"
+          - "deny.toml"
+          - ".github/workflows/security.yml"
+          - ".github/workflows/codeql.yml"
+          - ".github/workflows/scorecard.yml"
+          - "crates/cryptopay-crypto/**"
+          - "crates/cryptopay-risk/**"
+
+"ci":
+  - changed-files:
+      - any-glob-to-any-file: [".github/**", "Dockerfile", "renovate.json", "release-please-config.json"]
+
+"docs":
+  - changed-files:
+      - any-glob-to-any-file: ["docs/**", "*.md"]
