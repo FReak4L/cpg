@@ -24,13 +24,10 @@ jobs:
         with:
           fetch-depth: 0
 
-      - name: Install Gitleaks
-        uses: taiki-e/install-action@073e1fd0bc889c9aee68dbaaa927cde1b5653a83 # v2
-        with:
-          tool: gitleaks
-
-      - name: Scan Repository History for Secrets
-        run: gitleaks git --redact --verbose
+      - name: Run Gitleaks Full History Scan
+        uses: gitleaks/gitleaks-action@ff98106e4c7b2bc287b24eaf42907196329070c7 # v2
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
 
   cargo-audit:
     name: RustSec Advisory Audit
