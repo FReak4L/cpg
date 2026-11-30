@@ -1,0 +1,5 @@
+blank_issues_enabled: false
+contact_links:
+  - name: Report a Security Vulnerability (Private)
+    url: https://github.com/FReak4L/cpg/security/advisories/new
+    about: Privately disclose security vulnerabilities without creating a public issue.
