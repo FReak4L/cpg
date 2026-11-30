@@ -171,3 +171,90 @@ async fn live_mainnet_ton_usdt_jetton_2_of_2_quorum_proof() {
         jetton_quorum.agreed_providers
     );
 }
+
+#[tokio::test]
+#[ignore = "hits live public mainnet RPCs; run explicitly with --ignored"]
+async fn live_mainnet_fee_probe_and_dynamic_ranking_proof() {
+    use std::collections::HashMap;
+    use cryptopay_chains::{
+        ChainCircuitBreaker, FeeSource, FeeStore, MAX_FEE_SAMPLE_AGE_SECS, OracleQuote,
+        OracleSnapshot, OracleStore, poll_chain_fee_sample, rank_healthy_rails_with_fees,
+    };
+    use cryptopay_types::asset::ALLOWED_RAILS;
+
+    let now_unix = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_secs();
+    let client = build_safe_http_client(Duration::from_secs(10)).unwrap();
+    let pools = default_mainnet_pools();
+
+    // 1. Live Chainlink zero-CEX prices
+    let oracle = OracleStore::new();
+    let mut quotes = HashMap::new();
+    for spec in CHAINLINK_FEEDS {
+        let pool = &pools[&spec.chain];
+        if let Ok(q) = fetch_chainlink_price_usd_micros(&client, &pool.providers, spec, now_unix).await {
+            quotes.insert(
+                spec.asset,
+                OracleQuote {
+                    asset: spec.asset,
+                    price_usd_micros: q.value,
+                    updated_at_unix: now_unix,
+                    source: format!("chainlink:{}", q.agreed_providers.join("+")),
+                },
+            );
+        }
+    }
+    assert!(quotes.contains_key(&Asset::Usdt), "live Chainlink USDT quote required");
+    assert!(quotes.contains_key(&Asset::Bnb), "live Chainlink BNB quote required");
+    oracle.update(OracleSnapshot { quotes, refreshed_at_unix: now_unix });
+
+    // 2. Live on-chain fee polling across all configured mainnet RPC pools
+    let fees = FeeStore::new();
+    let mut breakers = HashMap::new();
+    for (&chain, pool) in &pools {
+        let mut cb = ChainCircuitBreaker::new(chain, &pool.providers, 3, 60);
+        for p in &pool.providers {
+            cb.record_success(&p.name);
+        }
+        breakers.insert(chain, cb);
+        if let Some(sample) = poll_chain_fee_sample(&client, chain, &pool.providers, now_unix).await {
+            println!(
+                "LIVE_FEE_SAMPLE: chain={:?} gas_wei={:?} tron_energy_sun={:?} src={:?}",
+                sample.chain, sample.gas_price_wei, sample.tron_energy_fee_sun, sample.source
+            );
+            fees.upsert_sample(sample);
+        }
+    }
+
+    let usdt_rails: Vec<_> = ALLOWED_RAILS.iter().filter(|r| r.rail.asset == Asset::Usdt).collect();
+    let ranked = rank_healthy_rails_with_fees(
+        &usdt_rails,
+        &oracle,
+        &fees,
+        &breakers,
+        now_unix,
+        600,
+        MAX_FEE_SAMPLE_AGE_SECS,
+    );
+    assert!(!ranked.is_empty(), "expected live ranked USDT rails");
+    for (idx, r) in ranked.iter().enumerate() {
+        println!(
+            "LIVE_RANK #{}: {:?} {} eta={}s fee={} ({}us) congestion={:?} src={:?} score={} rec={}",
+            idx + 1,
+            r.spec.rail.chain,
+            r.spec.contract.map_or("native", |c| c.standard),
+            r.effective_eta_secs,
+            r.estimated_fee_display,
+            r.estimated_fee_usd_micros,
+            r.congestion,
+            r.fee_source,
+            r.score,
+            r.recommended
+        );
+    }
+    let live_count = ranked.iter().filter(|r| r.fee_source == FeeSource::LiveRpc).count();
+    assert!(live_count >= 4, "expected >= 4 live RPC fee samples, got {live_count}");
+    assert!(ranked[0].recommended, "top healthy rail must be recommended");
+}

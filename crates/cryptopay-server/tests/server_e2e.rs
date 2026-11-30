@@ -369,6 +369,7 @@ ton_addresses = ["{merchant_ton_1}"]
         pool,
         wallets: ArcSwap::from_pointee(wallets),
         oracle,
+        fees: cryptopay_chains::FeeStore::new(),
         threat_bloom: ArcSwap::from_pointee(ThreatBloom::new()),
         risk_config,
         kyt_credentials: RwLock::new(None),

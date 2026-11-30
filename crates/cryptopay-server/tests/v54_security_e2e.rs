@@ -338,6 +338,7 @@ ton_addresses = ["{ton_air}"]
         pool: pool.clone(),
         wallets: ArcSwap::from_pointee(wallets),
         oracle,
+        fees: cryptopay_chains::FeeStore::new(),
         threat_bloom: ArcSwap::from_pointee(ThreatBloom::new()),
         risk_config,
         kyt_credentials: RwLock::new(None),
@@ -659,7 +660,22 @@ async fn gate_4_and_5_antiphishing_host_lock_signed_checkout_webhook_block_and_a
     .await;
     assert_eq!(r_userinfo.status(), reqwest::StatusCode::BAD_REQUEST);
 
-    // Gate 4C: Signed checkout envelope + 3-zone 16-char checksum + Creator vs Payer IP mismatch (+25)!
+    // Gate 4C: Signed checkout envelope + 3-zone 16-char checksum + validated product image URL + rail standards + Creator vs Payer IP mismatch (+25)!
+    for bad_img in ["javascript:alert(1)", "https://evil.example/phish.png"] {
+        let r_bad_img = bridge_post(
+            &client,
+            &h,
+            "/v1/invoices",
+            &json!({
+                "usd_cents": 1500,
+                "return_url": "https://accsell.ir/orders/cb",
+                "order_context_image_url": bad_img
+            }),
+        )
+        .await;
+        assert_eq!(r_bad_img.status(), reqwest::StatusCode::BAD_REQUEST, "must block unsafe image url {bad_img}");
+    }
+
     let r_inv = bridge_post(
         &client,
         &h,
@@ -668,14 +684,81 @@ async fn gate_4_and_5_antiphishing_host_lock_signed_checkout_webhook_block_and_a
             "usd_cents": 1500,
             "chain": "base",
             "asset": "USDC",
+            "return_url": "https://accsell.ir/orders/cb",
             "order_context_title": "اکانت تست",
+            "order_context_image_url": "https://accsell.ir/images/chatgpt-plus.webp",
             "masked_buyer_hint": "0912***8899",
             "creator_ip": "198.51.100.10"
         }),
     )
     .await;
+    assert_eq!(r_inv.status(), reqwest::StatusCode::CREATED);
     let inv_id = r_inv.json::<Value>().await.unwrap()["id"].as_str().unwrap().to_owned();
     let snap: Value = client.get(format!("{}/v1/checkout/{inv_id}", h.base_url)).send().await.unwrap().json().await.unwrap();
+    assert_eq!(snap["order_context_image_url"], json!("https://accsell.ir/images/chatgpt-plus.webp"));
+    let now_u64 = u64::try_from(Utc::now().timestamp().max(0)).unwrap_or(0);
+    // Live FeeStore proof: quiet Base (0.006 Gwei) -> <$0.01, low congestion, recommended=true!
+    h.state.fees.upsert_sample(cryptopay_chains::ChainFeeSample {
+        chain: Chain::Base,
+        gas_price_wei: Some(6_000_000),
+        tron_energy_fee_sun: None,
+        tron_tx_fee_sun: None,
+        updated_at_unix: now_u64,
+        source: cryptopay_chains::FeeSource::LiveRpc,
+    });
+    h.state.fees.upsert_sample(cryptopay_chains::ChainFeeSample {
+        chain: Chain::Ethereum,
+        gas_price_wei: Some(12_000_000_000),
+        tron_energy_fee_sun: None,
+        tron_tx_fee_sun: None,
+        updated_at_unix: now_u64,
+        source: cryptopay_chains::FeeSource::LiveRpc,
+    });
+    let snap_quiet: Value = client.get(format!("{}/v1/checkout/{inv_id}", h.base_url)).send().await.unwrap().json().await.unwrap();
+    let rails_q = snap_quiet["available_rails"].as_array().unwrap();
+    let base_q = rails_q.iter().find(|r| r["chain"] == "base" && r["asset"] == "USDC").unwrap();
+    assert_eq!(base_q["standard"], json!("ERC-20"));
+    assert_eq!(base_q["estimated_fee_display"], json!("<$0.01"));
+    assert_eq!(base_q["congestion"], json!("low"));
+    assert_eq!(base_q["fee_source"], json!("live_rpc"));
+    assert_eq!(base_q["recommended"], json!(true));
+
+    // Live congestion spike on Base (800 Gwei!) -> Base loses recommended, flips to high congestion!
+    h.state.fees.upsert_sample(cryptopay_chains::ChainFeeSample {
+        chain: Chain::Base,
+        gas_price_wei: Some(800_000_000_000),
+        tron_energy_fee_sun: None,
+        tron_tx_fee_sun: None,
+        updated_at_unix: now_u64,
+        source: cryptopay_chains::FeeSource::LiveRpc,
+    });
+    let snap_busy: Value = client.get(format!("{}/v1/checkout/{inv_id}", h.base_url)).send().await.unwrap().json().await.unwrap();
+    let rails_b = snap_busy["available_rails"].as_array().unwrap();
+    let base_b = rails_b.iter().find(|r| r["chain"] == "base" && r["asset"] == "USDC").unwrap();
+    assert_eq!(base_b["congestion"], json!("high"));
+    assert_eq!(base_b["recommended"], json!(false));
+    assert!(base_b["estimated_fee_usd_micros"].as_u64().unwrap() > 100_000);
+    // Restore quiet Base sample
+    h.state.fees.upsert_sample(cryptopay_chains::ChainFeeSample {
+        chain: Chain::Base,
+        gas_price_wei: Some(6_000_000),
+        tron_energy_fee_sun: None,
+        tron_tx_fee_sun: None,
+        updated_at_unix: now_u64,
+        source: cryptopay_chains::FeeSource::LiveRpc,
+    });
+
+    let font_resp = client.get(format!("{}/assets/font.woff2", h.base_url)).send().await.unwrap();
+    assert_eq!(font_resp.status(), reqwest::StatusCode::OK);
+    assert_eq!(font_resp.headers().get("content-type").unwrap(), "font/woff2");
+    assert!(font_resp.headers().get("cache-control").unwrap().to_str().unwrap().contains("immutable"));
+    assert!(font_resp.bytes().await.unwrap().starts_with(b"wOF2"));
+
+    let page_resp = client.get(format!("{}/pay/{inv_id}", h.base_url)).send().await.unwrap();
+    assert_eq!(page_resp.status(), reqwest::StatusCode::OK);
+    let page_csp = page_resp.headers().get("content-security-policy").unwrap().to_str().unwrap();
+    assert!(page_csp.contains("img-src 'self' data: https:"));
+    assert!(page_csp.contains("font-src 'self'"));
     assert!(verify_checkout_envelope(
         &h.server_pubkey,
         &inv_id,

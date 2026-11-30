@@ -18,10 +18,11 @@ use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD as B64_STD;
 use chrono::{DateTime, Utc};
 use cryptopay_chains::{
-    ChainError, EvmInvoiceTarget, build_eip681_uri, build_ton_jetton_deep_link,
-    build_ton_native_deep_link, canonicalize_ton_hash, fetch_and_verify_evm_tx,
-    fetch_and_verify_ton_jetton_tx, fetch_and_verify_ton_native_tx, fetch_and_verify_tron_tx,
-    probe_wrong_evm_network_hint, rank_healthy_rails, validate_evm_tx_hash, validate_tron_tx_hash,
+    ChainError, EvmInvoiceTarget, MAX_FEE_SAMPLE_AGE_SECS, build_eip681_uri,
+    build_ton_jetton_deep_link, build_ton_native_deep_link, canonicalize_ton_hash,
+    fetch_and_verify_evm_tx, fetch_and_verify_ton_jetton_tx, fetch_and_verify_ton_native_tx,
+    fetch_and_verify_tron_tx, probe_wrong_evm_network_hint, rank_healthy_rails_with_fees,
+    validate_evm_tx_hash, validate_tron_tx_hash,
 };
 use cryptopay_crypto::{
     BridgeHeaders, CustomerMetadataEnvelope, decrypt_record, issue_admin_session,
@@ -61,7 +62,7 @@ pub const CHECKOUT_HTML: &str = include_str!("../webui/checkout.html");
 pub const LINK_HTML: &str = include_str!("../webui/link.html");
 /// Embedded zero-CDN Argon2id + TOTP 2FA Admin Console SPA HTML.
 pub const ADMIN_HTML: &str = include_str!("../webui/admin.html");
-/// Embedded self-hosted IRANYekanX variable font (`woff2`, zero external CDN).
+/// Embedded self-hosted `IRANYekanX` variable font (`woff2`, zero external CDN).
 pub const WEBUI_FONT_WOFF2: &[u8] = include_bytes!("../webui/IRANYekanXVF.woff2");
 
 /// Builds the complete hardened Axum router (public checkout, SSE, shareable links,
@@ -228,6 +229,10 @@ pub struct AvailableRailDto {
     pub standard: Option<&'static str>,
     pub typical_eta_secs: u16,
     pub best_rpc_latency_ms: u64,
+    pub estimated_fee_usd_micros: u64,
+    pub estimated_fee_display: String,
+    pub congestion: &'static str,
+    pub fee_source: &'static str,
     pub recommended: bool,
 }
 
@@ -1004,30 +1009,48 @@ pub(crate) fn require_admin_session(state: &AppState, headers: &HeaderMap) -> Re
     Err(ServerError::Unauthorized)
 }
 
+async fn build_available_rails_dto(
+    state: &AppState,
+    wallets: &crate::config::WalletRegistry,
+    now_unix: u64,
+) -> Vec<AvailableRailDto> {
+    let breakers = state.breakers.read().await;
+    let candidates: Vec<_> = ALLOWED_RAILS
+        .iter()
+        .filter(|spec| wallets.supports_chain(spec.rail.chain))
+        .collect();
+    rank_healthy_rails_with_fees(
+        &candidates,
+        &state.oracle,
+        &state.fees,
+        &breakers,
+        now_unix,
+        MAX_ORACLE_AGE_SECS,
+        MAX_FEE_SAMPLE_AGE_SECS,
+    )
+    .into_iter()
+    .map(|r| AvailableRailDto {
+        chain: r.spec.rail.chain.as_str(),
+        asset: r.spec.rail.asset.as_str(),
+        standard: r.spec.contract.map(|c| c.standard),
+        typical_eta_secs: r.effective_eta_secs,
+        best_rpc_latency_ms: r.best_rpc_latency_ms,
+        estimated_fee_usd_micros: r.estimated_fee_usd_micros,
+        estimated_fee_display: r.estimated_fee_display,
+        congestion: r.congestion.as_str(),
+        fee_source: r.fee_source.as_str(),
+        recommended: r.recommended,
+    })
+    .collect()
+}
+
 pub(crate) async fn build_checkout_snapshot(
     state: &AppState,
     inv: InvoiceRow,
 ) -> Result<CheckoutSnapshotDto, ServerError> {
     let now_unix = now_unix_u64();
     let wallets = state.wallets.load();
-    let available_rails = {
-        let breakers = state.breakers.read().await;
-        let candidates: Vec<_> = ALLOWED_RAILS
-            .iter()
-            .filter(|spec| wallets.supports_chain(spec.rail.chain))
-            .collect();
-        rank_healthy_rails(&candidates, &state.oracle, &breakers, now_unix, MAX_ORACLE_AGE_SECS)
-            .into_iter()
-            .map(|r| AvailableRailDto {
-                chain: r.spec.rail.chain.as_str(),
-                asset: r.spec.rail.asset.as_str(),
-                standard: r.spec.contract.map(|c| c.standard),
-                typical_eta_secs: r.spec.typical_eta_secs,
-                best_rpc_latency_ms: r.best_rpc_latency_ms,
-                recommended: r.recommended,
-            })
-            .collect()
-    };
+    let available_rails = build_available_rails_dto(state, &wallets, now_unix).await;
 
     let (display_amount, qr_svg, visual_checksum, visual_checksum_3zone, contract_tail, deep_link) =
         compute_invoice_display_fields(&inv);

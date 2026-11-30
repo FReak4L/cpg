@@ -8,6 +8,7 @@
 
 pub mod error;
 pub mod evm;
+pub mod fees;
 pub mod oracle;
 pub mod quorum;
 pub mod quote;
@@ -22,6 +23,11 @@ pub use evm::{
     VerifiedEvmTransfer, build_eip681_uri, decode_erc20_transfer_log, fetch_and_verify_evm_tx,
     probe_wrong_evm_network_hint, validate_evm_tx_hash, verify_evm_receipt,
 };
+pub use fees::{
+    ChainFeeSample, CongestionLevel, FeeSnapshot, FeeSource, FeeStore, MAX_FEE_SAMPLE_AGE_SECS,
+    RailFeeEstimate, estimate_rail_fee, fetch_evm_gas_price_wei, fetch_tron_chain_parameters,
+    format_fee_usd_micros, parse_evm_hex_u128, parse_tron_chain_parameters, poll_chain_fee_sample,
+};
 pub use oracle::{
     CHAINLINK_FEEDS, ChainlinkFeedSpec, ChainlinkRoundData, OracleQuote, OracleSnapshot,
     OracleStore, TonDualDexTwap, decode_chainlink_latest_round_data,
@@ -33,7 +39,10 @@ pub use quorum::{
     ChainCircuitBreaker, ChainRpcPool, ProviderEndpoint, QuorumResult, default_mainnet_pools,
     run_quorum_2_of_n,
 };
-pub use quote::{CheckoutQuote, RankedRail, build_checkout_quote, rank_healthy_rails};
+pub use quote::{
+    CheckoutQuote, RankedRail, build_checkout_quote, rank_healthy_rails,
+    rank_healthy_rails_with_fees,
+};
 pub use reorg::{normalize_block_hash, verify_block_still_canonical};
 pub use ssrf::{
     MAX_RPC_RESPONSE_BYTES, SsrfSafeDnsResolver, build_safe_http_client, is_forbidden_ip,

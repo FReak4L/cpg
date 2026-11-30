@@ -12,6 +12,9 @@ use serde::{Deserialize, Serialize};
 
 use crate::error::ChainError;
 use crate::evm::build_eip681_uri;
+use crate::fees::{
+    CongestionLevel, FeeSource, FeeStore, MAX_FEE_SAMPLE_AGE_SECS, estimate_rail_fee,
+};
 use crate::oracle::OracleStore;
 use crate::quorum::ChainCircuitBreaker;
 use crate::ton::{build_ton_jetton_deep_link, build_ton_native_deep_link};
@@ -124,16 +127,50 @@ pub fn build_checkout_quote(
     })
 }
 
-/// Smart checkout rail recommendation entry sorted by speed, health, and fee efficiency.
+/// Smart checkout rail recommendation entry sorted by real-time network fee, congestion, speed, and RPC health.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct RankedRail {
     pub spec: &'static RailSpec,
     pub best_rpc_latency_ms: u64,
+    pub effective_eta_secs: u16,
+    pub estimated_fee_usd_micros: u64,
+    pub estimated_fee_display: String,
+    pub congestion: CongestionLevel,
+    pub fee_source: FeeSource,
+    pub score: u64,
     pub recommended: bool,
 }
 
-/// Filters out degraded chains (`< 2` healthy RPCs) and assets with stale/missing oracle quotes,
-/// then ranks healthy rails fastest-first so customers always see reliable low-fee options on top!
+/// Pure checked-integer composite cost score (lower = better for the payer right now):
+/// - Real network fee (`$0.01 = 10 pts`, `$1.00 = 1,000 pts`)
+/// - Effective confirmation ETA (`2 pts / sec`, scaled up under congestion)
+/// - Live congestion penalty (`Low = 0`, `Medium = 150`, `High = 1,000`)
+/// - Live RPC latency (`1 pt / 10ms`)
+/// - TON Memo UX friction tie-breaker (`+35 pts` reflecting mandatory Memo risk on exchange withdrawals)
+const fn compute_rail_score(
+    chain: Chain,
+    fee_usd_micros: u64,
+    effective_eta_secs: u16,
+    congestion: CongestionLevel,
+    best_rpc_latency_ms: u64,
+) -> u64 {
+    let fee_pts = fee_usd_micros / 1_000;
+    let eta_pts = (effective_eta_secs as u64).saturating_mul(2);
+    let cong_pts = match congestion {
+        CongestionLevel::Low => 0,
+        CongestionLevel::Medium => 150,
+        CongestionLevel::High => 1_000,
+    };
+    let lat_pts = best_rpc_latency_ms / 10;
+    let memo_pts = if matches!(chain, Chain::Ton) { 35 } else { 0 };
+    fee_pts
+        .saturating_add(eta_pts)
+        .saturating_add(cong_pts)
+        .saturating_add(lat_pts)
+        .saturating_add(memo_pts)
+}
+
+/// Backward-compatible entry point using baseline fee estimates when no live `FeeStore` is passed.
 pub fn rank_healthy_rails<S: std::hash::BuildHasher>(
     candidates: &[&'static RailSpec],
     oracle_store: &OracleStore,
@@ -141,6 +178,33 @@ pub fn rank_healthy_rails<S: std::hash::BuildHasher>(
     now_unix: u64,
     max_oracle_age_secs: u64,
 ) -> Vec<RankedRail> {
+    let empty_fees = FeeStore::new();
+    rank_healthy_rails_with_fees(
+        candidates,
+        oracle_store,
+        &empty_fees,
+        breakers,
+        now_unix,
+        max_oracle_age_secs,
+        MAX_FEE_SAMPLE_AGE_SECS,
+    )
+}
+
+/// Filters out degraded chains (`< 2` healthy RPCs) and stale/missing oracle quotes, then ranks
+/// healthy rails by real-time on-chain network fee, congestion, effective confirmation time, and
+/// RPC latency. Marks the #1 lowest-cost non-congested rail **per asset** as `recommended = true`.
+#[allow(clippy::too_many_arguments)]
+pub fn rank_healthy_rails_with_fees<S: std::hash::BuildHasher>(
+    candidates: &[&'static RailSpec],
+    oracle_store: &OracleStore,
+    fee_store: &FeeStore,
+    breakers: &HashMap<Chain, ChainCircuitBreaker, S>,
+    now_unix: u64,
+    max_oracle_age_secs: u64,
+    max_fee_age_secs: u64,
+) -> Vec<RankedRail> {
+    let oracle_snap = oracle_store.snapshot();
+    let fee_snap = fee_store.snapshot();
     let mut healthy = Vec::new();
     for &spec in candidates {
         let Some(cb) = breakers.get(&spec.rail.chain) else { continue };
@@ -154,20 +218,127 @@ pub fn rank_healthy_rails<S: std::hash::BuildHasher>(
             continue;
         }
         let latency = cb.best_healthy_latency_ms(now_unix).unwrap_or(500);
+        let est = estimate_rail_fee(spec, &fee_snap, &oracle_snap, latency, now_unix, max_fee_age_secs);
+        let score = compute_rail_score(
+            spec.rail.chain,
+            est.fee_usd_micros,
+            est.effective_eta_secs,
+            est.congestion,
+            latency,
+        );
         healthy.push(RankedRail {
             spec,
             best_rpc_latency_ms: latency,
+            effective_eta_secs: est.effective_eta_secs,
+            estimated_fee_usd_micros: est.fee_usd_micros,
+            estimated_fee_display: est.fee_display,
+            congestion: est.congestion,
+            fee_source: est.fee_source,
+            score,
             recommended: false,
         });
     }
 
     healthy.sort_by_key(|r| {
-        // Stablecoins first (0) before volatile coins (1), then fastest finality ETA, then lowest RPC latency!
+        // Stablecoins first (0) before volatile coins (1), then lowest live cost+congestion+ETA score,
+        // breaking ties by exact lowest real USD fee first, then fastest finality ETA and RPC latency!
         let asset_tier = u8::from(!r.spec.rail.asset.is_stablecoin());
-        (asset_tier, r.spec.typical_eta_secs, r.best_rpc_latency_ms)
+        (asset_tier, r.score, r.estimated_fee_usd_micros, r.effective_eta_secs, r.best_rpc_latency_ms)
     });
-    if let Some(first) = healthy.first_mut() {
-        first.recommended = true;
+
+    // Recommend the #1 best non-congested rail independently for each asset group (e.g. best USDT, best USDC).
+    let mut recommended_assets = std::collections::HashSet::new();
+    for rail in &mut healthy {
+        if rail.congestion != CongestionLevel::High && recommended_assets.insert(rail.spec.rail.asset) {
+            rail.recommended = true;
+        }
     }
     healthy
+}
+
+#[cfg(test)]
+mod ranking_tests {
+    use super::*;
+    use crate::fees::{ChainFeeSample, FeeSnapshot};
+    use crate::oracle::{OracleQuote, OracleSnapshot};
+    use crate::quorum::ProviderEndpoint;
+    use cryptopay_types::asset::ALLOWED_RAILS;
+
+    fn test_breakers_and_oracle(now: u64) -> (OracleStore, HashMap<Chain, ChainCircuitBreaker>) {
+        let oracle = OracleStore::new();
+        let mut quotes = HashMap::new();
+        for (asset, price) in [
+            (Asset::Usdt, 1_000_000_u128),
+            (Asset::Usdc, 1_000_000_u128),
+            (Asset::Bnb, 650_000_000_u128),
+            (Asset::Eth, 3_000_000_000_u128),
+            (Asset::Trx, 250_000_u128),
+            (Asset::Ton, 4_000_000_u128),
+        ] {
+            quotes.insert(
+                asset,
+                OracleQuote { asset, price_usd_micros: price, updated_at_unix: now, source: "test".to_owned() },
+            );
+        }
+        oracle.update(OracleSnapshot { quotes, refreshed_at_unix: now });
+
+        let mut breakers = HashMap::new();
+        for chain in [
+            Chain::Bsc,
+            Chain::Arbitrum,
+            Chain::Base,
+            Chain::Polygon,
+            Chain::Tron,
+            Chain::Ton,
+            Chain::Ethereum,
+        ] {
+            let p1 = ProviderEndpoint::new_test_loopback("rpc1", "http://127.0.0.1:1");
+            let p2 = ProviderEndpoint::new_test_loopback("rpc2", "http://127.0.0.1:2");
+            let mut cb = ChainCircuitBreaker::new(chain, &[p1, p2], 3, 60);
+            cb.record_success("rpc1");
+            cb.record_success("rpc2");
+            breakers.insert(chain, cb);
+        }
+        (oracle, breakers)
+    }
+
+    #[test]
+    fn live_fee_ranker_picks_bep20_normally_and_switches_when_bsc_is_congested() {
+        let now = 1_750_000_000;
+        let (oracle, breakers) = test_breakers_and_oracle(now);
+        let usdt_rails: Vec<_> = ALLOWED_RAILS
+            .iter()
+            .filter(|r| r.rail.asset == Asset::Usdt)
+            .collect();
+
+        // Scenario 1: Real quiet mainnet gas (BSC 0.05 Gwei, Arb 0.02 Gwei, Polygon 280 Gwei, TRON 100 sun)
+        let fees = FeeStore::new();
+        let mut snap = FeeSnapshot::default();
+        snap.samples.insert(Chain::Bsc, ChainFeeSample { chain: Chain::Bsc, gas_price_wei: Some(50_000_000), tron_energy_fee_sun: None, tron_tx_fee_sun: None, updated_at_unix: now, source: FeeSource::LiveRpc });
+        snap.samples.insert(Chain::Arbitrum, ChainFeeSample { chain: Chain::Arbitrum, gas_price_wei: Some(20_000_000), tron_energy_fee_sun: None, tron_tx_fee_sun: None, updated_at_unix: now, source: FeeSource::LiveRpc });
+        snap.samples.insert(Chain::Polygon, ChainFeeSample { chain: Chain::Polygon, gas_price_wei: Some(280_000_000_000), tron_energy_fee_sun: None, tron_tx_fee_sun: None, updated_at_unix: now, source: FeeSource::LiveRpc });
+        snap.samples.insert(Chain::Tron, ChainFeeSample { chain: Chain::Tron, gas_price_wei: None, tron_energy_fee_sun: Some(100), tron_tx_fee_sun: Some(1_000), updated_at_unix: now, source: FeeSource::LiveRpc });
+        snap.samples.insert(Chain::Ton, ChainFeeSample { chain: Chain::Ton, gas_price_wei: None, tron_energy_fee_sun: None, tron_tx_fee_sun: None, updated_at_unix: now, source: FeeSource::LiveRpc });
+        snap.samples.insert(Chain::Ethereum, ChainFeeSample { chain: Chain::Ethereum, gas_price_wei: Some(12_000_000_000), tron_energy_fee_sun: None, tron_tx_fee_sun: None, updated_at_unix: now, source: FeeSource::LiveRpc });
+        fees.update(snap.clone());
+
+        let ranked_quiet = rank_healthy_rails_with_fees(&usdt_rails, &oracle, &fees, &breakers, now, 300, MAX_FEE_SAMPLE_AGE_SECS);
+        assert_eq!(ranked_quiet[0].spec.rail.chain, Chain::Bsc, "Quiet BSC (0.05 Gwei, <$0.01) must rank #1");
+        assert!(ranked_quiet[0].recommended);
+        assert_eq!(ranked_quiet[0].estimated_fee_display, "<$0.01");
+        assert_eq!(ranked_quiet[0].congestion, CongestionLevel::Low);
+
+        // Scenario 2: BSC gets congested (120 Gwei -> $5.07 fee, High congestion, 10s ETA)!
+        snap.samples.insert(Chain::Bsc, ChainFeeSample { chain: Chain::Bsc, gas_price_wei: Some(120_000_000_000), tron_energy_fee_sun: None, tron_tx_fee_sun: None, updated_at_unix: now, source: FeeSource::LiveRpc });
+        fees.update(snap);
+
+        let ranked_busy = rank_healthy_rails_with_fees(&usdt_rails, &oracle, &fees, &breakers, now, 300, MAX_FEE_SAMPLE_AGE_SECS);
+        assert_eq!(ranked_busy[0].spec.rail.chain, Chain::Arbitrum, "When BSC spikes, Arbitrum must automatically become #1 recommended");
+        assert!(ranked_busy[0].recommended);
+        let bsc_row = ranked_busy.iter().find(|r| r.spec.rail.chain == Chain::Bsc).unwrap();
+        assert!(!bsc_row.recommended, "Congested BSC must NOT be recommended");
+        assert_eq!(bsc_row.congestion, CongestionLevel::High);
+        assert_eq!(bsc_row.estimated_fee_display, "$5.07");
+        assert_eq!(bsc_row.effective_eta_secs, 10);
+    }
 }

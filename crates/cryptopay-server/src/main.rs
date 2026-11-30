@@ -8,9 +8,10 @@ use std::time::Duration;
 use arc_swap::ArcSwap;
 use chrono::Utc;
 use cryptopay_chains::{
-    CHAINLINK_FEEDS, ChainCircuitBreaker, OracleQuote, OracleSnapshot, OracleStore, TonDualDexTwap,
-    build_safe_http_client, default_mainnet_pools, fetch_chainlink_price_usd_micros,
-    fetch_ton_dual_dex_price_usd_micros, validate_public_url,
+    CHAINLINK_FEEDS, ChainCircuitBreaker, FeeStore, OracleQuote, OracleSnapshot, OracleStore,
+    TonDualDexTwap, build_safe_http_client, default_mainnet_pools,
+    fetch_chainlink_price_usd_micros, fetch_ton_dual_dex_price_usd_micros, poll_chain_fee_sample,
+    validate_public_url,
 };
 use cryptopay_crypto::{
     Argon2Gate, NonceReplayCache, SplitMasterKek, encrypt_record, format_totp_otpauth_uri,
@@ -97,6 +98,7 @@ async fn async_main() -> Result<(), Box<dyn std::error::Error>> {
         pool,
         wallets: ArcSwap::from_pointee(wallets),
         oracle: OracleStore::new(),
+        fees: FeeStore::new(),
         threat_bloom: ArcSwap::from_pointee(initial_bloom),
         risk_config,
         kyt_credentials: RwLock::new(kyt_creds),
@@ -191,13 +193,33 @@ fn spawn_background_loops(state: Arc<AppState>) {
     });
 
     // 6. Permissive Threat-Intel Feed Syncer (every 6h — streaming 5 MiB cap + 256 KiB Bloom swap!)
-    let feed_state = state;
+    let feed_state = state.clone();
     tokio::spawn(async move {
         loop {
             let _ = watcher::run_threat_feed_sync_once(&feed_state).await;
             tokio::time::sleep(Duration::from_hours(6)).await;
         }
     });
+
+    // 7. Live On-Chain Network Fee & Congestion Poller (every 30s — lock-free ArcSwap updates!)
+    let gas_state = state;
+    tokio::spawn(async move {
+        loop {
+            refresh_live_network_fees(&gas_state).await;
+            tokio::time::sleep(Duration::from_secs(30)).await;
+        }
+    });
+}
+
+async fn refresh_live_network_fees(state: &AppState) {
+    let now_unix = u64::try_from(Utc::now().timestamp().max(0)).unwrap_or(0);
+    for (&chain, pool) in &state.rpc_pools {
+        if let Some(sample) =
+            poll_chain_fee_sample(&state.http_client, chain, &pool.providers, now_unix).await
+        {
+            state.fees.upsert_sample(sample);
+        }
+    }
 }
 
 async fn refresh_zero_cex_oracles(state: &AppState, ton_twap: &mut TonDualDexTwap) {
