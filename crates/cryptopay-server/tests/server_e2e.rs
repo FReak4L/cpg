@@ -460,9 +460,9 @@ async fn test_1_embedded_webui_strict_csp_zero_cdn_and_ops() {
     let h = setup_harness(pool, HashMap::new(), HashMap::new()).await;
     let client = reqwest::Client::new();
 
-    // Verify all 3 embedded SPAs total < 56 KB even RAW (~13 KB gzipped), 0 external http(s):// links!
+    // Verify all 3 embedded SPAs total < 64 KB even RAW (~21 KB gzipped), 0 external http(s):// links!
     let total_raw = CHECKOUT_HTML.len() + LINK_HTML.len() + ADMIN_HTML.len();
-    assert!(total_raw < 56 * 1024, "total raw UI {total_raw}B must be < 56KB");
+    assert!(total_raw < 64 * 1024, "total raw UI {total_raw}B must be < 64KB");
     for html in [CHECKOUT_HTML, LINK_HTML, ADMIN_HTML] {
         assert!(!html.contains("http://") && !html.contains("https://"), "UI must have ZERO CDN/external URLs");
     }

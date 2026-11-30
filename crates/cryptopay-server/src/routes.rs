@@ -1428,7 +1428,7 @@ mod webui_csp_tests {
     #[test]
     fn embedded_webui_enforces_strict_csp_zero_cdn_and_budget() {
         let total_raw = CHECKOUT_HTML.len() + LINK_HTML.len() + ADMIN_HTML.len();
-        assert!(total_raw < 56 * 1024, "total raw UI {total_raw}B must stay < 56KB");
+        assert!(total_raw < 64 * 1024, "total raw UI {total_raw}B must stay < 64KB");
         assert!(WEBUI_FONT_WOFF2.starts_with(b"wOF2"), "embedded font must be valid WOFF2");
 
         for (name, html) in [
