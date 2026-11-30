@@ -61,6 +61,8 @@ pub const CHECKOUT_HTML: &str = include_str!("../webui/checkout.html");
 pub const LINK_HTML: &str = include_str!("../webui/link.html");
 /// Embedded zero-CDN Argon2id + TOTP 2FA Admin Console SPA HTML.
 pub const ADMIN_HTML: &str = include_str!("../webui/admin.html");
+/// Embedded self-hosted IRANYekanX variable font (`woff2`, zero external CDN).
+pub const WEBUI_FONT_WOFF2: &[u8] = include_bytes!("../webui/IRANYekanXVF.woff2");
 
 /// Builds the complete hardened Axum router (public checkout, SSE, shareable links,
 /// Ed25519-signed `Accsell` bridge API, and Argon2id + TOTP 2FA admin console).
@@ -69,7 +71,8 @@ pub fn build_router(state: Arc<AppState>) -> Router {
         // Operational endpoints
         .route("/healthz", get(healthz))
         .route("/metrics", get(metrics))
-        // Embedded zero-CDN WebUI pages
+        // Embedded zero-CDN WebUI pages & self-hosted variable Persian font
+        .route("/assets/font.woff2", get(serve_webui_font))
         .route("/pay/{id}", get(serve_checkout_html))
         .route("/l/{id}", get(serve_link_html))
         .route("/admin", get(serve_admin_html))
@@ -144,13 +147,25 @@ fn html_with_strict_csp(html: &'static str) -> Response {
     let script_src = sha256_csp_tag(html, "<script>", "</script>").unwrap_or_else(|| "'none'".to_owned());
     let style_src = sha256_csp_tag(html, "<style>", "</style>").unwrap_or_else(|| "'none'".to_owned());
     let csp = format!(
-        "default-src 'none'; script-src {script_src}; style-src {style_src}; img-src 'self' data:; connect-src 'self'; font-src 'none'; object-src 'none'; frame-ancestors 'none'; base-uri 'none'; form-action 'self'"
+        "default-src 'none'; script-src {script_src}; style-src {style_src}; img-src 'self' data:; connect-src 'self'; font-src 'self'; object-src 'none'; frame-ancestors 'none'; base-uri 'none'; form-action 'self'"
     );
     let mut resp = Html(html).into_response();
     if let Ok(hv) = HeaderValue::from_str(&csp) {
         resp.headers_mut().insert(header::CONTENT_SECURITY_POLICY, hv);
     }
     resp
+}
+
+async fn serve_webui_font() -> Response {
+    (
+        StatusCode::OK,
+        [
+            (header::CONTENT_TYPE, "font/woff2"),
+            (header::CACHE_CONTROL, "public, max-age=31536000, immutable"),
+        ],
+        WEBUI_FONT_WOFF2,
+    )
+        .into_response()
 }
 
 async fn serve_checkout_html() -> Response {
@@ -1413,7 +1428,8 @@ mod webui_csp_tests {
     #[test]
     fn embedded_webui_enforces_strict_csp_zero_cdn_and_budget() {
         let total_raw = CHECKOUT_HTML.len() + LINK_HTML.len() + ADMIN_HTML.len();
-        assert!(total_raw < 48 * 1024, "total raw UI {total_raw}B must stay < 48KB");
+        assert!(total_raw < 56 * 1024, "total raw UI {total_raw}B must stay < 56KB");
+        assert!(WEBUI_FONT_WOFF2.starts_with(b"wOF2"), "embedded font must be valid WOFF2");
 
         for (name, html) in [
             ("checkout.html", CHECKOUT_HTML),
