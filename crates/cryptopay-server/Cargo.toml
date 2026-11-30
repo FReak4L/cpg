@@ -4,6 +4,7 @@ version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
+publish = false
 description = "Standalone ultra-low-RAM single-binary Zero-CEX crypto payment gateway with embedded Persian/English UI"
 
 [lints]

@@ -4,6 +4,7 @@ version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
+publish = false
 description = "Zero-CEX decentralized oracles, post-DNS SSRF blocker, and 2-of-N RPC Quorum verifiers for EVM, TRON, and TON"
 
 [lints]

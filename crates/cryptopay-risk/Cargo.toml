@@ -4,6 +4,7 @@ version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
+publish = false
 description = "Ultra-low-RAM Clean-Funds AML/KYT Risk Engine, 256KiB Threat Bloom, Live On-Chain Sanctions/Freeze Probers, MIT ALTCHA PoW & Anti-Phishing Sanitizer"
 
 [lints]
