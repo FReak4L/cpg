@@ -1,0 +1,19 @@
+name: Feature / Chain / Improvement Proposal
+description: Propose a new feature, chain rail, or hardening improvement
+title: "[feat]: "
+labels: ["enhancement", "triage"]
+body:
+  - type: textarea
+    id: problem
+    attributes:
+      label: Problem / Motivation
+      description: What real merchant, operator, or security problem does this solve?
+    validations:
+      required: true
+  - type: textarea
+    id: design
+    attributes:
+      label: Proposed Design & Security Impact
+      description: Outline API/crate impact and confirm compatibility with the frozen v1 bridge contract and <64 KiB WebUI budget.
+    validations:
+      required: true

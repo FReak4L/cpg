@@ -1,0 +1,37 @@
+name: Bug Report
+description: Report a reproducible bug in cpg (non-security issues only)
+title: "[bug]: "
+labels: ["bug", "triage"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        For **security vulnerabilities**, please DO NOT open a public issue — use **Security -> Advisories** per `SECURITY.md`.
+  - type: dropdown
+    id: component
+    attributes:
+      label: Component
+      options:
+        - cryptopay-server
+        - cryptopay-chains
+        - cryptopay-crypto
+        - cryptopay-risk
+        - cryptopay-types
+        - cryptopay-offline-keygen
+        - WebUI (/pay, /l, /admin)
+        - Docker / Deployment
+    validations:
+      required: true
+  - type: textarea
+    id: description
+    attributes:
+      label: What happened?
+      description: Clear description of expected vs actual behavior.
+    validations:
+      required: true
+  - type: textarea
+    id: repro
+    attributes:
+      label: Steps to reproduce / failing test vector
+    validations:
+      required: true
