@@ -1003,12 +1003,27 @@ async fn gate_6_to_11_delta_parent_fx_slippage_watchers_reorg_timing_p99_and_web
     println!("BENCH_V54_AIRLOCK_HD_POST_V1_INVOICES: n=100 p50_us={p50} p95_us={p95} p99_us={p99} max_us={max}");
     assert!(p99 < 15_000, "v5.4 Airlock HD POST /v1/invoices P99 {p99}us exceeded 15ms budget!");
 
-    // Gate 11: Strict SHA-256 CSP (zero 'unsafe-inline') on all 3 embedded HTML pages!
+    // Gate 11: Strict SHA-256 CSP (zero 'unsafe-inline'), zero DOM XSS sinks, and Back/bfcache resilience on embedded HTML!
     for path in ["/pay/inv_test", "/l/lnk_test", "/admin"] {
         let resp = client.get(format!("{}{path}", h.base_url)).send().await.unwrap();
         assert_eq!(resp.status(), reqwest::StatusCode::OK);
-        let csp = resp.headers().get("content-security-policy").unwrap().to_str().unwrap();
+        let csp = resp.headers().get("content-security-policy").unwrap().to_str().unwrap().to_owned();
         assert!(csp.contains("sha256-"), "missing SHA-256 CSP on {path}");
         assert!(!csp.contains("unsafe-inline"), "unsafe-inline forbidden on {path}");
+        let body = resp.text().await.unwrap();
+        assert!(!body.contains("innerHTML"), "innerHTML forbidden on {path}");
+        assert!(!body.contains(" style=\""), "inline style attribute forbidden under strict CSP on {path}");
+        assert!(!body.contains(" onclick=\""), "inline onclick attribute forbidden under strict CSP on {path}");
+        if path == "/pay/inv_test" {
+            assert!(body.contains("visibilitychange"), "checkout must resync on tab visibilitychange");
+            assert!(body.contains("pageshow"), "checkout must resync on bfcache pageshow");
+            assert!(body.contains("cpMemo"), "checkout must provide TON Memo copy button");
+            assert!(body.contains("backBtn"), "checkout must provide safe pre-settlement return button");
+            assert!(body.contains("aria-label=\"TXID / Hash\""), "txInput must have accessible label");
+        }
+        if path == "/l/lnk_test" {
+            assert!(body.contains("pageshow"), "payment link must reset button state on bfcache pageshow");
+            assert!(body.contains("for=\"usd\""), "payment link label must pair with #usd input");
+        }
     }
 }

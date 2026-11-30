@@ -1,31 +1,17 @@
 <!doctype html>
-<html lang="fa" dir="rtl">
-<head>
-<meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><meta name="robots" content="noindex,nofollow">
-<title>لینک پرداخت امن | CryptoPay</title>
-<style>
-:root{--bg:#0b1020;--c:#12192e;--m:#94a3b8;--t:#f1f5f9;--p:#22c55e;--b:#233052}
-*{box-sizing:border-box}body{margin:0;font-family:system-ui,sans-serif;background:var(--bg);color:var(--t);padding:18px}
-.cd{max-width:420px;margin:20px auto;background:var(--c);border:1px solid var(--b);border-radius:16px;padding:18px}
-.hs{display:inline-block;font-size:11px;color:#86efac;background:#14532d55;border:1px solid #16a34a66;border-radius:999px;padding:3px 10px;margin-bottom:10px;direction:ltr}
-h1{font-size:19px;margin:0 0 8px}p{color:var(--m);font-size:13px;margin:0 0 12px}
-label{display:block;font-size:12px;color:var(--m);margin:8px 0 4px}
-input{width:100%;padding:10px;border-radius:10px;border:1px solid var(--b);background:#0f172a;color:var(--t);font-size:14px}
-button{width:100%;margin-top:14px;padding:12px;border:0;border-radius:10px;background:var(--p);color:#052e16;font-weight:800;font-size:15px;cursor:pointer}
-button:disabled{opacity:.6;cursor:wait}.err{color:#fca5a5;font-size:12px;margin-top:8px}.st{color:var(--m);font-size:12px;margin-top:8px}
-</style>
-</head>
-<body>
-<div class="cd"><span class="hs" id="hostBadge"></span><h1 id="title">در حال بارگذاری...</h1><p id="desc"></p><div><label id="amtLbl">مبلغ (دلار USD)</label><input id="usd" type="number" min="1" step="0.01" placeholder="10.00"></div><button id="go" type="button">ادامه به صفحه پرداخت</button><div class="st" id="st"></div><div class="err" id="err"></div></div>
-<script>
-(function(){
-const ID=location.pathname.split('/').pop(),$=i=>document.getElementById(i);
-$('hostBadge').textContent='🔒 '+location.host;
-fetch('/v1/links/'+encodeURIComponent(ID)).then(async r=>{const d=await r.json();if(!r.ok){$('err').textContent=d.message_fa||'لینک غیرفعال است';$('go').disabled=true;return;}$('title').textContent=d.title||'Payment Link';$('desc').textContent=d.description||'';if(d.fixed_usd_cents){$('usd').value=(d.fixed_usd_cents/100).toFixed(2);$('usd').readOnly=true;}else if(d.min_usd_cents&&d.max_usd_cents){$('amtLbl').textContent='مبلغ (دلار: '+(d.min_usd_cents/100).toFixed(2)+' تا '+(d.max_usd_cents/100).toFixed(2)+')';}});
-async function sha256Hex(s){const b=await crypto.subtle.digest('SHA-256',new TextEncoder().encode(s));return Array.from(new Uint8Array(b)).map(x=>x.toString(16).padStart(2,'0')).join('');}
-async function solvePow(ch){for(let n=0;n<=ch.maxnumber;n++){if(await sha256Hex(ch.salt+String(n))===ch.challenge)return{algorithm:ch.algorithm,challenge:ch.challenge,number:n,salt:ch.salt,signature:ch.signature};}return null;}
-$('go').onclick=async()=>{$('err').textContent='';const v=Math.round(Number($('usd').value)*100);if(!Number.isFinite(v)||v<100){$('err').textContent='مبلغ باید حداقل ۱ دلار باشد.';return;}$('go').disabled=true;$('st').textContent='تایید امنیتی ضدربات (ALTCHA PoW)...';try{const cr=await fetch('/v1/pow/challenge?scope='+encodeURIComponent(ID)),ch=await cr.json(),pow=cr.ok?await solvePow(ch):null,r=await fetch('/v1/links/'+encodeURIComponent(ID)+'/start',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({usd_cents:v,pow})}),j=await r.json();if(r.ok&&j.checkout_url){location.href=j.checkout_url;return;}$('err').textContent=j.message_fa||'خطا در ایجاد فاکتور';}catch(_){$('err').textContent='خطای ارتباط با سرور';}$('st').textContent='';$('go').disabled=false;};
+<html lang="fa" dir="rtl"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><meta name="robots" content="noindex,nofollow"><title>CryptoPay</title><style>
+*{box-sizing:border-box}body{margin:0;font:14px/1.5 system-ui,sans-serif;background:#0b1020;color:#f1f5f9;padding:18px}.cd{max-width:420px;margin:20px auto;background:#12192e;border:1px solid #233052;border-radius:16px;padding:18px}.top{display:flex;justify-content:space-between;align-items:center;margin-bottom:10px}.hs{font-size:11px;color:#86efac;background:#14532d55;border:1px solid #16a34a66;border-radius:999px;padding:3px 10px;direction:ltr}.bl{background:0;color:#94a3b8;border:1px solid #233052;border-radius:8px;padding:3px 9px;cursor:pointer;font-size:11px}h1{font-size:19px;margin:0 0 8px}p,label,.st{color:#94a3b8;font-size:12px}p{margin:0 0 12px}label{display:block;margin:8px 0 4px}input{width:100%;padding:10px;border-radius:10px;border:1px solid #233052;background:#0f172a;color:#f1f5f9;font-size:14px}.go{width:100%;margin-top:14px;padding:12px;border:0;border-radius:10px;background:#22c55e;color:#052e16;font:800 15px system-ui;cursor:pointer}.go:disabled{opacity:.6;cursor:wait}.err{color:#fca5a5;font-size:12px;margin-top:8px}.st{margin-top:8px}
+</style></head><body><div class="cd"><div class="top"><span class="hs" id="h"></span><button class="bl" id="lb" type="button">EN</button></div><h1 id="ti">...</h1><p id="ds"></p><label id="al" for="usd"></label><input id="usd" type="number" min="1" step="0.01" placeholder="10.00"><button class="go" id="go" type="button"></button><div class="st" id="st" role="status" aria-live="polite"></div><div class="err" id="er" role="alert"></div></div><script>
+(()=>{
+const ID=encodeURIComponent(location.pathname.split('/').pop()),$=i=>document.getElementById(i),tx=(e,v)=>e.textContent=v;
+let L=0,b=0,x=0,rg='';
+const T={l:['مبلغ (USD)','Amount (USD)'],g:['ادامه به پرداخت','Continue'],m:['حداقل ۱ دلار.','Min $1.00.'],p:['تایید ضدربات (ALTCHA)...','Anti-bot (ALTCHA)...'],f:['خطا در ساخت فاکتور','Invoice error'],n:['خطای شبکه','Network error'],o:['لینک غیرفعال','Unavailable']};
+const sy=()=>{const d=document.documentElement;d.lang=L?'en':'fa';d.dir=L?'ltr':'rtl';tx($('lb'),L?'فا':'EN');tx($('al'),T.l[L]+rg);tx($('go'),T.g[L]);};
+tx($('h'),'🔒 '+location.host);sy();$('lb').onclick=()=>{L=L?0:1;sy();};
+addEventListener('pageshow',e=>{if(e.persisted&&!x){b=0;$('go').disabled=0;tx($('st'),'');}});
+fetch('/v1/links/'+ID).then(async r=>{const d=await r.json();if(!r.ok){x=1;tx($('er'),d.message_fa||T.o[L]);$('go').disabled=1;return;}tx($('ti'),d.title||'Payment Link');tx($('ds'),d.description||'');if(d.fixed_usd_cents){$('usd').value=(d.fixed_usd_cents/100).toFixed(2);$('usd').readOnly=1;}else if(d.min_usd_cents&&d.max_usd_cents){rg=' ('+(d.min_usd_cents/100).toFixed(2)+'–'+(d.max_usd_cents/100).toFixed(2)+')';sy();}}).catch(()=>{x=1;tx($('er'),T.n[L]);$('go').disabled=1;});
+const h256=async s=>Array.from(new Uint8Array(await crypto.subtle.digest('SHA-256',new TextEncoder().encode(s)))).map(x=>x.toString(16).padStart(2,'0')).join('');
+const pow=async c=>{for(let n=0;n<=c.maxnumber;n++)if(await h256(c.salt+n)===c.challenge)return{algorithm:c.algorithm,challenge:c.challenge,number:n,salt:c.salt,signature:c.signature};return null;};
+$('go').onclick=async()=>{if(b)return;tx($('er'),'');const v=Math.round(Number($('usd').value)*100);if(!Number.isFinite(v)||v<100){tx($('er'),T.m[L]);return;}b=1;$('go').disabled=1;tx($('st'),T.p[L]);try{const cr=await fetch('/v1/pow/challenge?scope='+ID),p=cr.ok?await pow(await cr.json()):null,r=await fetch('/v1/links/'+ID+'/start',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({usd_cents:v,pow:p})}),j=await r.json();if(r.ok&&j.checkout_url){location.href=j.checkout_url;return;}tx($('er'),j.message_fa||T.f[L]);}catch(_){tx($('er'),T.n[L]);}tx($('st'),'');$('go').disabled=0;b=0;};
 })();
-</script>
-</body>
-</html>
+</script></body></html>
