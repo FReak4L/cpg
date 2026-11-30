@@ -1,0 +1,11 @@
+target
+.env*
+!.env.example
+*.key
+wallets.toml
+wallets.toml.sig
+tmp-*
+docs
+*.md
+Dockerfile
+.dockerignore

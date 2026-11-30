@@ -136,6 +136,39 @@ pub fn verify_totp_code(secret_bytes: &[u8], code: &str, unix_time: u64) -> Resu
     Ok(verify_totp_code_with_step(secret_bytes, code, unix_time, None)?.is_some())
 }
 
+/// Encodes raw TOTP secret bytes as unpadded uppercase RFC 4648 Base32 (for Authenticator apps).
+pub fn totp_secret_to_base32(bytes: &[u8]) -> String {
+    const ALPHABET: &[u8; 32] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZ234567";
+    let mut out = String::with_capacity((bytes.len() * 8).div_ceil(5));
+    let mut buf: u32 = 0;
+    let mut bits: u32 = 0;
+    for &b in bytes {
+        buf = (buf << 8) | u32::from(b);
+        bits += 8;
+        while bits >= 5 {
+            bits -= 5;
+            let idx = usize::try_from((buf >> bits) & 0x1f).unwrap_or(0);
+            out.push(char::from(ALPHABET[idx]));
+        }
+    }
+    if bits > 0 {
+        let idx = usize::try_from((buf << (5 - bits)) & 0x1f).unwrap_or(0);
+        out.push(char::from(ALPHABET[idx]));
+    }
+    out
+}
+
+/// Formats a standard `otpauth://totp/...` URI compatible with Google Authenticator, Ente Auth, and 2FAS.
+pub fn format_totp_otpauth_uri(username: &str, secret_bytes: &[u8]) -> String {
+    let b32 = totp_secret_to_base32(secret_bytes);
+    let safe_user: String = username
+        .chars()
+        .filter(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-' | '@'))
+        .collect();
+    let label = if safe_user.is_empty() { "admin" } else { safe_user.as_str() };
+    format!("otpauth://totp/CryptoPay:{label}?secret={b32}&issuer=CryptoPay&algorithm=SHA1&digits=6&period=30")
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -187,5 +220,10 @@ mod tests {
 
         // Short weak secret (<128 bits) MUST fail
         assert!(verify_totp_code(b"short", "123456", 59).is_err());
+
+        // RFC 4648 Base32 & otpauth URI verification
+        assert_eq!(totp_secret_to_base32(b"12345678901234567890"), "GEZDGNBVGY3TQOJQGEZDGNBVGY3TQOJQ");
+        let uri = format_totp_otpauth_uri("ops_admin", b"12345678901234567890");
+        assert!(uri.starts_with("otpauth://totp/CryptoPay:ops_admin?secret=GEZDGNBVGY3TQOJQGEZDGNBVGY3TQOJQ&issuer=CryptoPay"));
     }
 }

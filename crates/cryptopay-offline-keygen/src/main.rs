@@ -60,6 +60,11 @@ enum Command {
         #[arg(long, default_value_t = 3)]
         count: u32,
     },
+    /// Generates a fresh Ed25519 keypair (seed + verifying pubkey hex) for Accsell Bridge or `CryptoPay` Server.
+    GenEd25519 {
+        #[arg(long, default_value = "bridge")]
+        label: String,
+    },
     /// Verifies an Ed25519-signed Clean-Sweep manifest exported from `/admin/api/sweep-manifest`,
     /// rejecting any quarantined/high-risk entries and re-deriving Airlock HD paths offline!
     VerifySweepManifest {
@@ -134,6 +139,7 @@ fn main() -> Result<(), String> {
             run_verify_wallets(&root_pubkey_hex, &input, &sig)
         }
         Command::DeriveSample { xpub, count } => run_derive_sample(&xpub, count),
+        Command::GenEd25519 { label } => run_gen_ed25519(&label),
         Command::VerifySweepManifest {
             server_pubkey_hex,
             manifest,
@@ -327,6 +333,22 @@ fn run_derive_sample(xpub: &str, count: u32) -> Result<(), String> {
         let tron = derive_tron_child(xpub, i).map_err(|e| e.to_string())?;
         println!("index={i} evm={} tron={}", evm.to_eip55(), tron.to_base58());
     }
+    Ok(())
+}
+
+fn run_gen_ed25519(label: &str) -> Result<(), String> {
+    let clean: String = label
+        .trim()
+        .chars()
+        .filter(|c| c.is_ascii_alphanumeric() || *c == '_')
+        .collect::<String>()
+        .to_ascii_uppercase();
+    let prefix = if clean.is_empty() { "KEY" } else { clean.as_str() };
+    let mut seed = Zeroizing::new([0_u8; 32]);
+    getrandom::fill(&mut *seed).map_err(|_| "OS CSPRNG failed".to_owned())?;
+    let pubkey = SigningKey::from_bytes(&seed).verifying_key().to_bytes();
+    println!("{prefix}_PRIVATE_SEED_HEX={}", hex::encode(*seed));
+    println!("{prefix}_PUBLIC_KEY_HEX={}", hex::encode(pubkey));
     Ok(())
 }
 

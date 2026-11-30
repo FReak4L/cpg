@@ -1,21 +1,21 @@
-# Offline-Signed Merchant Wallet Manifest (v5.3)
+# Offline-Signed Merchant Wallet Manifest (v5.4 Airlock HD Isolation)
 # ------------------------------------------------------------------------------
 # NEVER put private keys, xprv, WIF, or 12/24-word seed phrases in this file!
-# Sign offline with:
-#   cryptopay-offline-keygen sign-wallets --root-key ./root.ed25519.key --input wallets.toml --output wallets.toml.sig
-# Deploy ONLY wallets.toml + wallets.toml.sig (read-only + chattr +i) to VPS.
+# Sign offline on your air-gapped Windows/Linux machine:
+#   cryptopay-offline-keygen sign-wallets --root-key root.ed25519.key --input wallets.toml --output wallets.toml.sig
+# Deploy ONLY wallets.toml + wallets.toml.sig (read-only mount) to the VPS.
 # ------------------------------------------------------------------------------
 
-version = 1
+version = 2
 merchant_id = "accsell-main"
-# Offline-generated X25519 public key (hex, 64 chars) used by customer browsers
-# to E2E-encrypt optional checkout notes/emails so neither API nor server can read them.
-# EXAMPLE RFC 7748 PUBKEY BELOW — REPLACE WITH YOUR OWN `init-root` OUTPUT!
+# Replace with OFFLINE_METADATA_X25519_PUBKEY_HEX printed by `cryptopay-offline-keygen init-root`
 metadata_x25519_pubkey_hex = "8520f0098930a754748b7ddcb43ef75a0dbf3a0d26381af4eba4a98eaa9b4e6a"
 
+# ==============================================================================
+# [active] = Clean Cold Vault (NEVER shown directly to untrusted payers when [airlock] is set!)
+# Only receives clean funds swept offline AFTER passing AML screening + verify-sweep-manifest.
+# ==============================================================================
 [active]
-# Mode A (Default — Trust Wallet / Ledger cold addresses; zero sweep gas for USDT/USDC)
-# EXAMPLE BIP-44 DOCUMENTATION ADDRESSES BELOW — REPLACE WITH YOUR OWN COLD WALLETS!
 evm_addresses = [
   "0x9858EfFD232B4033E47d90003D41EC34EcaEda94",
 ]
@@ -26,13 +26,27 @@ ton_addresses = [
   "UQAREREREREREREREREREREREREREREREREREREREREREbvW",
 ]
 
-# Mode B (Optional Watch-Only HD Sub-Wallets for native ETH/BNB/TRX or VIP invoices)
+# ==============================================================================
+# [airlock] = Untrusted Customer Intake Zone (MUST have ZERO overlap with [active]!)
+# Recommended: set `evm_xpub` / `tron_xpub` (account-level watch-only BIP-32 xpub) so every
+# invoice derives an isolated per-invoice child address (`hd_per_invoice`), burning tainted
+# addresses permanently if an AML quarantine triggers.
+# ==============================================================================
+[airlock]
 # evm_xpub = "xpub6..."
 # tron_xpub = "xpub6..."
-# ton_ed25519_pubkey_hex = "..."
+evm_addresses = [
+  "0x6Fac4D18c912343BF86fa7049364Dd4E424Ab9C0",
+]
+tron_addresses = [
+  "TLyqzVGLV1srkB7dToTAEqgDSfPtXRJZYH",
+]
+ton_addresses = []
 
+# ==============================================================================
+# [retired_watch_only] = Previously rotated wallets monitored read-only for 24h
+# ==============================================================================
 [retired_watch_only]
-# Previous cold addresses monitored read-only for 24h after rotation (zero lost late payments)
 evm_addresses = []
 tron_addresses = []
 ton_addresses = []
