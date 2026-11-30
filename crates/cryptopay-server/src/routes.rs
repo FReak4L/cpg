@@ -1405,3 +1405,37 @@ fn compute_accsell_outcome(inv: &InvoiceRow) -> Result<AccsellGatewayOutcome, Se
 pub(crate) fn now_unix_u64() -> u64 {
     u64::try_from(Utc::now().timestamp().max(0)).unwrap_or(0)
 }
+
+#[cfg(test)]
+mod webui_csp_tests {
+    use super::*;
+
+    #[test]
+    fn embedded_webui_enforces_strict_csp_zero_cdn_and_budget() {
+        let total_raw = CHECKOUT_HTML.len() + LINK_HTML.len() + ADMIN_HTML.len();
+        assert!(total_raw < 48 * 1024, "total raw UI {total_raw}B must stay < 48KB");
+
+        for (name, html) in [
+            ("checkout.html", CHECKOUT_HTML),
+            ("link.html", LINK_HTML),
+            ("admin.html", ADMIN_HTML),
+        ] {
+            assert!(!html.contains("http://") && !html.contains("https://"), "{name} must have zero external URLs");
+            assert_eq!(html.matches("<style>").count(), 1, "{name} must have exactly one <style>");
+            assert_eq!(html.matches("<script>").count(), 1, "{name} must have exactly one <script>");
+            assert!(!html.contains(" style="), "{name} must not use inline style=");
+            assert!(!html.contains(" onclick="), "{name} must not use inline onclick=");
+
+            let resp = html_with_strict_csp(html);
+            let csp = resp
+                .headers()
+                .get(header::CONTENT_SECURITY_POLICY)
+                .and_then(|v| v.to_str().ok())
+                .unwrap_or("");
+            assert!(csp.contains("default-src 'none'"), "{name} missing default-src 'none'");
+            assert!(csp.contains("script-src 'sha256-"), "{name} missing sha256 script-src");
+            assert!(csp.contains("style-src 'sha256-"), "{name} missing sha256 style-src");
+            assert!(!csp.contains("unsafe-inline"), "{name} must not allow unsafe-inline");
+        }
+    }
+}

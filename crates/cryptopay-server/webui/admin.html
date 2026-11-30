@@ -1,40 +1,39 @@
-<!doctype html>
-<html lang="fa" dir="rtl">
-<head>
-<meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><meta name="robots" content="noindex,nofollow">
-<title>کنسول مدیریت درگاه | CryptoPay Admin</title>
-<style>
-:root{--bg:#0b1020;--c:#12192e;--m:#94a3b8;--t:#f1f5f9;--p:#22c55e;--e:#ef4444;--b:#233052}
-*{box-sizing:border-box}body{margin:0;font-family:system-ui,sans-serif;background:var(--bg);color:var(--t);padding:14px}
-.w{max-width:740px;margin:0 auto}.cd{background:var(--c);border:1px solid var(--b);border-radius:14px;padding:14px;margin-bottom:10px}
-input{width:100%;padding:9px;border-radius:8px;border:1px solid var(--b);background:#0f172a;color:var(--t);margin:5px 0}
-button,a.bt{display:inline-block;padding:9px 13px;border-radius:8px;border:0;background:var(--p);color:#052e16;font-weight:700;cursor:pointer;text-decoration:none;margin:4px 4px 0 0}
-.bd{background:var(--e);color:#fff}.bs{background:#1e293b;color:var(--t);border:1px solid var(--b)}.hd{display:none!important}
-pre{background:#0f172a;padding:10px;border-radius:8px;overflow:auto;font-size:12px;direction:ltr}.er{color:#fca5a5;font-size:12px;margin-top:6px}.lo{margin-top:6px;direction:ltr;font-size:13px}.qi{background:#0f172a;border:1px solid var(--b);border-radius:10px;padding:9px;margin-top:8px;font-size:12px}
-</style>
-</head>
-<body>
-<div class="w">
-<div class="cd" id="loginCard"><h2>ورود امن مدیریت (Argon2id + TOTP 2FA)</h2><input id="u" placeholder="نام کاربری" autocomplete="username"><input id="p" type="password" placeholder="رمز عبور" autocomplete="current-password"><input id="t" placeholder="کد ۶ رقمی TOTP" inputmode="numeric" maxlength="6"><button id="loginBtn" type="button">ورود</button><div id="lerr" class="er"></div></div>
-<div class="hd" id="dash">
-<div class="cd"><h3>ساخت و لغو فوری لینک پرداخت (Kill-Switch)</h3><input id="lt" placeholder="عنوان لینک"><input id="la" type="number" step="0.01" placeholder="مبلغ ثابت دلار (اختیاری)"><button id="mkLink" type="button">ساخت لینک</button><div id="linkOut" class="lo"></div><input id="revId" placeholder="شناسه لینک برای لغو فوری (lnk_...)"><button id="revBtn" class="bd" type="button">لغو فوری لینک</button><div id="revOut" class="lo"></div></div>
-<div class="cd"><h3>قرنطینه AML و مانیفست امضاشده جاروب پاک</h3><button id="dlSweep" type="button">دانلود مانیفست جاروب پاک (JSON)</button><button id="rfQ" class="bs" type="button">بروزرسانی قرنطینه</button><div id="qErr" class="er"></div><div id="qList"></div></div>
-<div class="cd"><h3>وضعیت شبکه‌ها، اوراکل و دفترکل</h3><a class="bt" href="/admin/api/ledger.csv">خروجی CSV دفترکل</a><pre id="ov">...</pre></div>
-</div>
-</div>
-<script>
-(function(){
-const $=i=>document.getElementById(i);
-async function loadQ(){const r=await fetch('/admin/api/quarantine');if(!r.ok)return;const j=await r.json(),box=$('qList');box.textContent='';(j.quarantined||[]).forEach(item=>{const d=document.createElement('div');d.className='qi';const b=document.createElement('b');b.textContent=item.invoice.id+' · score='+(item.invoice.risk_score??'-')+' · '+(item.invoice.deposit_address||'');const ok=document.createElement('button');ok.type='button';ok.textContent='تایید پاکی';ok.onclick=()=>decide(item.invoice.id,'approve_clean');const bn=document.createElement('button');bn.type='button';bn.className='bd';bn.textContent='سوزاندن دائم Airlock';bn.onclick=()=>decide(item.invoice.id,'confirm_burned');d.append(b,document.createElement('br'),ok,bn);box.appendChild(d);});if(!(j.quarantined||[]).length)box.textContent='موردی در قرنطینه AML نیست.';}
+<!doctype html><html lang="fa" dir="rtl"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><meta name="robots" content="noindex,nofollow"><title>کنسول مدیریت درگاه | CryptoPay Admin</title><style>
+*{box-sizing:border-box}body{margin:0;font:14px/1.55 -apple-system,BlinkMacSystemFont,"SF Pro Text","Vazirmatn",system-ui,sans-serif;background:#f5f5f7;color:#111827;padding:20px 14px 36px;-webkit-font-smoothing:antialiased}
+.w{max-width:780px;margin:0 auto}.lw{max-width:410px;margin:36px auto}.hd{display:none!important}
+.cd{background:#fff;border:1px solid rgba(15,23,42,.08);border-radius:22px;padding:18px;margin-bottom:14px;box-shadow:0 1px 2px rgba(15,23,42,.04),0 10px 28px rgba(15,23,42,.05)}
+.bar{display:flex;align-items:center;justify-content:space-between;gap:10px;margin-bottom:14px;flex-wrap:wrap}.bar h1{margin:0;font-size:18px;font-weight:800}
+.pl{padding:4px 11px;border-radius:999px;font-size:12px;font-weight:700;background:#ecfdf5;border:1px solid #bbf7d0;color:#15803d}
+.ic{width:44px;height:44px;border-radius:14px;background:#eff6ff;color:#0071e3;display:grid;place-items:center;margin-bottom:12px}.ic svg{width:22px;height:22px}
+h2{margin:0 0 4px;font-size:18px;font-weight:800}h3{margin:0 0 10px;font-size:15px;font-weight:800}.sub{color:#64748b;font-size:12.5px;margin:0 0 14px}
+.g2{display:grid;grid-template-columns:1fr 1fr;gap:8px}.kp{display:grid;grid-template-columns:repeat(4,1fr);gap:8px;margin-bottom:14px}
+.kt{background:#fff;border:1px solid rgba(15,23,42,.08);border-radius:16px;padding:12px 14px;box-shadow:0 1px 2px rgba(15,23,42,.03)}.kt span{display:block;font-size:11px;color:#64748b;font-weight:600}.kt b{font:800 19px/1.3 -apple-system,system-ui;font-variant-numeric:tabular-nums}
+input{width:100%;padding:10px 12px;border-radius:12px;border:1px solid #e2e8f0;background:#f8fafc;color:#111827;margin:4px 0;font:13.5px inherit;outline:none}input:focus{border-color:#0071e3;box-shadow:0 0 0 3px rgba(0,113,227,.14);background:#fff}
+button,a.bt{display:inline-flex;align-items:center;justify-content:center;padding:9px 14px;border-radius:12px;border:0;background:#0071e3;color:#fff;font:700 13px/1 inherit;cursor:pointer;text-decoration:none;margin:6px 6px 0 0}button:hover,a.bt:hover{background:#005bb5}
+.bo{background:#16a34a}.bd{background:#dc2626}.bs{background:#f8fafc;color:#111827;border:1px solid #e2e8f0}.bs:hover{background:#eef2f6}.fw{width:100%;margin:10px 0 0;padding:12px}
+pre{background:#f8fafc;border:1px solid rgba(15,23,42,.08);padding:12px;border-radius:14px;overflow:auto;font:12px/1.55 ui-monospace,monospace;direction:ltr;color:#1e293b;margin:10px 0 0}
+.er{color:#b91c1c;font-size:12px;font-weight:600;margin-top:8px}.lo{margin-top:6px;direction:ltr;font-size:12.5px;color:#15803d;font-weight:600}
+.qi{display:flex;align-items:center;justify-content:space-between;gap:10px;flex-wrap:wrap;background:#f8fafc;border:1px solid rgba(15,23,42,.08);border-radius:14px;padding:11px 13px;margin-top:8px;font-size:12px}
+.qb{direction:ltr;font-family:ui-monospace,monospace}.scb{display:inline-block;padding:2px 8px;border-radius:999px;background:#fef2f2;border:1px solid #fecaca;color:#b91c1c;font-weight:700;margin-inline-end:6px}
+@media(max-width:600px){.g2,.kp{grid-template-columns:1fr 1fr}}
+</style></head><body><div class="w">
+<div class="cd lw" id="loginCard"><div class="ic"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><rect x="4" y="11" width="16" height="10" rx="2"/><path d="M8 11V7a4 4 0 1 1 8 0v4"/></svg></div><h2>ورود امن مدیریت</h2><p class="sub">احراز هویت دو مرحله‌ای Argon2id + TOTP 2FA</p><input id="u" placeholder="نام کاربری" autocomplete="username"><input id="p" type="password" placeholder="رمز عبور" autocomplete="current-password"><input id="t" placeholder="کد ۶ رقمی TOTP" inputmode="numeric" maxlength="6"><button class="fw" id="loginBtn" type="button">ورود به کنسول</button><div id="lerr" class="er"></div></div>
+<div class="hd" id="dash"><div class="bar"><h1>کنسول مدیریت درگاه CryptoPay</h1><span class="pl" id="mBadge">✓ متصل</span></div><div class="kp" id="kpis"></div>
+<div class="cd"><h3>ساخت و لغو فوری لینک پرداخت (Kill-Switch)</h3><div class="g2"><input id="lt" placeholder="عنوان لینک"><input id="la" type="number" step="0.01" placeholder="مبلغ ثابت دلار (اختیاری)"></div><button id="mkLink" type="button">ساخت لینک</button><div id="linkOut" class="lo"></div><div class="g2"><input id="revId" placeholder="شناسه لینک برای لغو فوری (lnk_...)"><button id="revBtn" class="bd" type="button">لغو فوری لینک</button></div><div id="revOut" class="lo"></div></div>
+<div class="cd"><h3>قرنطینه AML و مانیفست امضاشده جاروب پاک</h3><button id="dlSweep" class="bo" type="button">دانلود مانیفست جاروب پاک (JSON)</button><button id="rfQ" class="bs" type="button">بروزرسانی قرنطینه</button><div id="qErr" class="er"></div><div id="qList"></div></div>
+<div class="cd"><div class="bar"><h3>وضعیت شبکه‌ها، اوراکل و دفترکل</h3><a class="bt bs" href="/admin/api/ledger.csv">خروجی CSV دفترکل</a></div><pre id="ov">...</pre></div></div>
+</div><script>
+(()=>{
+const $=i=>document.getElementById(i),ce=t=>document.createElement(t);
+async function loadQ(){const r=await fetch('/admin/api/quarantine');if(!r.ok)return;const j=await r.json(),box=$('qList');box.textContent='';(j.quarantined||[]).forEach(item=>{const d=ce('div'),l=ce('div'),sc=ce('span'),b=ce('span'),ac=ce('div'),ok=ce('button'),bn=ce('button');d.className='qi';l.className='qb';sc.className='scb';sc.textContent='AML '+(item.invoice.risk_score??'-');b.textContent=item.invoice.id+' · '+(item.invoice.deposit_address||'');l.append(sc,b);ok.type='button';ok.className='bo';ok.textContent='✓ تایید پاکی';ok.onclick=()=>decide(item.invoice.id,'approve_clean');bn.type='button';bn.className='bd';bn.textContent='سوزاندن دائم Airlock';bn.onclick=()=>decide(item.invoice.id,'confirm_burned');ac.append(ok,bn);d.append(l,ac);box.append(d);});if(!(j.quarantined||[]).length)box.textContent='موردی در قرنطینه AML نیست ✓';}
 async function decide(id,decision){$('qErr').textContent='';const r=await fetch('/admin/api/quarantine/'+encodeURIComponent(id)+'/decision',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({decision,note:'admin_console'})});if(!r.ok){try{$('qErr').textContent=(await r.json()).message_fa||'عملیات مجاز نیست';}catch(_){$('qErr').textContent='عملیات مجاز نیست';}}loadQ();loadOv();}
-async function loadOv(){const r=await fetch('/admin/api/overview');if(r.ok){$('loginCard').classList.add('hd');$('dash').classList.remove('hd');$('ov').textContent=JSON.stringify(await r.json(),null,2);loadQ();}}
+function renderKpi(j){const o=j.overview||{},k=$('kpis');k.textContent='';if(j.merchant_id)$('mBadge').textContent='✓ '+j.merchant_id;[['تایید ۲۴ساعته',o.invoices_confirmed_24h??'-'],['در انتظار',o.invoices_pending??'-'],['قرنطینه AML',o.invoices_quarantined??'-'],['حجم ۲۴ساعته ($)',o.volume_usd_24h??'-']].forEach(([lb,vl])=>{const d=ce('div'),s=ce('span'),b=ce('b');d.className='kt';s.textContent=lb;b.textContent=String(vl);d.append(s,b);k.append(d);});}
+async function loadOv(){const r=await fetch('/admin/api/overview');if(r.ok){const j=await r.json();$('loginCard').classList.add('hd');$('dash').classList.remove('hd');renderKpi(j);$('ov').textContent=JSON.stringify(j,null,2);loadQ();}}
 $('loginBtn').onclick=async()=>{const r=await fetch('/admin/login',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({username:$('u').value,password:$('p').value,totp_code:$('t').value})});if(r.ok)loadOv();else $('lerr').textContent=(await r.json()).message_fa||'ورود ناموفق';};
 $('mkLink').onclick=async()=>{const a=$('la').value?Math.round(Number($('la').value)*100):null,r=await fetch('/admin/api/links',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({title:$('lt').value,fixed_usd_cents:a})}),j=await r.json();$('linkOut').textContent=r.ok?(location.origin+'/l/'+j.id):(j.message_fa||'Error');};
 $('revBtn').onclick=async()=>{const id=$('revId').value.trim();if(!id)return;const r=await fetch('/admin/api/links/'+encodeURIComponent(id)+'/revoke',{method:'POST'});$('revOut').textContent=r.ok?'لغو شد ✓':'خطا';};
 $('rfQ').onclick=loadQ;
-$('dlSweep').onclick=async()=>{const r=await fetch('/admin/api/sweep-manifest');if(!r.ok)return;const txt=await r.text(),bl=new Blob([txt],{type:'application/json'}),u=URL.createObjectURL(bl),a=document.createElement('a');a.href=u;a.download='sweep-manifest.json';a.click();URL.revokeObjectURL(u);};
+$('dlSweep').onclick=async()=>{const r=await fetch('/admin/api/sweep-manifest');if(!r.ok)return;const txt=await r.text(),bl=new Blob([txt],{type:'application/json'}),u=URL.createObjectURL(bl),a=ce('a');a.href=u;a.download='sweep-manifest.json';a.click();URL.revokeObjectURL(u);};
 loadOv();
 })();
-</script>
-</body>
-</html>
+</script></body></html>
