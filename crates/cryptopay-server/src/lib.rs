@@ -19,7 +19,7 @@ pub mod routes_v54;
 pub mod state;
 pub mod watcher;
 
-pub use config::{RiskRuntimeConfig, RuntimeKeys, WalletRegistry};
+pub use config::{MerchantProfile, RiskRuntimeConfig, RuntimeKeys, WalletRegistry};
 pub use error::{ProblemDetails, ServerError};
 pub use routes::{ADMIN_HTML, CHECKOUT_HTML, LINK_HTML, build_router};
 pub use state::{AppState, InvoiceBroadcast, render_qr_svg};

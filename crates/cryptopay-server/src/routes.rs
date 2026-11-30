@@ -237,6 +237,15 @@ pub struct AvailableRailDto {
 }
 
 #[derive(Debug, Clone, Serialize)]
+pub struct MerchantTrustDto {
+    pub display_name: String,
+    pub domain: Option<String>,
+    pub logo_url: Option<String>,
+    pub verified: bool,
+    pub registered_since: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize)]
 pub struct CheckoutSnapshotDto {
     pub id: String,
     pub status: String,
@@ -258,6 +267,8 @@ pub struct CheckoutSnapshotDto {
     pub delta_topup_invoice_id: Option<String>,
     pub metadata_x25519_pubkey_hex: String,
     pub return_url: Option<String>,
+    pub return_host: Option<String>,
+    pub merchant: MerchantTrustDto,
     pub airlock_mode: String,
     pub airlock_status: String,
     pub risk_score: Option<i16>,
@@ -1079,16 +1090,19 @@ pub(crate) async fn build_checkout_snapshot(
         _ => None,
     };
 
-    let return_url = inv.return_url.map(|raw| {
-        if let Ok(mut parsed) = url::Url::parse(&raw) {
-            if !parsed.query_pairs().any(|(k, _)| k == "invoice") {
-                parsed.query_pairs_mut().append_pair("invoice", &inv.id);
-            }
-            parsed.into()
-        } else {
-            raw
-        }
-    });
+    let (return_url, return_host) = inv
+        .return_url
+        .as_deref()
+        .and_then(|raw| sanitize_checkout_return_url(raw, &inv.id, &wallets))
+        .map_or((None, None), |(u, h)| (Some(u), Some(h)));
+
+    let merchant = MerchantTrustDto {
+        display_name: wallets.merchant.display_name.clone(),
+        domain: wallets.merchant.domain.clone(),
+        logo_url: wallets.merchant.logo_url.clone(),
+        verified: wallets.merchant.verified,
+        registered_since: wallets.merchant.registered_since.clone(),
+    };
 
     Ok(CheckoutSnapshotDto {
         id: inv.id,
@@ -1111,6 +1125,8 @@ pub(crate) async fn build_checkout_snapshot(
         delta_topup_invoice_id: delta_topup,
         metadata_x25519_pubkey_hex: wallets.metadata_x25519_pubkey_hex.clone(),
         return_url,
+        return_host,
+        merchant,
         airlock_mode: inv.airlock_mode,
         airlock_status: inv.airlock_status,
         risk_score: inv.risk_score,
@@ -1424,10 +1440,44 @@ async fn validate_safe_return_url(state: &AppState, raw: &str) -> Result<String,
     } else {
         risk_validate_return_url(trimmed)?
     };
+    if !is_local_http && !state.wallets.load().is_return_host_allowed(&domain) {
+        return Err(ServerError::BadRequest("return_url host is not in signed merchant allowlist"));
+    }
     if repo::is_threat_domain(&state.pool, &domain).await? {
         return Err(ServerError::BadRequest("return_url domain blocked by threat intelligence"));
     }
     Ok(parsed.into())
+}
+
+/// Read-path defense-in-depth validator for `return_url` before exposing it to the browser:
+/// re-checks scheme, userinfo, ASCII/homograph host, and signed merchant host allowlist,
+/// and appends `?invoice=<id>` cleanly without mutating invalid URLs.
+fn sanitize_checkout_return_url(
+    raw: &str,
+    invoice_id: &str,
+    wallets: &crate::config::WalletRegistry,
+) -> Option<(String, String)> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() || trimmed.len() > 512 {
+        return None;
+    }
+    let mut parsed = url::Url::parse(trimmed).ok()?;
+    let is_local_http = parsed.scheme() == "http"
+        && matches!(parsed.host_str().unwrap_or_default(), "127.0.0.1" | "localhost" | "[::1]")
+        && parsed.username().is_empty()
+        && parsed.password().is_none();
+    let domain = if is_local_http {
+        extract_ascii_domain(trimmed).ok()?
+    } else {
+        risk_validate_return_url(trimmed).ok()?
+    };
+    if !is_local_http && !wallets.is_return_host_allowed(&domain) {
+        return None;
+    }
+    if !parsed.query_pairs().any(|(k, _)| k == "invoice") {
+        parsed.query_pairs_mut().append_pair("invoice", invoice_id);
+    }
+    Some((parsed.into(), domain))
 }
 
 fn validate_safe_image_url_syntax(
@@ -1596,5 +1646,74 @@ mod webui_csp_tests {
         }
         let too_long = format!("https://accsell.ir/{}", "a".repeat(500));
         assert!(validate_safe_image_url_syntax(&too_long, ret).is_err());
+    }
+
+    #[test]
+    fn checkout_return_url_sanitizer_blocks_open_redirects_and_phishing() {
+        use crate::config::{MerchantProfile, WalletRegistry};
+        let wallets = WalletRegistry {
+            version: 1,
+            merchant_id: "accsell".to_owned(),
+            metadata_x25519_pubkey_hex: "00".repeat(32),
+            active_evm: vec![],
+            active_tron: vec![],
+            active_ton: vec![],
+            active_evm_xpub: None,
+            active_tron_xpub: None,
+            airlock_evm: vec![],
+            airlock_tron: vec![],
+            airlock_ton: vec![],
+            airlock_evm_xpub: None,
+            airlock_tron_xpub: None,
+            retired_evm: vec![],
+            retired_tron: vec![],
+            retired_ton: vec![],
+            merchant: MerchantProfile {
+                display_name: "Accsell".to_owned(),
+                domain: Some("merchant.example".to_owned()),
+                logo_url: Some("https://merchant.example/logo.png".to_owned()),
+                verified: true,
+                registered_since: Some("2024-03".to_owned()),
+                allowed_return_hosts: vec!["merchant.example".to_owned()],
+            },
+        };
+
+        let (u, h) = sanitize_checkout_return_url(
+            "https://merchant.example/pay/callback?payment=42",
+            "inv_123",
+            &wallets,
+        )
+        .expect("allowed HTTPS return_url must pass");
+        assert_eq!(h, "merchant.example");
+        assert!(u.contains("payment=42") && u.contains("invoice=inv_123"));
+
+        // Preserves existing invoice= without duplication
+        let (u2, _) = sanitize_checkout_return_url(
+            "https://shop.merchant.example/done?invoice=inv_123",
+            "inv_123",
+            &wallets,
+        )
+        .expect("subdomain return_url must pass");
+        assert_eq!(u2.matches("invoice=").count(), 1);
+
+        // Localhost dev HTTP allowed
+        assert!(sanitize_checkout_return_url("http://127.0.0.1:3000/done", "inv_1", &wallets).is_some());
+
+        for bad in [
+            "javascript:alert(1)",
+            "data:text/html,<script>alert(1)</script>",
+            "http://merchant.example/pay/callback",
+            "https://evil.example/phish",
+            "https://merchant.example.evil.example/phish",
+            "https://merchant.example@evil.example/phish",
+            "https://xn--merchant-abc.example/phish",
+            "//evil.example/phish",
+            "",
+        ] {
+            assert!(
+                sanitize_checkout_return_url(bad, "inv_123", &wallets).is_none(),
+                "must reject unsafe return_url: {bad}"
+            );
+        }
     }
 }

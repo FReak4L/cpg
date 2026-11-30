@@ -4,7 +4,10 @@ use cryptopay_crypto::{
     SplitMasterKek, derive_evm_child, derive_tron_child, is_valid_x25519_pubkey,
     reject_secret_material, verify_wallet_manifest,
 };
-use cryptopay_risk::{DEFAULT_ALTCHA_MAX_NUMBER, GOPLUS_DEFAULT_BASE_URL, KytScreeningPolicy};
+use cryptopay_risk::{
+    DEFAULT_ALTCHA_MAX_NUMBER, GOPLUS_DEFAULT_BASE_URL, KytScreeningPolicy, extract_ascii_domain,
+    sanitize_merchant_text, validate_safe_return_url,
+};
 use cryptopay_types::{
     CanonicalAddress, Chain, EvmAddress, TonAddress, TronAddress, is_official_token_contract,
 };
@@ -24,6 +27,35 @@ struct RawWalletManifest {
     airlock: RawWalletSet,
     #[serde(default)]
     retired_watch_only: RawWalletSet,
+    #[serde(default)]
+    merchant: RawMerchantProfile,
+}
+
+/// Optional offline-signed `[merchant]` trust profile inside `wallets.toml`.
+/// Because `wallets.toml` is verified against the Merchant Root Ed25519 key,
+/// neither API callers nor a compromised runtime env can forge `verified = true`,
+/// swap the store logo, fake registration dates, or inject external redirect hosts.
+#[derive(Debug, Clone, Default, Deserialize)]
+struct RawMerchantProfile {
+    display_name: Option<String>,
+    domain: Option<String>,
+    logo_url: Option<String>,
+    #[serde(default)]
+    verified: bool,
+    registered_since: Option<String>,
+    #[serde(default)]
+    allowed_return_hosts: Vec<String>,
+}
+
+/// Cryptographically attested merchant trust metadata rendered in checkout footers.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct MerchantProfile {
+    pub display_name: String,
+    pub domain: Option<String>,
+    pub logo_url: Option<String>,
+    pub verified: bool,
+    pub registered_since: Option<String>,
+    pub allowed_return_hosts: Vec<String>,
 }
 
 #[derive(Debug, Clone, Default, Deserialize)]
@@ -62,6 +94,7 @@ pub struct WalletRegistry {
     pub retired_evm: Vec<EvmAddress>,
     pub retired_tron: Vec<TronAddress>,
     pub retired_ton: Vec<TonAddress>,
+    pub merchant: MerchantProfile,
 }
 
 impl WalletRegistry {
@@ -119,6 +152,8 @@ impl WalletRegistry {
             let _ = derive_tron_child(xpub, 0)?;
         }
 
+        let merchant = parse_verified_merchant_profile(&raw.merchant_id, &raw.merchant)?;
+
         Ok(Self {
             version: raw.version,
             merchant_id: raw.merchant_id,
@@ -136,6 +171,7 @@ impl WalletRegistry {
             retired_evm,
             retired_tron,
             retired_ton: retired_ton_list,
+            merchant,
         })
     }
 
@@ -203,6 +239,135 @@ impl WalletRegistry {
     pub fn active_addresses_for_chain(&self, chain: Chain) -> Vec<CanonicalAddress> {
         self.deposit_pool_for_chain(chain).0
     }
+
+    /// Checks whether `host` is allowed as a post-payment `return_url` destination.
+    /// When `[merchant].allowed_return_hosts` is configured in signed `wallets.toml`,
+    /// only exact or direct/nested subdomain matches are permitted (blocks open redirects!).
+    pub fn is_return_host_allowed(&self, host: &str) -> bool {
+        if self.merchant.allowed_return_hosts.is_empty() {
+            return true;
+        }
+        let h = host.trim().trim_end_matches('.').to_ascii_lowercase();
+        self.merchant
+            .allowed_return_hosts
+            .iter()
+            .any(|allowed| h == *allowed || h.ends_with(&format!(".{allowed}")))
+    }
+}
+
+fn parse_clean_merchant_host(raw: &str) -> Result<String, ServerError> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty()
+        || trimmed.contains('/')
+        || trimmed.contains('?')
+        || trimmed.contains('#')
+        || trimmed.contains('@')
+        || trimmed.contains(':')
+        || trimmed.contains('\\')
+        || trimmed.chars().any(|c| c.is_control() || c.is_whitespace())
+    {
+        return Err(ServerError::BadRequest("invalid merchant host"));
+    }
+    Ok(extract_ascii_domain(&format!("https://{trimmed}"))?)
+}
+
+fn parse_verified_merchant_profile(
+    merchant_id: &str,
+    raw: &RawMerchantProfile,
+) -> Result<MerchantProfile, ServerError> {
+    let display_name = match raw.display_name.as_deref() {
+        Some(name) => sanitize_merchant_text(name, 64)?,
+        None => sanitize_merchant_text(merchant_id, 64)?,
+    };
+    let domain = match raw.domain.as_deref() {
+        Some(d) => {
+            let trimmed = d.trim();
+            if trimmed.is_empty() {
+                None
+            } else {
+                Some(parse_clean_merchant_host(trimmed)?)
+            }
+        }
+        None => None,
+    };
+    if raw.verified && domain.is_none() {
+        return Err(ServerError::BadRequest("merchant.verified=true requires merchant.domain"));
+    }
+    let logo_url = match raw.logo_url.as_deref() {
+        Some(u) => Some(validate_merchant_logo_url(u, domain.as_deref())?),
+        None => None,
+    };
+    let registered_since = match raw.registered_since.as_deref() {
+        Some(d) => Some(validate_registered_since(d)?),
+        None => None,
+    };
+    let mut allowed_return_hosts = Vec::with_capacity(raw.allowed_return_hosts.len());
+    for h in &raw.allowed_return_hosts {
+        let clean = parse_clean_merchant_host(h)?;
+        if !allowed_return_hosts.contains(&clean) {
+            allowed_return_hosts.push(clean);
+        }
+    }
+    if allowed_return_hosts.is_empty()
+        && let Some(ref d) = domain
+    {
+        allowed_return_hosts.push(d.clone());
+    }
+    Ok(MerchantProfile {
+        display_name,
+        domain,
+        logo_url,
+        verified: raw.verified,
+        registered_since,
+        allowed_return_hosts,
+    })
+}
+
+fn validate_merchant_logo_url(raw: &str, domain: Option<&str>) -> Result<String, ServerError> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() || trimmed.len() > 512 || trimmed.chars().any(|c| c.is_control() || c.is_whitespace()) {
+        return Err(ServerError::BadRequest("invalid merchant.logo_url"));
+    }
+    if trimmed.starts_with('/') {
+        if trimmed.starts_with("//") || trimmed.contains('\\') || trimmed.contains("..") {
+            return Err(ServerError::BadRequest("unsafe relative merchant.logo_url"));
+        }
+        return Ok(trimmed.to_owned());
+    }
+    let logo_host = validate_safe_return_url(trimmed)?;
+    if let Some(d) = domain {
+        let same_or_sub = logo_host == d || logo_host.ends_with(&format!(".{d}"));
+        if !same_or_sub {
+            return Err(ServerError::BadRequest("merchant.logo_url host must match merchant.domain"));
+        }
+    }
+    Ok(trimmed.to_owned())
+}
+
+fn validate_registered_since(raw: &str) -> Result<String, ServerError> {
+    let trimmed = raw.trim();
+    let parts: Vec<&str> = trimmed.split('-').collect();
+    let valid = match parts.as_slice() {
+        [y, m] => {
+            y.len() == 4
+                && m.len() == 2
+                && matches!(y.parse::<u16>(), Ok(2015..=2099))
+                && matches!(m.parse::<u8>(), Ok(1..=12))
+        }
+        [y, m, d] => {
+            y.len() == 4
+                && m.len() == 2
+                && d.len() == 2
+                && matches!(y.parse::<u16>(), Ok(2015..=2099))
+                && matches!(m.parse::<u8>(), Ok(1..=12))
+                && matches!(d.parse::<u8>(), Ok(1..=31))
+        }
+        _ => false,
+    };
+    if !valid {
+        return Err(ServerError::BadRequest("merchant.registered_since must be YYYY-MM or YYYY-MM-DD"));
+    }
+    Ok(trimmed.to_owned())
 }
 
 fn parse_safe_evm_list(list: &[String]) -> Result<Vec<EvmAddress>, ServerError> {
@@ -313,5 +478,103 @@ impl RiskRuntimeConfig {
             fail_closed_on_screening_outage: true,
             dummy_argon2_phc,
         }
+    }
+}
+
+#[cfg(test)]
+mod merchant_profile_tests {
+    use super::*;
+    use cryptopay_crypto::{sign_wallet_manifest, verify_wallet_manifest};
+    use ed25519_dalek::SigningKey;
+
+    fn sample_toml(merchant_block: &str) -> String {
+        format!(
+            r#"version = 1
+merchant_id = "accsell_demo"
+metadata_x25519_pubkey_hex = "0102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f20"
+
+[active]
+evm_addresses = ["0x1111111111111111111111111111111111111111"]
+tron_addresses = []
+ton_addresses = []
+
+{merchant_block}
+"#
+        )
+    }
+
+    fn load_signed(toml: &str) -> Result<WalletRegistry, ServerError> {
+        let key = SigningKey::from_bytes(&[7u8; 32]);
+        let sig = sign_wallet_manifest(&key, toml.as_bytes());
+        let pubkey = key.verifying_key().to_bytes();
+        assert!(verify_wallet_manifest(&pubkey, toml.as_bytes(), &sig).is_ok());
+        WalletRegistry::load_verified(&pubkey, toml.as_bytes(), &sig)
+    }
+
+    #[test]
+    fn default_manifest_without_merchant_section_is_unverified_and_backward_compatible() {
+        let reg = load_signed(&sample_toml("")).expect("default manifest must load");
+        assert_eq!(reg.merchant.display_name, "accsell_demo");
+        assert!(!reg.merchant.verified);
+        assert!(reg.merchant.domain.is_none());
+        assert!(reg.merchant.logo_url.is_none());
+        assert!(reg.merchant.registered_since.is_none());
+        assert_eq!(reg.merchant.allowed_return_hosts, Vec::<String>::new());
+        assert!(reg.is_return_host_allowed("merchant.example"));
+    }
+
+    #[test]
+    fn signed_merchant_profile_validates_and_enforces_return_allowlist() {
+        let toml = sample_toml(
+            r#"[merchant]
+display_name = "Accsell Store"
+domain = "merchant.example"
+logo_url = "https://cdn.merchant.example/logo.png"
+verified = true
+registered_since = "2024-03"
+"#,
+        );
+        let reg = load_signed(&toml).expect("valid merchant profile must load");
+        assert_eq!(reg.merchant.display_name, "Accsell Store");
+        assert_eq!(reg.merchant.domain.as_deref(), Some("merchant.example"));
+        assert_eq!(reg.merchant.logo_url.as_deref(), Some("https://cdn.merchant.example/logo.png"));
+        assert!(reg.merchant.verified);
+        assert_eq!(reg.merchant.registered_since.as_deref(), Some("2024-03"));
+        // Auto-pinned from merchant.domain when allowed_return_hosts is omitted:
+        assert!(reg.is_return_host_allowed("merchant.example"));
+        assert!(reg.is_return_host_allowed("shop.merchant.example"));
+        assert!(!reg.is_return_host_allowed("merchant.example.evil.com"));
+        assert!(!reg.is_return_host_allowed("evil.com"));
+    }
+
+    #[test]
+    fn tampered_verified_flag_fails_ed25519_verification() {
+        let key = SigningKey::from_bytes(&[9u8; 32]);
+        let clean = sample_toml("[merchant]\ndisplay_name = \"Shop\"\ndomain = \"shop.example\"\nverified = false\n");
+        let sig = sign_wallet_manifest(&key, clean.as_bytes());
+        let tampered = clean.replace("verified = false", "verified = true");
+        assert!(
+            WalletRegistry::load_verified(&key.verifying_key().to_bytes(), tampered.as_bytes(), &sig).is_err(),
+            "tampered verified=true MUST be rejected by Ed25519 signature check"
+        );
+    }
+
+    #[test]
+    fn merchant_profile_rejects_phishing_spoofing_and_bad_inputs() {
+        // verified=true without domain
+        assert!(load_signed(&sample_toml("[merchant]\ndisplay_name = \"Fake\"\nverified = true\n")).is_err());
+        // BiDi override in display_name
+        assert!(load_signed(&sample_toml("[merchant]\ndisplay_name = \"Shop\u{202E}moc.live\"\n")).is_err());
+        // Userinfo / path smuggling in domain
+        assert!(load_signed(&sample_toml("[merchant]\ndomain = \"good.com@evil.com\"\n")).is_err());
+        assert!(load_signed(&sample_toml("[merchant]\ndomain = \"good.com/evil\"\n")).is_err());
+        // Off-domain or javascript logo
+        assert!(load_signed(&sample_toml("[merchant]\ndomain = \"merchant.example\"\nlogo_url = \"https://evil.com/x.png\"\n")).is_err());
+        assert!(load_signed(&sample_toml("[merchant]\ndomain = \"merchant.example\"\nlogo_url = \"javascript:alert(1)\"\n")).is_err());
+        assert!(load_signed(&sample_toml("[merchant]\ndomain = \"merchant.example\"\nlogo_url = \"/../secret.png\"\n")).is_err());
+        // Invalid registered_since
+        assert!(load_signed(&sample_toml("[merchant]\nregistered_since = \"1999-01\"\n")).is_err());
+        assert!(load_signed(&sample_toml("[merchant]\nregistered_since = \"2024-13\"\n")).is_err());
+        assert!(load_signed(&sample_toml("[merchant]\nregistered_since = \"2024/03\"\n")).is_err());
     }
 }
