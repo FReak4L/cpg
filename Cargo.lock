@@ -653,7 +653,7 @@ dependencies = [
 
 [[package]]
 name = "cryptopay-chains"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "arc-swap",
  "axum",
@@ -674,7 +674,7 @@ dependencies = [
 
 [[package]]
 name = "cryptopay-crypto"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "aes-gcm",
  "argon2",
@@ -703,7 +703,7 @@ dependencies = [
 
 [[package]]
 name = "cryptopay-offline-keygen"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "clap",
  "cryptopay-crypto",
@@ -721,7 +721,7 @@ dependencies = [
 
 [[package]]
 name = "cryptopay-risk"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "arc-swap",
  "axum",
@@ -742,7 +742,7 @@ dependencies = [
 
 [[package]]
 name = "cryptopay-server"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "arc-swap",
  "axum",
@@ -774,7 +774,7 @@ dependencies = [
 
 [[package]]
 name = "cryptopay-types"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "base64 0.22.1",
  "bs58",
