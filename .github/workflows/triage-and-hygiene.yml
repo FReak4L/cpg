@@ -1,0 +1,66 @@
+name: PR Hygiene, Semantic Title & Triage
+
+on:
+  pull_request:
+    types: [opened, edited, synchronize, reopened]
+  pull_request_target:
+    types: [opened, synchronize, reopened]
+  schedule:
+    - cron: "0 5 * * 0" # Weekly Sunday stale hygiene
+
+permissions:
+  contents: read
+
+jobs:
+  semantic-pr-title:
+    name: Validate Conventional PR Title
+    if: github.event_name == 'pull_request'
+    runs-on: ubuntu-latest
+    permissions:
+      pull-requests: read
+    steps:
+      - uses: amannn/action-semantic-pull-request@e32d7e603df1aa1ba07e981f2a23455dee596825 # v5
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        with:
+          types: |
+            feat
+            fix
+            security
+            perf
+            refactor
+            docs
+            test
+            ci
+            chore
+            build
+            revert
+
+  auto-label:
+    name: Auto-Label PR by Crate / Area
+    if: github.event_name == 'pull_request_target'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      pull-requests: write
+    steps:
+      # Safe pull_request_target usage: never checks out untrusted PR head code.
+      - uses: actions/labeler@8558fd74291d67161a8a78ce36a881fa63b766a9 # v5
+        with:
+          repo-token: ${{ secrets.GITHUB_TOKEN }}
+          configuration-path: .github/labeler.yml
+
+  stale-hygiene:
+    name: Stale Issue & PR Hygiene
+    if: github.event_name == 'schedule'
+    runs-on: ubuntu-latest
+    permissions:
+      issues: write
+      pull-requests: write
+    steps:
+      - uses: actions/stale@5bef64f19d7facfb25b37b414482c7164d639639 # v9
+        with:
+          days-before-stale: 45
+          days-before-close: 14
+          exempt-issue-labels: "security,bug,pinned"
+          exempt-pr-labels: "automerge,pinned,security"

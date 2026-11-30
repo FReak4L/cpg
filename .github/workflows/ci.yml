@@ -1,0 +1,116 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  lint-and-unit:
+    name: Clippy, Unit & Adversarial Tests
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+
+      - name: Install Rust Stable
+        uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable
+        with:
+          components: clippy, rustfmt
+
+      - name: Cache Cargo Build
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
+
+      - name: Clippy (-D warnings)
+        run: cargo clippy --workspace --all-targets -- -D warnings
+
+      - name: Workspace Unit Tests
+        run: cargo test --workspace --lib --bins
+
+      - name: Adversarial Chain & Risk Suites
+        run: |
+          cargo test -p cryptopay-chains --test adversarial_12_vectors --test phase1_phase2_integration_e2e --test ton_native_and_reorg
+          cargo test -p cryptopay-risk --test adversarial_v54_audit
+
+  bridge-contract-v1:
+    name: Frozen v1 Bridge Contract Golden Gate
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+
+      - name: Install Rust Stable
+        uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable
+
+      - name: Cache Cargo Build
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
+
+      - name: Run Frozen v1 Contract Golden Tests
+        run: cargo test -p cryptopay-server --test bridge_contract_v1_golden -- --nocapture
+
+  postgres-e2e:
+    name: Live PostgreSQL 16 E2E (server_e2e + v54_security_e2e)
+    runs-on: ubuntu-latest
+    services:
+      postgres:
+        image: postgres:16-alpine
+        env:
+          POSTGRES_USER: postgres
+          POSTGRES_PASSWORD: cryptopay_ci_password
+          POSTGRES_DB: cryptopay_e2e
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd pg_isready
+          --health-interval 5s
+          --health-timeout 5s
+          --health-retries 10
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+
+      - name: Install Rust Stable
+        uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable
+
+      - name: Cache Cargo Build
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
+
+      - name: Run Live PostgreSQL E2E Tests (Release for Stable P99 Timing)
+        env:
+          DATABASE_URL: postgres://postgres:cryptopay_ci_password@127.0.0.1:5432/cryptopay_e2e
+        run: |
+          cargo test --release -p cryptopay-server --test server_e2e --test v54_security_e2e -- --ignored --test-threads=1
+
+  docker-build-check:
+    name: Runtime Container & Airlock Binary Isolation Check
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@8d2750c68a42422c14e847fe6c8ac0403b4cbd6f # v3
+
+      - name: Build Runtime Image (Load Local)
+        uses: docker/build-push-action@10e90e3645eae34f1e60eeb005ba3a3d33f178e8 # v6
+        with:
+          context: .
+          load: true
+          tags: cpg:ci-test
+          cache-from: type=gha
+          cache-to: type=gha,mode=max
+
+      - name: Verify Non-Root Runtime & Absence of Offline Keygen Binary
+        run: |
+          docker run --rm --entrypoint sh cpg:ci-test -c '
+            test "$(id -u)" = "10001" &&
+            test -x /app/cryptopay-server &&
+            test ! -e /app/cryptopay-offline-keygen
+          '
