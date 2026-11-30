@@ -26,7 +26,7 @@ macro_rules! invoice_cols {
          ton_memo, hd_derivation_index, expected_atomic::text AS expected_atomic, \
          received_atomic::text AS received_atomic, oracle_price_usd_micros, rail_switch_count, \
          signed_receipt_paseto, return_url, airlock_mode, airlock_status, risk_score, \
-         order_context_title, masked_buyer_hint, creator_ip_hash, sweep_tx_hash, \
+         order_context_title, order_context_image_url, masked_buyer_hint, creator_ip_hash, sweep_tx_hash, \
          expires_at, late_grace_until, confirmed_at, created_at"
     };
 }
@@ -45,8 +45,11 @@ pub const INIT_SQL: &str = include_str!("../../../migrations/0001_init.sql");
 /// Embedded v5.4 additive Airlock, Risk, Threat-Intel & Hardened Link migration (`migrations/0002_v54_airlock_risk_antiphishing.sql`).
 pub const V54_MIGRATION_SQL: &str =
     include_str!("../../../migrations/0002_v54_airlock_risk_antiphishing.sql");
+/// Embedded additive Order Context Image URL migration (`migrations/0003_order_context_image.sql`).
+pub const ORDER_IMAGE_MIGRATION_SQL: &str =
+    include_str!("../../../migrations/0003_order_context_image.sql");
 
-/// Applies `0001_init.sql` and `0002_v54_airlock_risk_antiphishing.sql` idempotently via `schema_migrations`.
+/// Applies `0001_init.sql`, `0002_v54_airlock_risk_antiphishing.sql`, and `0003_order_context_image.sql` idempotently via `schema_migrations`.
 pub async fn ensure_schema(pool: &PgPool) -> Result<(), ServerError> {
     let has_invoices: bool = sqlx::query_scalar(
         "SELECT EXISTS (SELECT 1 FROM information_schema.tables WHERE table_schema = 'public' AND table_name = 'invoices')",
@@ -72,6 +75,14 @@ pub async fn ensure_schema(pool: &PgPool) -> Result<(), ServerError> {
     };
     if !v54_applied {
         sqlx::raw_sql(V54_MIGRATION_SQL).execute(pool).await?;
+    }
+    let img_applied: bool = sqlx::query_scalar(
+        "SELECT EXISTS (SELECT 1 FROM schema_migrations WHERE version = '0003_order_context_image')",
+    )
+    .fetch_one(pool)
+    .await?;
+    if !img_applied {
+        sqlx::raw_sql(ORDER_IMAGE_MIGRATION_SQL).execute(pool).await?;
     }
     Ok(())
 }
@@ -103,6 +114,7 @@ pub struct InvoiceRow {
     pub airlock_status: String,
     pub risk_score: Option<i16>,
     pub order_context_title: Option<String>,
+    pub order_context_image_url: Option<String>,
     pub masked_buyer_hint: Option<String>,
     pub creator_ip_hash: Option<String>,
     pub sweep_tx_hash: Option<String>,
@@ -152,6 +164,7 @@ pub struct CreateInvoiceParams {
     pub initial_rail: Option<(PaymentRail, u128)>,
     pub return_url: Option<String>,
     pub order_context_title: Option<String>,
+    pub order_context_image_url: Option<String>,
     pub masked_buyer_hint: Option<String>,
     pub creator_ip_hash: Option<String>,
 }
@@ -239,9 +252,9 @@ pub async fn create_invoice_tx(
         "INSERT INTO invoices (id, merchant_id, external_order_id, payment_link_id, status, \
          base_usd_cents, quoted_usd_cents, tolerance_cents, chain, asset, deposit_address, \
          ton_memo, hd_derivation_index, expected_atomic, oracle_price_usd_micros, return_url, \
-         airlock_mode, airlock_status, order_context_title, masked_buyer_hint, creator_ip_hash, \
+         airlock_mode, airlock_status, order_context_title, order_context_image_url, masked_buyer_hint, creator_ip_hash, \
          expires_at, late_grace_until) \
-         VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14::numeric,$15,$16,$17,'pending_screening',$18,$19,$20,$21,$22) \
+         VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14::numeric,$15,$16,$17,'pending_screening',$18,$19,$20,$21,$22,$23) \
          RETURNING ",
         invoice_cols!()
     ))
@@ -263,6 +276,7 @@ pub async fn create_invoice_tx(
         .bind(&params.return_url)
         .bind(airlock_mode)
         .bind(&params.order_context_title)
+        .bind(&params.order_context_image_url)
         .bind(&params.masked_buyer_hint)
         .bind(&params.creator_ip_hash)
         .bind(expires_at)
@@ -1488,6 +1502,7 @@ pub(crate) fn map_invoice_row(r: &sqlx::postgres::PgRow) -> InvoiceRow {
         airlock_status: r.get("airlock_status"),
         risk_score: r.get("risk_score"),
         order_context_title: r.get("order_context_title"),
+        order_context_image_url: r.get("order_context_image_url"),
         masked_buyer_hint: r.get("masked_buyer_hint"),
         creator_ip_hash: r.get("creator_ip_hash"),
         sweep_tx_hash: r.get("sweep_tx_hash"),

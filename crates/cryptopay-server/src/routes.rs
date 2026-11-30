@@ -147,7 +147,7 @@ fn html_with_strict_csp(html: &'static str) -> Response {
     let script_src = sha256_csp_tag(html, "<script>", "</script>").unwrap_or_else(|| "'none'".to_owned());
     let style_src = sha256_csp_tag(html, "<style>", "</style>").unwrap_or_else(|| "'none'".to_owned());
     let csp = format!(
-        "default-src 'none'; script-src {script_src}; style-src {style_src}; img-src 'self' data:; connect-src 'self'; font-src 'self'; object-src 'none'; frame-ancestors 'none'; base-uri 'none'; form-action 'self'"
+        "default-src 'none'; script-src {script_src}; style-src {style_src}; img-src 'self' data: https:; connect-src 'self'; font-src 'self'; object-src 'none'; frame-ancestors 'none'; base-uri 'none'; form-action 'self'"
     );
     let mut resp = Html(html).into_response();
     if let Ok(hv) = HeaderValue::from_str(&csp) {
@@ -225,6 +225,7 @@ async fn metrics(State(state): State<Arc<AppState>>) -> Response {
 pub struct AvailableRailDto {
     pub chain: &'static str,
     pub asset: &'static str,
+    pub standard: Option<&'static str>,
     pub typical_eta_secs: u16,
     pub best_rpc_latency_ms: u64,
     pub recommended: bool,
@@ -256,6 +257,7 @@ pub struct CheckoutSnapshotDto {
     pub airlock_status: String,
     pub risk_score: Option<i16>,
     pub order_context_title: Option<String>,
+    pub order_context_image_url: Option<String>,
     pub masked_buyer_hint: Option<String>,
     pub canonical_origin: String,
     pub server_pubkey_hex: String,
@@ -551,6 +553,7 @@ async fn start_link_checkout(
             initial_rail: None,
             return_url: None,
             order_context_title: Some(link.title),
+            order_context_image_url: None,
             masked_buyer_hint: None,
             creator_ip_hash: Some(creator_ip_hash),
         },
@@ -578,6 +581,7 @@ struct BridgeCreateInvoiceRequest {
     asset: Option<Asset>,
     return_url: Option<String>,
     order_context_title: Option<String>,
+    order_context_image_url: Option<String>,
     masked_buyer_hint: Option<String>,
     creator_ip: Option<String>,
 }
@@ -632,6 +636,12 @@ async fn bridge_create_invoice(
         Some(t) if !t.trim().is_empty() => Some(sanitize_merchant_text(&t, 160)?),
         _ => None,
     };
+    let safe_order_image_url = match payload.order_context_image_url {
+        Some(u) if !u.trim().is_empty() => {
+            Some(validate_safe_image_url(&state, &u, safe_return_url.as_deref()).await?)
+        }
+        _ => None,
+    };
     let safe_buyer_hint = match payload.masked_buyer_hint {
         Some(h) if !h.trim().is_empty() => Some(sanitize_merchant_text(&h, 64)?),
         _ => None,
@@ -654,6 +664,7 @@ async fn bridge_create_invoice(
             initial_rail,
             return_url: safe_return_url,
             order_context_title: safe_order_title,
+            order_context_image_url: safe_order_image_url,
             masked_buyer_hint: safe_buyer_hint,
             creator_ip_hash,
         },
@@ -1010,6 +1021,7 @@ pub(crate) async fn build_checkout_snapshot(
             .map(|r| AvailableRailDto {
                 chain: r.spec.rail.chain.as_str(),
                 asset: r.spec.rail.asset.as_str(),
+                standard: r.spec.contract.map(|c| c.standard),
                 typical_eta_secs: r.spec.typical_eta_secs,
                 best_rpc_latency_ms: r.best_rpc_latency_ms,
                 recommended: r.recommended,
@@ -1080,6 +1092,7 @@ pub(crate) async fn build_checkout_snapshot(
         airlock_status: inv.airlock_status,
         risk_score: inv.risk_score,
         order_context_title: inv.order_context_title,
+        order_context_image_url: inv.order_context_image_url,
         masked_buyer_hint: inv.masked_buyer_hint,
         canonical_origin,
         server_pubkey_hex: hex::encode(state.keys.server_ed25519_pubkey),
@@ -1394,6 +1407,80 @@ async fn validate_safe_return_url(state: &AppState, raw: &str) -> Result<String,
     Ok(parsed.into())
 }
 
+fn validate_safe_image_url_syntax(
+    raw: &str,
+    return_url: Option<&str>,
+) -> Result<(String, Option<String>), ServerError> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() || trimmed.len() > 512 {
+        return Err(ServerError::BadRequest("invalid order_context_image_url length"));
+    }
+    if trimmed.chars().any(|c| c.is_control() || c.is_whitespace()) {
+        return Err(ServerError::BadRequest("invalid characters in order_context_image_url"));
+    }
+    if trimmed.starts_with('/') {
+        if trimmed.starts_with("//") || trimmed.contains('\\') || trimmed.contains("..") {
+            return Err(ServerError::BadRequest("unsafe relative order_context_image_url"));
+        }
+        return Ok((trimmed.to_owned(), None));
+    }
+    let parsed = url::Url::parse(trimmed)
+        .map_err(|_| ServerError::BadRequest("invalid order_context_image_url"))?;
+    if !parsed.username().is_empty() || parsed.password().is_some() {
+        return Err(ServerError::BadRequest("credentials not allowed in order_context_image_url"));
+    }
+    let host = parsed
+        .host_str()
+        .map(str::to_ascii_lowercase)
+        .ok_or(ServerError::BadRequest("missing host in order_context_image_url"))?;
+    let is_local_http = parsed.scheme() == "http"
+        && matches!(host.as_str(), "127.0.0.1" | "localhost" | "[::1]");
+    if parsed.scheme() != "https" && !is_local_http {
+        return Err(ServerError::BadRequest("order_context_image_url must use https"));
+    }
+    if let Some(ret) = return_url
+        && let Ok(ret_parsed) = url::Url::parse(ret)
+        && let Some(ret_host) = ret_parsed.host_str().map(str::to_ascii_lowercase)
+    {
+        let same_or_sub = host == ret_host || host.ends_with(&format!(".{ret_host}"));
+        let direct_parent = ret_host
+            .strip_suffix(&format!(".{host}"))
+            .is_some_and(|sub| !sub.is_empty() && !sub.contains('.'))
+            && host.contains('.')
+            && !matches!(
+                host.as_str(),
+                "co.uk" | "org.uk" | "com.au" | "co.ir" | "ac.ir" | "gov.ir" | "net.ir"
+            );
+        if !same_or_sub && !direct_parent {
+            return Err(ServerError::BadRequest(
+                "order_context_image_url host must match return_url host",
+            ));
+        }
+    }
+    let domain = if is_local_http {
+        extract_ascii_domain(trimmed)?
+    } else {
+        risk_validate_return_url(trimmed)?
+    };
+    Ok((parsed.into(), Some(domain)))
+}
+
+async fn validate_safe_image_url(
+    state: &AppState,
+    raw: &str,
+    return_url: Option<&str>,
+) -> Result<String, ServerError> {
+    let (normalized, domain) = validate_safe_image_url_syntax(raw, return_url)?;
+    if let Some(d) = domain
+        && repo::is_threat_domain(&state.pool, &d).await?
+    {
+        return Err(ServerError::BadRequest(
+            "order_context_image_url domain blocked by threat intelligence",
+        ));
+    }
+    Ok(normalized)
+}
+
 #[derive(Debug, Clone, Copy)]
 pub struct ClientIp(pub IpAddr);
 
@@ -1451,7 +1538,40 @@ mod webui_csp_tests {
             assert!(csp.contains("default-src 'none'"), "{name} missing default-src 'none'");
             assert!(csp.contains("script-src 'sha256-"), "{name} missing sha256 script-src");
             assert!(csp.contains("style-src 'sha256-"), "{name} missing sha256 style-src");
+            assert!(csp.contains("img-src 'self' data: https:"), "{name} missing safe img-src");
             assert!(!csp.contains("unsafe-inline"), "{name} must not allow unsafe-inline");
         }
+    }
+
+    #[test]
+    fn safe_image_url_validator_blocks_untrusted_schemes_and_hosts() {
+        let ret = Some("https://accsell.ir/api/payments/crypto/callback");
+        assert!(validate_safe_image_url_syntax("/assets/product.png", ret).is_ok());
+        assert!(validate_safe_image_url_syntax("https://accsell.ir/images/chatgpt.webp", ret).is_ok());
+        assert!(validate_safe_image_url_syntax("https://cdn.accsell.ir/images/chatgpt.webp", ret).is_ok());
+        assert!(validate_safe_image_url_syntax(
+            "https://accsell.ir/images/chatgpt.webp",
+            Some("https://api.accsell.ir/api/payments/crypto/callback")
+        ).is_ok());
+        assert!(validate_safe_image_url_syntax("http://127.0.0.1:8080/p.png", None).is_ok());
+
+        for bad in [
+            "javascript:alert(1)",
+            "data:image/svg+xml,<svg/>",
+            "//evil.example/p.png",
+            "/assets/../etc/passwd",
+            "http://accsell.ir/images/p.png",
+            "https://evil.example/images/p.png",
+            "https://accsell.ir.evil.example/images/p.png",
+            "https://user:pass@accsell.ir/images/p.png",
+            "https://accsell.ir/images/p.png\nX-Inject: 1",
+        ] {
+            assert!(
+                validate_safe_image_url_syntax(bad, ret).is_err(),
+                "must reject unsafe image url: {bad}"
+            );
+        }
+        let too_long = format!("https://accsell.ir/{}", "a".repeat(500));
+        assert!(validate_safe_image_url_syntax(&too_long, ret).is_err());
     }
 }

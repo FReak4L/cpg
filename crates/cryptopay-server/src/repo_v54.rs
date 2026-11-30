@@ -322,7 +322,7 @@ pub async fn list_quarantined_invoices(pool: &PgPool) -> Result<Vec<QuarantinedI
          ton_memo, hd_derivation_index, expected_atomic::text AS expected_atomic, \
          received_atomic::text AS received_atomic, oracle_price_usd_micros, rail_switch_count, \
          signed_receipt_paseto, return_url, airlock_mode, airlock_status, risk_score, \
-         order_context_title, masked_buyer_hint, creator_ip_hash, sweep_tx_hash, \
+         order_context_title, order_context_image_url, masked_buyer_hint, creator_ip_hash, sweep_tx_hash, \
          expires_at, late_grace_until, confirmed_at, created_at \
          FROM invoices WHERE status = 'quarantined_aml_hold' ORDER BY created_at DESC LIMIT 100",
     )
@@ -799,7 +799,7 @@ pub async fn list_active_watch_invoices(pool: &PgPool) -> Result<Vec<InvoiceRow>
          ton_memo, hd_derivation_index, expected_atomic::text AS expected_atomic, \
          received_atomic::text AS received_atomic, oracle_price_usd_micros, rail_switch_count, \
          signed_receipt_paseto, return_url, airlock_mode, airlock_status, risk_score, \
-         order_context_title, masked_buyer_hint, creator_ip_hash, sweep_tx_hash, \
+         order_context_title, order_context_image_url, masked_buyer_hint, creator_ip_hash, sweep_tx_hash, \
          expires_at, late_grace_until, confirmed_at, created_at \
          FROM invoices \
          WHERE deposit_address IS NOT NULL AND chain IS NOT NULL AND asset IS NOT NULL \
