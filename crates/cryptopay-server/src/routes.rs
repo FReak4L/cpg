@@ -18,7 +18,7 @@ use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD as B64_STD;
 use chrono::{DateTime, Utc};
 use cryptopay_chains::{
-    ChainError, EvmInvoiceTarget, MAX_FEE_SAMPLE_AGE_SECS, build_eip681_uri,
+    ChainError, EvmInvoiceTarget, FeeSource, FeeStore, MAX_FEE_SAMPLE_AGE_SECS, build_eip681_uri,
     build_ton_jetton_deep_link, build_ton_native_deep_link, canonicalize_ton_hash,
     fetch_and_verify_evm_tx, fetch_and_verify_ton_jetton_tx, fetch_and_verify_ton_native_tx,
     fetch_and_verify_tron_tx, probe_wrong_evm_network_hint, rank_healthy_rails_with_fees,
@@ -90,6 +90,7 @@ pub fn build_router(state: Arc<AppState>) -> Router {
         .route("/v1/links/{id}", get(get_public_link))
         .route("/v1/links/{id}/start", post(start_link_checkout))
         // Ed25519-Signed Accsell Bridge API
+        .route("/v1/bridge/info", get(bridge_info))
         .route("/v1/invoices", post(bridge_create_invoice))
         .route("/v1/invoices/recover", get(bridge_recover_invoices))
         .route("/v1/invoices/{id}/status", get(bridge_invoice_status))
@@ -246,6 +247,16 @@ pub struct MerchantTrustDto {
 }
 
 #[derive(Debug, Clone, Serialize)]
+pub struct MerchantAdminDto {
+    pub display_name: String,
+    pub domain: Option<String>,
+    pub logo_url: Option<String>,
+    pub verified: bool,
+    pub registered_since: Option<String>,
+    pub allowed_return_hosts: Vec<String>,
+}
+
+#[derive(Debug, Clone, Serialize)]
 pub struct CheckoutSnapshotDto {
     pub id: String,
     pub status: String,
@@ -280,6 +291,8 @@ pub struct CheckoutSnapshotDto {
     pub checkout_sig_hex: Option<String>,
     pub expires_at: DateTime<Utc>,
     pub confirmed_at: Option<DateTime<Utc>>,
+    pub server_now_unix: u64,
+    pub fees_updated_at_unix: Option<u64>,
     pub available_rails: Vec<AvailableRailDto>,
 }
 
@@ -770,6 +783,38 @@ async fn bridge_invoice_status(
 }
 
 #[derive(Debug, Serialize)]
+struct BridgeInfoResponse {
+    merchant_id: String,
+    public_base_url: String,
+    server_now_unix: u64,
+    fees_updated_at_unix: Option<u64>,
+    merchant: MerchantAdminDto,
+    oracle_assets_count: usize,
+    available_rails: Vec<AvailableRailDto>,
+}
+
+async fn bridge_info(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+) -> Result<Json<BridgeInfoResponse>, ServerError> {
+    verify_bridge_auth(&state, &Method::GET, "/v1/bridge/info", &[], &headers).await?;
+    let now_unix = now_unix_u64();
+    let wallets = state.wallets.load();
+    let oracle_snap = state.oracle.snapshot();
+    let available_rails = build_available_rails_dto(&state, &wallets, now_unix).await;
+    let fees_updated_at_unix = latest_live_fee_updated_at_unix(&state.fees, now_unix);
+    Ok(Json(BridgeInfoResponse {
+        merchant_id: wallets.merchant_id.clone(),
+        public_base_url: state.keys.public_base_url.trim_end_matches('/').to_owned(),
+        server_now_unix: now_unix,
+        fees_updated_at_unix,
+        merchant: merchant_admin_dto(&wallets.merchant),
+        oracle_assets_count: oracle_snap.quotes.len(),
+        available_rails,
+    }))
+}
+
+#[derive(Debug, Serialize)]
 struct BridgeRecoverResponse {
     settled_invoice_ids: Vec<String>,
 }
@@ -921,9 +966,16 @@ async fn admin_overview(
     let overview = repo::get_admin_overview(&state.pool).await?;
     let oracle_snap = state.oracle.snapshot();
     let wallets = state.wallets.load();
+    let now_unix = now_unix_u64();
+    let available_rails = build_available_rails_dto(&state, &wallets, now_unix).await;
+    let fees_updated_at_unix = latest_live_fee_updated_at_unix(&state.fees, now_unix);
     Ok(Json(serde_json::json!({
         "admin_user": username,
         "merchant_id": wallets.merchant_id,
+        "merchant": merchant_admin_dto(&wallets.merchant),
+        "server_now_unix": now_unix,
+        "fees_updated_at_unix": fees_updated_at_unix,
+        "available_rails": available_rails,
         "overview": overview,
         "oracle_quotes": oracle_snap.quotes,
     })))
@@ -1055,6 +1107,32 @@ async fn build_available_rails_dto(
     .collect()
 }
 
+fn merchant_admin_dto(m: &crate::config::MerchantProfile) -> MerchantAdminDto {
+    MerchantAdminDto {
+        display_name: m.display_name.clone(),
+        domain: m.domain.clone(),
+        logo_url: m.logo_url.clone(),
+        verified: m.verified,
+        registered_since: m.registered_since.clone(),
+        allowed_return_hosts: m.allowed_return_hosts.clone(),
+    }
+}
+
+/// Returns the newest live RPC fee sample Unix timestamp within `MAX_FEE_SAMPLE_AGE_SECS`.
+/// Returns `None` when only fallback estimates exist (never fabricates a live timestamp).
+fn latest_live_fee_updated_at_unix(fees: &FeeStore, now_unix: u64) -> Option<u64> {
+    let snap = fees.snapshot();
+    snap.samples
+        .values()
+        .filter(|s| {
+            s.source == FeeSource::LiveRpc
+                && s.updated_at_unix > 0
+                && now_unix.saturating_sub(s.updated_at_unix) <= MAX_FEE_SAMPLE_AGE_SECS
+        })
+        .map(|s| s.updated_at_unix)
+        .max()
+}
+
 pub(crate) async fn build_checkout_snapshot(
     state: &AppState,
     inv: InvoiceRow,
@@ -1062,6 +1140,7 @@ pub(crate) async fn build_checkout_snapshot(
     let now_unix = now_unix_u64();
     let wallets = state.wallets.load();
     let available_rails = build_available_rails_dto(state, &wallets, now_unix).await;
+    let fees_updated_at_unix = latest_live_fee_updated_at_unix(&state.fees, now_unix);
 
     let (display_amount, qr_svg, visual_checksum, visual_checksum_3zone, contract_tail, deep_link) =
         compute_invoice_display_fields(&inv);
@@ -1138,6 +1217,8 @@ pub(crate) async fn build_checkout_snapshot(
         checkout_sig_hex,
         expires_at: inv.expires_at,
         confirmed_at: inv.confirmed_at,
+        server_now_unix: now_unix,
+        fees_updated_at_unix,
         available_rails,
     })
 }
@@ -1480,9 +1561,35 @@ fn sanitize_checkout_return_url(
     Some((parsed.into(), domain))
 }
 
+fn host_matches_anchor(host: &str, anchor: &str) -> bool {
+    let a = anchor.trim().trim_end_matches('.').to_ascii_lowercase();
+    if a.is_empty() {
+        return false;
+    }
+    let same_or_sub = host == a || host.ends_with(&format!(".{a}"));
+    let direct_parent = a
+        .strip_suffix(&format!(".{host}"))
+        .is_some_and(|sub| !sub.is_empty() && !sub.contains('.'))
+        && host.contains('.')
+        && !matches!(
+            host,
+            "co.uk" | "org.uk" | "com.au" | "co.ir" | "ac.ir" | "gov.ir" | "net.ir"
+        );
+    same_or_sub || direct_parent
+}
+
+#[cfg(test)]
 fn validate_safe_image_url_syntax(
     raw: &str,
     return_url: Option<&str>,
+) -> Result<(String, Option<String>), ServerError> {
+    validate_safe_image_url_syntax_with_anchors(raw, return_url, &[])
+}
+
+fn validate_safe_image_url_syntax_with_anchors(
+    raw: &str,
+    return_url: Option<&str>,
+    extra_allowed_hosts: &[String],
 ) -> Result<(String, Option<String>), ServerError> {
     let trimmed = raw.trim();
     if trimmed.is_empty() || trimmed.len() > 512 {
@@ -1511,24 +1618,17 @@ fn validate_safe_image_url_syntax(
     if parsed.scheme() != "https" && !is_local_http {
         return Err(ServerError::BadRequest("order_context_image_url must use https"));
     }
+    let mut anchors: Vec<String> = extra_allowed_hosts.to_vec();
     if let Some(ret) = return_url
         && let Ok(ret_parsed) = url::Url::parse(ret)
         && let Some(ret_host) = ret_parsed.host_str().map(str::to_ascii_lowercase)
     {
-        let same_or_sub = host == ret_host || host.ends_with(&format!(".{ret_host}"));
-        let direct_parent = ret_host
-            .strip_suffix(&format!(".{host}"))
-            .is_some_and(|sub| !sub.is_empty() && !sub.contains('.'))
-            && host.contains('.')
-            && !matches!(
-                host.as_str(),
-                "co.uk" | "org.uk" | "com.au" | "co.ir" | "ac.ir" | "gov.ir" | "net.ir"
-            );
-        if !same_or_sub && !direct_parent {
-            return Err(ServerError::BadRequest(
-                "order_context_image_url host must match return_url host",
-            ));
-        }
+        anchors.push(ret_host);
+    }
+    if !anchors.is_empty() && !anchors.iter().any(|a| host_matches_anchor(&host, a)) {
+        return Err(ServerError::BadRequest(
+            "order_context_image_url host must match return_url or signed merchant domain",
+        ));
     }
     let domain = if is_local_http {
         extract_ascii_domain(trimmed)?
@@ -1543,7 +1643,13 @@ async fn validate_safe_image_url(
     raw: &str,
     return_url: Option<&str>,
 ) -> Result<String, ServerError> {
-    let (normalized, domain) = validate_safe_image_url_syntax(raw, return_url)?;
+    let wallets = state.wallets.load();
+    let mut anchors = wallets.merchant.allowed_return_hosts.clone();
+    if let Some(ref d) = wallets.merchant.domain {
+        anchors.push(d.clone());
+    }
+    let (normalized, domain) =
+        validate_safe_image_url_syntax_with_anchors(raw, return_url, &anchors)?;
     if let Some(d) = domain
         && repo::is_threat_domain(&state.pool, &d).await?
     {
@@ -1715,5 +1821,84 @@ mod webui_csp_tests {
                 "must reject unsafe return_url: {bad}"
             );
         }
+    }
+
+    #[test]
+    fn latest_live_fee_timestamp_is_honest_for_live_stale_and_fallback_samples() {
+        use cryptopay_chains::ChainFeeSample;
+        let fees = FeeStore::new();
+        let now = 1_770_000_100_u64;
+        assert_eq!(latest_live_fee_updated_at_unix(&fees, now), None);
+
+        // Fallback sample must NEVER pretend to be live
+        fees.upsert_sample(ChainFeeSample {
+            chain: Chain::Bsc,
+            gas_price_wei: Some(1_000_000_000),
+            tron_energy_fee_sun: None,
+            tron_tx_fee_sun: None,
+            updated_at_unix: now - 5,
+            source: FeeSource::FallbackEstimate,
+        });
+        assert_eq!(latest_live_fee_updated_at_unix(&fees, now), None);
+
+        // Stale live sample (> MAX_FEE_SAMPLE_AGE_SECS) must return None
+        fees.upsert_sample(ChainFeeSample {
+            chain: Chain::Polygon,
+            gas_price_wei: Some(30_000_000_000),
+            tron_energy_fee_sun: None,
+            tron_tx_fee_sun: None,
+            updated_at_unix: now - MAX_FEE_SAMPLE_AGE_SECS - 10,
+            source: FeeSource::LiveRpc,
+        });
+        assert_eq!(latest_live_fee_updated_at_unix(&fees, now), None);
+
+        // Fresh live samples return the newest live timestamp
+        fees.upsert_sample(ChainFeeSample {
+            chain: Chain::Bsc,
+            gas_price_wei: Some(1_000_000_000),
+            tron_energy_fee_sun: None,
+            tron_tx_fee_sun: None,
+            updated_at_unix: now - 22,
+            source: FeeSource::LiveRpc,
+        });
+        fees.upsert_sample(ChainFeeSample {
+            chain: Chain::Tron,
+            gas_price_wei: None,
+            tron_energy_fee_sun: Some(420),
+            tron_tx_fee_sun: Some(1000),
+            updated_at_unix: now - 9,
+            source: FeeSource::LiveRpc,
+        });
+        assert_eq!(latest_live_fee_updated_at_unix(&fees, now), Some(now - 9));
+    }
+
+    #[test]
+    fn cross_domain_image_url_allows_signed_merchant_domain_and_blocks_evil_host() {
+        let anchors = vec!["merchant.example".to_owned()];
+        let ret = Some("https://api.accsell.ir/payments/crypto/callback");
+        assert!(
+            validate_safe_image_url_syntax_with_anchors(
+                "https://merchant.example/images/chatgpt.webp",
+                ret,
+                &anchors,
+            )
+            .is_ok()
+        );
+        assert!(
+            validate_safe_image_url_syntax_with_anchors(
+                "https://cdn.merchant.example/images/chatgpt.webp",
+                ret,
+                &anchors,
+            )
+            .is_ok()
+        );
+        assert!(
+            validate_safe_image_url_syntax_with_anchors(
+                "https://evil.example/images/chatgpt.webp",
+                ret,
+                &anchors,
+            )
+            .is_err()
+        );
     }
 }
