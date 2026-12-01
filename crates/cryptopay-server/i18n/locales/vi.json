@@ -37,10 +37,10 @@
     "tsl": "Trạng thái:",
     "tc1": "Đang kiểm tra",
     "tc2": "Thanh toán an toàn",
-    "sgt": "Cam kết bảo mật",
-    "sg1": "Chuyển thẳng tới ví đã ký của cửa hàng",
-    "sg2": "Tự động xác minh on-chain, không cần gửi ảnh",
-    "sg3": "Khóa tỷ giá và biên lai ký PASETO v4",
+    "sgt": "Bảo mật thanh toán",
+    "sg1": "Trực tiếp tới ví đã ký",
+    "sg2": "Tự xác minh & biên lai ký số",
+    "sg3": "Kiểm tra URL; không lộ khóa",
     "trp": "Minh bạch giao dịch",
     "tp1": "Coin & mạng",
     "tp2": "Giá trị đơn & phí cổng",
@@ -89,6 +89,12 @@
     "gf": " · Phí cổng 0%",
     "nw": "Mạng ",
     "ct": "Hợp đồng ",
-    "nt": "Gốc"
+    "nt": "Gốc",
+    "emp": "Email nhận biên lai ký số",
+    "emb": "Gửi",
+    "ema": "Đã lưu; gửi khi xác nhận xong",
+    "ems": "Đã gửi biên lai ký số ✓",
+    "eme": "Email không hợp lệ hoặc quá giới hạn",
+    "tc3": "Không an toàn · Kiểm tra"
   }
 }

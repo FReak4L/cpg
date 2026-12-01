@@ -135,19 +135,50 @@ jobs:
           (cd dist && sha256sum cryptopay-offline-keygen-linux-x86_64 > SHA256SUMS.txt)
 
       - name: Attest Offline Keygen Binary Provenance
+        id: attest_keygen
         if: ${{ !github.event.repository.private }}
         uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4
         with:
           subject-path: dist/cryptopay-offline-keygen-linux-x86_64
 
-      - name: Attach Binary & SHA256SUMS to GitHub Release
+      - name: Install Sigstore Cosign for Release Asset Signing
+        if: ${{ !github.event.repository.private }}
+        uses: sigstore/cosign-installer@881c63bd87e38389154debd8331404ce7ca8a3ab # v4.1.4
+
+      - name: Keyless Sign Release Assets & Export SLSA Provenance Bundle
+        if: ${{ !github.event.repository.private }}
+        env:
+          ATTEST_BUNDLE_PATH: ${{ steps.attest_keygen.outputs.bundle-path }}
+        run: |
+          set -euo pipefail
+          cosign sign-blob --yes \
+            --bundle dist/cryptopay-offline-keygen-linux-x86_64.sigstore.json \
+            dist/cryptopay-offline-keygen-linux-x86_64
+          cosign sign-blob --yes \
+            --bundle dist/SHA256SUMS.txt.sigstore.json \
+            dist/SHA256SUMS.txt
+          if [[ -n "$ATTEST_BUNDLE_PATH" && -f "$ATTEST_BUNDLE_PATH" ]]; then
+            cp "$ATTEST_BUNDLE_PATH" dist/cryptopay-offline-keygen-linux-x86_64.intoto.jsonl
+          fi
+
+      - name: Attach Signed Binary, Checksums & Provenance to GitHub Release
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           TAG: ${{ inputs.tag_name || github.ref_name }}
         run: |
+          set -euo pipefail
           if gh release view "$TAG" >/dev/null 2>&1; then
-            gh release upload "$TAG" \
-              dist/cryptopay-offline-keygen-linux-x86_64 \
-              dist/SHA256SUMS.txt \
-              --clobber
+            ASSETS=(
+              dist/cryptopay-offline-keygen-linux-x86_64
+              dist/SHA256SUMS.txt
+            )
+            for extra in \
+              dist/cryptopay-offline-keygen-linux-x86_64.sigstore.json \
+              dist/SHA256SUMS.txt.sigstore.json \
+              dist/cryptopay-offline-keygen-linux-x86_64.intoto.jsonl; do
+              if [[ -f "$extra" ]]; then
+                ASSETS+=("$extra")
+              fi
+            done
+            gh release upload "$TAG" "${ASSETS[@]}" --clobber
           fi

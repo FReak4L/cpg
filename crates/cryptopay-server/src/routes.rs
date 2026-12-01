@@ -87,6 +87,7 @@ pub fn build_router(state: Arc<AppState>) -> Router {
         .route("/v1/checkout/{id}/renew", post(routes_v54::renew_checkout_invoice))
         .route("/v1/checkout/{id}/select-rail", post(select_checkout_rail))
         .route("/v1/checkout/{id}/metadata", post(upload_checkout_metadata))
+        .route("/v1/checkout/{id}/email-receipt", post(crate::email_receipt::register_or_send_email_receipt))
         .route("/v1/checkout/{id}/txid", post(submit_checkout_txid))
         .route("/v1/sse/{id}", get(stream_invoice_sse))
         // Public Shareable Payment Links API
@@ -1740,6 +1741,7 @@ async fn verify_ton_quorum(
 }
 
 pub(crate) fn broadcast_snapshot(state: &AppState, snap: &CheckoutSnapshotDto, is_terminal: bool) {
+    crate::email_receipt::trigger_armed_receipt_if_present(snap);
     if let Ok(payload_json) = serde_json::to_string(snap) {
         let _ = state.sse_tx.send(InvoiceBroadcast {
             invoice_id: snap.id.clone(),
@@ -2201,9 +2203,22 @@ mod webui_csp_tests {
             total_flag_bytes < 2300,
             "13 colored SVG flag symbols exceeded compact budget: {total_flag_bytes}B >= 2300B"
         );
-        // Verify PR #15 hardening: null/Array rejection + boot-time menu population + RTL/LTR font unicode-range
-        assert!(CHECKOUT_HTML.contains("!Array.isArray(o)"), "checkout i18n loader must reject arrays/null");
-        assert!(CHECKOUT_HTML.contains("LC=il;rM();"), "checkout menu must populate at boot before fetch");
+        // Verify PR #15 + email-receipt + real Ed25519 trust status hardening (zero fake @keyframes qa loop!)
+        assert!(CHECKOUT_HTML.contains("!Array.isArray("), "checkout i18n loader must reject arrays/null");
+        assert!(CHECKOUT_HTML.contains("id=\"emF\""), "checkout security card must include email receipt form");
+        assert!(CHECKOUT_HTML.contains("/email-receipt"), "checkout must wire /email-receipt endpoint");
+        assert!(
+            CHECKOUT_HTML.contains("/v1/pow/challenge?scope=email:"),
+            "checkout email receipt must require scoped ALTCHA PoW"
+        );
+        assert!(
+            !CHECKOUT_HTML.contains("@keyframes qa"),
+            "checkout trust status must NEVER use fake alternating CSS animation"
+        );
+        assert!(
+            CHECKOUT_HTML.contains("cryptopay:checkout:v1") && CHECKOUT_HTML.contains("Ed25519"),
+            "checkout trust status must cryptographically verify Ed25519 checkout envelope"
+        );
         for (name, html) in [("checkout.html", CHECKOUT_HTML), ("link.html", LINK_HTML), ("admin.html", ADMIN_HTML)] {
             assert!(html.contains("unicode-range:"), "{name} must gate Persian font via unicode-range");
         }

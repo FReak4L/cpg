@@ -37,10 +37,10 @@
     "tsl": "Katayuan:",
     "tc1": "Sinusuri",
     "tc2": "Ligtas na bayad",
-    "sgt": "Garantiya ng Seguridad",
-    "sg1": "Direkta sa beripikadong wallet ng tindahan",
-    "sg2": "Awtomatikong on-chain verify, walang upload ng resibo",
-    "sg3": "Nakakandadong presyo at PASETO v4 na resibo",
+    "sgt": "Seguridad ng Bayad",
+    "sg1": "Direkta sa nilagdaang wallet",
+    "sg2": "Awtomatikong beripika at resibo",
+    "sg3": "Suriin ang URL; huwag ibigay susi",
     "trp": "Detalye ng Transaksyon",
     "tp1": "Coin at Network",
     "tp2": "Order at Bayad sa Gateway",
@@ -89,6 +89,12 @@
     "gf": " · Gateway fee 0%",
     "nw": "Network ",
     "ct": "Kontrata ",
-    "nt": "Katutubo"
+    "nt": "Katutubo",
+    "emp": "Email para sa nilagdaang resibo",
+    "emb": "Ipadala",
+    "ema": "Na-save; ipapadala kapag kumpirmado",
+    "ems": "Naipadala ang resibo ✓",
+    "eme": "Maling email o lagpas sa limit",
+    "tc3": "Hindi ligtas · Suriin"
   }
 }

@@ -37,10 +37,10 @@
     "tsl": "Status:",
     "tc1": "Checking",
     "tc2": "Secure checkout",
-    "sgt": "Payment Guarantees",
-    "sg1": "Direct to verified merchant wallet",
-    "sg2": "Auto on-chain verify, no receipt upload",
-    "sg3": "Locked exact quote & PASETO v4 receipt",
+    "sgt": "Payment Security",
+    "sg1": "Direct to signed wallet",
+    "sg2": "Auto-verified signed receipt",
+    "sg3": "Check URL; never share keys",
     "trp": "Transaction Transparency",
     "tp1": "Coin & Network",
     "tp2": "Order & Gateway Fee",
@@ -89,6 +89,12 @@
     "gf": " · Gateway fee 0%",
     "nw": "Network ",
     "ct": "Contract ",
-    "nt": "Native"
+    "nt": "Native",
+    "emp": "Email for signed receipt",
+    "emb": "Send",
+    "ema": "Saved; sends once confirmed",
+    "ems": "Signed receipt sent ✓",
+    "eme": "Invalid email or rate limit",
+    "tc3": "Unsafe · Verify"
   }
 }
