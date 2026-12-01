@@ -1,5 +1,17 @@
 # Changelog
 
+## [0.1.4](https://github.com/FReak4L/cpg/compare/v0.1.3...v0.1.4) (2026-12-01)
+
+
+### Features
+
+* **webui:** upgrade commerce icons to H2-2026 duotone squircle style & Gram/TON hybrid icon ([#22](https://github.com/FReak4L/cpg/issues/22)) ([f83daab](https://github.com/FReak4L/cpg/commit/f83daab4d1792eec233680d6de537ca132bce068))
+
+
+### Bug Fixes
+
+* **ci:** guard fromJson in release-please when outputs.pr is empty on release creation ([#20](https://github.com/FReak4L/cpg/issues/20)) ([e3f6209](https://github.com/FReak4L/cpg/commit/e3f62090ce0d61228361e0732b1528a55cdcebf2))
+
 ## [0.1.3](https://github.com/FReak4L/cpg/compare/v0.1.2...v0.1.3) (2026-12-01)
 
 
