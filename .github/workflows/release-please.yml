@@ -29,7 +29,7 @@ jobs:
         if: ${{ steps.release.outputs.pr != '' && steps.release.outputs.release_created != 'true' }}
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
-          ref: ${{ fromJson(steps.release.outputs.pr).headBranchName }}
+          ref: ${{ fromJson(steps.release.outputs.pr || '{}').headBranchName }}
           fetch-depth: 1
 
       - name: Install Rust Stable for Lockfile Sync
@@ -39,7 +39,7 @@ jobs:
       - name: Sync Cargo.lock Workspace Versions on Release PR
         if: ${{ steps.release.outputs.pr != '' && steps.release.outputs.release_created != 'true' }}
         env:
-          RELEASE_PR_BRANCH: ${{ fromJson(steps.release.outputs.pr).headBranchName }}
+          RELEASE_PR_BRANCH: ${{ fromJson(steps.release.outputs.pr || '{}').headBranchName }}
         run: |
           set -euo pipefail
           if [[ ! "$RELEASE_PR_BRANCH" =~ ^release-please--[A-Za-z0-9._/-]+$ ]] || [[ "$RELEASE_PR_BRANCH" == *".."* ]]; then
