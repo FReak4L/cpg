@@ -10,6 +10,7 @@
 pub mod config;
 pub mod error;
 pub mod guards;
+pub mod i18n;
 pub mod outbox;
 pub mod repo;
 pub mod repo_v54;
