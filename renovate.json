@@ -51,11 +51,11 @@
       "matchManagers": [
         "cargo"
       ],
-      "matchPackagePatterns": [
-        "^tokio",
-        "^axum",
-        "^tower",
-        "^hyper"
+      "matchPackageNames": [
+        "/^tokio/",
+        "/^axum/",
+        "/^tower/",
+        "/^hyper/"
       ],
       "groupName": "rust-async-web-stack",
       "automerge": false
@@ -65,17 +65,17 @@
       "matchManagers": [
         "cargo"
       ],
-      "matchPackagePatterns": [
-        "ed25519",
-        "paseto",
-        "aes",
-        "chacha",
-        "x25519",
-        "argon2",
-        "sha2",
-        "rustls",
-        "zeroize",
-        "k256"
+      "matchPackageNames": [
+        "/ed25519/",
+        "/paseto/",
+        "/aes/",
+        "/chacha/",
+        "/x25519/",
+        "/argon2/",
+        "/sha2/",
+        "/rustls/",
+        "/zeroize/",
+        "/k256/"
       ],
       "groupName": "rust-cryptography",
       "labels": [

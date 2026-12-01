@@ -7,7 +7,7 @@ on:
   workflow_dispatch:
     inputs:
       tag_name:
-        description: "Release tag to build and sign (e.g. v0.1.0)"
+        description: "Release tag to build and sign (e.g. v0.1.1)"
         required: true
         type: string
   workflow_call:
@@ -26,29 +26,23 @@ env:
 
 jobs:
   build-and-sign-image:
-    name: Multi-Arch GHCR Image + Cosign + SLSA Provenance + SBOM
+    name: Build & Sign GHCR Image (linux/amd64 + Cosign + SLSA + SBOM)
     runs-on: ubuntu-latest
     permissions:
       contents: read
       packages: write
       id-token: write
       attestations: write
-    outputs:
-      digest: ${{ steps.push.outputs.digest }}
-      image_ref: ${{ env.REGISTRY }}/${{ steps.meta.outputs.tags }}
     steps:
-      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
           ref: ${{ inputs.tag_name || github.ref }}
 
-      - name: Set up QEMU
-        uses: docker/setup-qemu-action@c7c53464625b32c7a7e944ae62b3e17d2b600130 # v3
-
       - name: Set up Docker Buildx
-        uses: docker/setup-buildx-action@8d2750c68a42422c14e847fe6c8ac0403b4cbd6f # v3
+        uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4
 
       - name: Log in to GitHub Container Registry (GHCR)
-        uses: docker/login-action@c94ce9fb468520275223c153574b00df6fe4bcc9 # v3
+        uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4
         with:
           registry: ${{ env.REGISTRY }}
           username: ${{ github.actor }}
@@ -56,35 +50,42 @@ jobs:
 
       - name: Extract OCI Metadata & Tags
         id: meta
-        uses: docker/metadata-action@c299e40c65443455700f0fdfc63efafe5b349051 # v5
+        uses: docker/metadata-action@dc802804100637a589fabce1cb79ff13a1411302 # v6
         with:
           images: ${{ env.REGISTRY }}/${{ env.IMAGE_NAME }}
           tags: |
             type=semver,pattern={{version}},value=${{ inputs.tag_name || github.ref_name }}
             type=semver,pattern={{major}}.{{minor}},value=${{ inputs.tag_name || github.ref_name }}
+            type=raw,value=latest
             type=sha,prefix=sha-
 
-      - name: Build & Push Multi-Arch Runtime Image (amd64 + arm64)
+      - name: Build & Push linux/amd64 Runtime Image
         id: push
-        uses: docker/build-push-action@10e90e3645eae34f1e60eeb005ba3a3d33f178e8 # v6
+        uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7
         with:
           context: .
-          platforms: linux/amd64,linux/arm64
+          platforms: linux/amd64
           push: true
           tags: ${{ steps.meta.outputs.tags }}
           labels: ${{ steps.meta.outputs.labels }}
           cache-from: type=gha
           cache-to: type=gha,mode=max
 
+      - name: Resolve Lowercase Image Name
+        id: img
+        run: |
+          IMAGE_LOWER=$(echo "${{ env.IMAGE_NAME }}" | tr '[:upper:]' '[:lower:]')
+          echo "name=$IMAGE_LOWER" >> "$GITHUB_OUTPUT"
+
       - name: Generate CycloneDX SBOM
         uses: anchore/sbom-action@e22c389904149dbc22b58101806040fa8d37a610 # v0
         with:
-          image: ${{ env.REGISTRY }}/${{ env.IMAGE_NAME }}@${{ steps.push.outputs.digest }}
+          image: ${{ env.REGISTRY }}/${{ steps.img.outputs.name }}@${{ steps.push.outputs.digest }}
           format: cyclonedx-json
           output-file: cpg-sbom.cdx.json
 
       - name: Upload SBOM Artifact
-        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
         with:
           name: cpg-sbom-cyclonedx
           path: cpg-sbom.cdx.json
@@ -95,15 +96,15 @@ jobs:
       - name: Keyless Sign Container Digest (Sigstore OIDC)
         if: ${{ !github.event.repository.private }}
         env:
-          IMAGE_DIGEST: ${{ env.REGISTRY }}/${{ env.IMAGE_NAME }}@${{ steps.push.outputs.digest }}
+          IMAGE_DIGEST: ${{ env.REGISTRY }}/${{ steps.img.outputs.name }}@${{ steps.push.outputs.digest }}
         run: |
           cosign sign --yes "$IMAGE_DIGEST"
 
       - name: Generate GitHub SLSA Build Provenance Attestation
         if: ${{ !github.event.repository.private }}
-        uses: actions/attest-build-provenance@e8998f949152b193b063cb0ec769d69d929409be # v2
+        uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4
         with:
-          subject-name: ${{ env.REGISTRY }}/${{ env.IMAGE_NAME }}
+          subject-name: ${{ env.REGISTRY }}/${{ steps.img.outputs.name }}
           subject-digest: ${{ steps.push.outputs.digest }}
           push-to-registry: true
 
@@ -115,7 +116,7 @@ jobs:
       id-token: write
       attestations: write
     steps:
-      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
           ref: ${{ inputs.tag_name || github.ref }}
 
@@ -134,7 +135,7 @@ jobs:
 
       - name: Attest Offline Keygen Binary Provenance
         if: ${{ !github.event.repository.private }}
-        uses: actions/attest-build-provenance@e8998f949152b193b063cb0ec769d69d929409be # v2
+        uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4
         with:
           subject-path: dist/cryptopay-offline-keygen-linux-x86_64
 
