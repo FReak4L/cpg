@@ -527,7 +527,7 @@ async fn dispatch_paid_now(
         return Err(err);
     }
 
-    let _ = repo::mark_email_receipt_sent(pool, invoice_id).await;
+    finalize_sent_with_retry(pool, invoice_id).await;
 
     Ok((
         StatusCode::OK,
@@ -536,6 +536,17 @@ async fn dispatch_paid_now(
             masked_email: masked,
         }),
     ))
+}
+
+async fn finalize_sent_with_retry(pool: &PgPool, invoice_id: &str) {
+    for delay_ms in [0u64, 250, 1_000] {
+        if delay_ms > 0 {
+            tokio::time::sleep(Duration::from_millis(delay_ms)).await;
+        }
+        if repo::mark_email_receipt_sent(pool, invoice_id).await.is_ok() {
+            return;
+        }
+    }
 }
 
 /// Fires automatically when an invoice transitions to `confirmed` or `overpaid`.
@@ -622,7 +633,7 @@ async fn auto_dispatch_loop(pool: PgPool, cfg: EmailReceiptConfig, snap: Checkou
             .await
             .is_ok()
         {
-            let _ = repo::mark_email_receipt_sent(&pool, &snap.id).await;
+            finalize_sent_with_retry(&pool, &snap.id).await;
             let mut reg = REGISTRY.lock().await;
             reg.armed.remove(&snap.id);
             return;

@@ -147,7 +147,7 @@ pub async fn try_claim_email_receipt_lease(
 
     Ok(match state {
         Some((_, true, _)) => EmailReceiptClaim::AlreadySent,
-        Some((st, false, true)) if matches!(st.as_str(), "confirmed" | "overpaid") => {
+        Some((st, false, _)) if matches!(st.as_str(), "confirmed" | "overpaid") => {
             EmailReceiptClaim::InProgress
         }
         _ => EmailReceiptClaim::NotPaid,
