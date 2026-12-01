@@ -1980,6 +1980,38 @@ mod webui_csp_tests {
     }
 
     #[test]
+    fn checkout_flag_sprites_stay_compact_and_cover_all_locales_in_priority_order() {
+        let mut total_flag_bytes = 0usize;
+        let mut prev_pos = 0usize;
+        for locale in crate::i18n::SUPPORTED_LOCALES {
+            let meta = locale.meta();
+            let id = meta.flag_id.trim_start_matches('#');
+            let open = format!("<symbol id=\"{id}\"");
+            let start = CHECKOUT_HTML
+                .find(&open)
+                .unwrap_or_else(|| panic!("missing SVG flag symbol {open}"));
+            let end = CHECKOUT_HTML[start..]
+                .find("</symbol>")
+                .map(|off| start + off + "</symbol>".len())
+                .expect("unclosed flag symbol");
+            total_flag_bytes += end - start;
+            let autonym_pos = CHECKOUT_HTML
+                .find(&format!("'{}','{}'", meta.code, meta.native_name))
+                .unwrap_or_else(|| panic!("checkout menu missing ordered locale {}", meta.code));
+            assert!(
+                autonym_pos >= prev_pos,
+                "checkout menu order mismatch at locale {}",
+                meta.code
+            );
+            prev_pos = autonym_pos;
+        }
+        assert!(
+            total_flag_bytes < 2300,
+            "13 colored SVG flag symbols exceeded compact budget: {total_flag_bytes}B >= 2300B"
+        );
+    }
+
+    #[test]
     fn bridge_timestamp_serializes_as_rfc3339_utc_string() {
         let ts = OffsetDateTime::from_unix_timestamp(1_796_000_000).unwrap();
         let resp = BridgeCreateInvoiceResponse {
