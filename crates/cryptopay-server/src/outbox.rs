@@ -1,7 +1,7 @@
 use std::time::Duration as StdDuration;
 
 use arc_swap::ArcSwap;
-use chrono::{Duration, Utc};
+use time::{Duration, OffsetDateTime};
 use cryptopay_crypto::{generate_opaque_id, sign_bridge_request};
 use cryptopay_risk::{ThreatBloom, extract_ascii_domain};
 use ed25519_dalek::SigningKey;
@@ -79,7 +79,7 @@ pub async fn process_due_webhooks_guarded(
 
         let parsed_path = url::Url::parse(&target_url)
             .map_or_else(|_| "/webhook".to_owned(), |u| u.path().to_owned());
-        let now_unix = Utc::now().timestamp();
+        let now_unix = OffsetDateTime::now_utc().unix_timestamp();
         let nonce_raw = generate_opaque_id("whk")?;
         let nonce_hex = hex::encode(nonce_raw.as_bytes());
         let hdrs = sign_bridge_request(
@@ -166,7 +166,7 @@ async fn schedule_retry(
         // Exponential backoff: 30s, 60s, 120s, 240s, 480s, 960s, 1920s
         let shift = u32::try_from(next_attempt_num.saturating_sub(1).max(0)).unwrap_or(0).min(6);
         let delay_secs = 30_i64.saturating_mul(1_i64 << shift);
-        let next_at = Utc::now() + Duration::seconds(delay_secs);
+        let next_at = OffsetDateTime::now_utc() + Duration::seconds(delay_secs);
         sqlx::query(
             "UPDATE webhook_outbox SET attempts = $2, next_attempt_at = $3, last_http_status = $4, last_error = $5 WHERE id = $1",
         )

@@ -279,7 +279,8 @@ fn accsell_step_by_step_integration_contract_and_zero_fund_loss_proof() {
     let bridge_verifying = bridge_signing.verifying_key().to_bytes();
     let created_at = 1_795_979_000_i64;
     let body = br#"{"external_order_id":"accsell_ord_42","usd_cents":1072}"#;
-    let hdrs = sign_bridge_request(&bridge_signing, "POST", "/v1/invoices", body, created_at, "0123456789abcdef0123456789abcdef");
+    let nonce = cryptopay_crypto::generate_random_nonce_hex().unwrap();
+    let hdrs = sign_bridge_request(&bridge_signing, "POST", "/v1/invoices", body, created_at, &nonce);
     let mut replay = NonceReplayCache::new();
     verify_bridge_request(&bridge_verifying, "POST", "/v1/invoices", body, &hdrs, created_at + 2, &mut replay).unwrap();
     assert!(verify_bridge_request(&bridge_verifying, "POST", "/v1/invoices", body, &hdrs, created_at + 3, &mut replay).is_err());

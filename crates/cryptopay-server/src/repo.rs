@@ -1,6 +1,7 @@
 use std::fmt::Write as _;
 
-use chrono::{DateTime, Duration, Utc};
+use time::format_description::well_known::Rfc3339;
+use time::{Duration, OffsetDateTime};
 use cryptopay_chains::{CheckoutQuote, build_checkout_quote};
 use cryptopay_crypto::{
     CustomerMetadataEnvelope, PaymentReceiptClaims, generate_opaque_id, issue_signed_receipt,
@@ -118,10 +119,14 @@ pub struct InvoiceRow {
     pub masked_buyer_hint: Option<String>,
     pub creator_ip_hash: Option<String>,
     pub sweep_tx_hash: Option<String>,
-    pub expires_at: DateTime<Utc>,
-    pub late_grace_until: DateTime<Utc>,
-    pub confirmed_at: Option<DateTime<Utc>>,
-    pub created_at: DateTime<Utc>,
+    #[serde(with = "time::serde::rfc3339")]
+    pub expires_at: OffsetDateTime,
+    #[serde(with = "time::serde::rfc3339")]
+    pub late_grace_until: OffsetDateTime,
+    #[serde(with = "time::serde::rfc3339::option")]
+    pub confirmed_at: Option<OffsetDateTime>,
+    #[serde(with = "time::serde::rfc3339")]
+    pub created_at: OffsetDateTime,
 }
 
 impl InvoiceRow {
@@ -150,8 +155,10 @@ pub struct PaymentLinkRow {
     pub max_active_unpaid: i32,
     pub allowed_rails: Option<Vec<String>>,
     pub require_pre_screen: bool,
-    pub expires_at: Option<DateTime<Utc>>,
-    pub revoked_at: Option<DateTime<Utc>>,
+    #[serde(with = "time::serde::rfc3339::option")]
+    pub expires_at: Option<OffsetDateTime>,
+    #[serde(with = "time::serde::rfc3339::option")]
+    pub revoked_at: Option<OffsetDateTime>,
 }
 
 /// Input to create an idempotent invoice with optional immediate rail + Airlock HD / slot locking.
@@ -180,7 +187,7 @@ pub struct IncomingSettlement {
     pub ton_msg_hash: Option<String>,
     pub block_number: u64,
     pub block_hash: String,
-    pub block_timestamp: DateTime<Utc>,
+    pub block_timestamp: OffsetDateTime,
     pub from_address: Option<String>,
     pub to_address: String,
     pub contract_address: Option<String>,
@@ -207,7 +214,7 @@ pub async fn create_invoice_tx(
 ) -> Result<(InvoiceRow, Option<CheckoutQuote>), ServerError> {
     let invoice_id = generate_opaque_id("inv")?;
     let ton_memo = Some(format!("CP-{}", invoice_id[4..12].to_ascii_uppercase()));
-    let now = Utc::now();
+    let now = OffsetDateTime::now_utc();
     let expires_at = now + Duration::minutes(15);
     let late_grace_until = now + Duration::hours(24);
 
@@ -407,7 +414,7 @@ pub async fn renew_expired_invoice_tx(
     if cur.parsed_state()? != InvoiceState::Expired || cur.received_atomic != "0" {
         return Err(ServerError::Conflict("only unpaid expired invoices can be renewed"));
     }
-    let now = Utc::now();
+    let now = OffsetDateTime::now_utc();
     let new_exp = now + Duration::minutes(15);
     let new_grace = now + Duration::hours(24);
     let base_cents = UsdCents::new(u64::try_from(cur.base_usd_cents).unwrap_or(0))?;
@@ -873,7 +880,7 @@ fn maybe_issue_receipt(
         atomic_amount: new_total.to_string(),
         tx_hash: transfer.tx_hash.clone(),
         log_index: transfer.log_index,
-        confirmed_at_unix: Utc::now().timestamp(),
+        confirmed_at_unix: OffsetDateTime::now_utc().unix_timestamp(),
     };
     Ok(Some(issue_signed_receipt(&keys.server_ed25519_seed, &keys.server_ed25519_pubkey, &claims)?))
 }
@@ -935,8 +942,8 @@ async fn spawn_delta_topup_tx(
 
     let shortfall_cents = candidate_atomic.saturating_mul(eff_price).div_ceil(scale.saturating_mul(10_000)).max(1);
     let sub_cents = i64::try_from(shortfall_cents).unwrap_or(1);
-    let exp_at = Utc::now() + Duration::minutes(20);
-    let grace_at = Utc::now() + Duration::hours(24);
+    let exp_at = OffsetDateTime::now_utc() + Duration::minutes(20);
+    let grace_at = OffsetDateTime::now_utc() + Duration::hours(24);
     sqlx::query(
         "INSERT INTO invoices (id, merchant_id, parent_invoice_id, status, base_usd_cents, quoted_usd_cents, \
          tolerance_cents, chain, asset, deposit_address, expected_atomic, oracle_price_usd_micros, expires_at, late_grace_until) \
@@ -1302,7 +1309,7 @@ pub async fn export_ledger_csv(pool: &PgPool) -> Result<String, ServerError> {
         let ast: String = r.get("asset");
         let amt: String = r.get("amount_atomic");
         let memo: String = r.get("memo");
-        let ts: DateTime<Utc> = r.get("created_at");
+        let ts: OffsetDateTime = r.get("created_at");
         // Neutralize OWASP CSV spreadsheet formula injection (=, +, -, @, \t, \r)
         let safe_memo = if memo.starts_with(['=', '+', '-', '@', '\t', '\r']) {
             format!("'{memo}")
@@ -1310,7 +1317,8 @@ pub async fn export_ledger_csv(pool: &PgPool) -> Result<String, ServerError> {
             memo
         };
         let escaped = safe_memo.replace('"', "\"\"");
-        let _ = writeln!(csv, "{id},{grp},{inv},{acc},{dir},{ast},{amt},\"{escaped}\",{}", ts.to_rfc3339());
+        let ts_rfc3339 = ts.format(&Rfc3339).unwrap_or_default();
+        let _ = writeln!(csv, "{id},{grp},{inv},{acc},{dir},{ast},{amt},\"{escaped}\",{ts_rfc3339}");
     }
     Ok(csv)
 }

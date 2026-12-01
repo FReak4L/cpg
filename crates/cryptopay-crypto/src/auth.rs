@@ -5,7 +5,7 @@ use base64::Engine as _;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use tokio::sync::Semaphore;
 use totp_rs::{Algorithm as TotpAlg, Builder as TotpBuilder, Secret};
-use zeroize::Zeroizing;
+use zeroize::{Zeroize as _, Zeroizing};
 
 use crate::error::CryptoError;
 
@@ -89,6 +89,23 @@ pub fn generate_opaque_id(prefix: &str) -> Result<String, CryptoError> {
     let mut raw = [0_u8; 16];
     getrandom::fill(&mut raw).map_err(|_| CryptoError::RngFailed)?;
     Ok(format!("{prefix}_{}", URL_SAFE_NO_PAD.encode(raw)))
+}
+
+/// Generates a 128-bit CSPRNG lowercase hex nonce (32 characters) for bridge/replay protection.
+pub fn generate_random_nonce_hex() -> Result<String, CryptoError> {
+    let mut raw = [0_u8; 16];
+    getrandom::fill(&mut raw).map_err(|_| CryptoError::RngFailed)?;
+    Ok(hex::encode(raw))
+}
+
+/// Generates a 192-bit CSPRNG lowercase hex secret wrapped in [`Zeroizing`] (48 characters),
+/// suitable for per-boot constant-time Argon2id dummy hashes or ephemeral credentials.
+pub fn generate_random_secret_hex() -> Result<Zeroizing<String>, CryptoError> {
+    let mut raw = [0_u8; 24];
+    getrandom::fill(&mut raw).map_err(|_| CryptoError::RngFailed)?;
+    let encoded = Zeroizing::new(hex::encode(raw));
+    raw.zeroize();
+    Ok(encoded)
 }
 
 /// Generates a fresh 160-bit RFC 6238 TOTP secret (raw bytes) for mandatory Admin 2FA.
@@ -176,18 +193,20 @@ mod tests {
     #[tokio::test]
     async fn argon2_gate_hashes_verifies_and_blocks_oom_phc() {
         let gate = Argon2Gate::new();
-        let phc = gate.hash_password("StrongAdminPass#2026!").await.unwrap();
+        let valid_pw = generate_random_secret_hex().unwrap();
+        let wrong_pw = generate_random_secret_hex().unwrap();
+        let phc = gate.hash_password(&valid_pw).await.unwrap();
         assert!(phc.starts_with("$argon2id$"));
-        assert!(gate.verify_password("StrongAdminPass#2026!", &phc).await.unwrap());
-        assert!(!gate.verify_password("WrongPassword#2026!", &phc).await.unwrap());
+        assert!(gate.verify_password(&valid_pw, &phc).await.unwrap());
+        assert!(!gate.verify_password(&wrong_pw, &phc).await.unwrap());
 
         // Oversized password (>128 bytes) rejected immediately
-        let huge = "A".repeat(200);
+        let huge = valid_pw.repeat(4);
         assert!(!gate.verify_password(&huge, &phc).await.unwrap());
 
         // Malicious PHC requesting 2 GiB RAM (m=2097152) MUST be rejected before Argon2 runs!
         let evil_phc = "$argon2id$v=19$m=2097152,t=2,p=1$c29tZXNhbHQxMjM0NTY$AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA";
-        assert!(gate.verify_password("StrongAdminPass#2026!", evil_phc).await.is_err());
+        assert!(gate.verify_password(&valid_pw, evil_phc).await.is_err());
     }
 
     #[test]

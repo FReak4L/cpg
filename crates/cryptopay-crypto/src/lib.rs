@@ -17,8 +17,9 @@ pub use aead::{
     encrypt_customer_metadata, encrypt_record, is_valid_x25519_pubkey,
 };
 pub use auth::{
-    Argon2Gate, format_totp_otpauth_uri, generate_opaque_id, generate_totp_secret,
-    totp_secret_to_base32, verify_totp_code, verify_totp_code_with_step,
+    Argon2Gate, format_totp_otpauth_uri, generate_opaque_id, generate_random_nonce_hex,
+    generate_random_secret_hex, generate_totp_secret, totp_secret_to_base32, verify_totp_code,
+    verify_totp_code_with_step,
 };
 pub use error::CryptoError;
 pub use keyguard::reject_secret_material;

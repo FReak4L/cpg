@@ -1,6 +1,6 @@
 # Build with crypto-gateway/ as the Docker context:
 #   docker build -f crypto-gateway/Dockerfile crypto-gateway
-FROM rust:1-bookworm AS build
+FROM rust:1-bookworm@sha256:49b7b30d7c9511319995d1d5f6ad7a1859588064d6d8cb67dac487c548d71d86 AS build
 WORKDIR /src/crypto-gateway
 
 COPY Cargo.toml Cargo.lock ./
@@ -10,7 +10,7 @@ COPY migrations ./migrations
 # Compile strictly the server runtime binary (NEVER ship cryptopay-offline-keygen to the live VPS!)
 RUN CARGO_BUILD_JOBS=2 cargo build --release --locked -p cryptopay-server --bin cryptopay-server
 
-FROM debian:bookworm-slim
+FROM debian:bookworm-slim@sha256:e67eeead736ff7bbe258ef088bff683635c561b1fcfefad0806c1df4ab49ce0e
 RUN apt-get update \
     && apt-get install -y --no-install-recommends ca-certificates \
     && rm -rf /var/lib/apt/lists/* \

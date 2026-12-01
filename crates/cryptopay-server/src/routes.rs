@@ -16,7 +16,7 @@ use axum::routing::{get, post};
 use axum::{Json, Router};
 use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD as B64_STD;
-use chrono::{DateTime, Utc};
+use time::OffsetDateTime;
 use cryptopay_chains::{
     ChainError, EvmInvoiceTarget, FeeSource, FeeStore, MAX_FEE_SAMPLE_AGE_SECS, build_eip681_uri,
     build_ton_jetton_deep_link, build_ton_native_deep_link, canonicalize_ton_hash,
@@ -317,8 +317,10 @@ pub struct CheckoutSnapshotDto {
     pub canonical_origin: String,
     pub server_pubkey_hex: String,
     pub checkout_sig_hex: Option<String>,
-    pub expires_at: DateTime<Utc>,
-    pub confirmed_at: Option<DateTime<Utc>>,
+    #[serde(with = "time::serde::rfc3339")]
+    pub expires_at: OffsetDateTime,
+    #[serde(with = "time::serde::rfc3339::option")]
+    pub confirmed_at: Option<OffsetDateTime>,
     pub server_now_unix: u64,
     pub fees_updated_at_unix: Option<u64>,
     pub available_rails: Vec<AvailableRailDto>,
@@ -547,7 +549,7 @@ async fn get_public_link(
     let link = repo::get_payment_link(&state.pool, &link_id)
         .await?
         .ok_or(ServerError::NotFound)?;
-    let now = Utc::now();
+    let now = OffsetDateTime::now_utc();
     if !link.active
         || link.revoked_at.is_some()
         || link.expires_at.is_some_and(|e| e <= now)
@@ -584,7 +586,7 @@ async fn start_link_checkout(
         let challenge_hash = verify_altcha_solution_scoped(
             &state.risk_config.pow_hmac_secret,
             sol,
-            Utc::now().timestamp(),
+            OffsetDateTime::now_utc().unix_timestamp(),
             Some(&link_id),
         )?;
         let fresh = repo::record_persisted_replay_nonce(&state.pool, &format!("pow:{challenge_hash}")).await?;
@@ -651,7 +653,8 @@ struct BridgeCreateInvoiceResponse {
     accsell_outcome: AccsellGatewayOutcome,
     base_usd_cents: i64,
     quoted_usd_cents: i64,
-    expires_at: DateTime<Utc>,
+    #[serde(with = "time::serde::rfc3339")]
+    expires_at: OffsetDateTime,
     merchant_root_pubkey_hex: String,
     attestation_sig_hex: String,
 }
@@ -661,9 +664,15 @@ async fn bridge_create_invoice(
     headers: HeaderMap,
     body: Bytes,
 ) -> Result<(StatusCode, Json<BridgeCreateInvoiceResponse>), ServerError> {
-    verify_bridge_auth(&state, &Method::POST, "/v1/invoices", &body, &headers).await?;
-    let payload: BridgeCreateInvoiceRequest = serde_json::from_slice(&body)
-        .map_err(|_| ServerError::BadRequest("invalid create invoice JSON"))?;
+    let payload: BridgeCreateInvoiceRequest = verify_and_parse_bridge_json(
+        &state,
+        &Method::POST,
+        "/v1/invoices",
+        &headers,
+        &body,
+        "invalid create invoice JSON",
+    )
+    .await?;
 
     let base_usd_cents = if let Some(cents) = payload.usd_cents {
         UsdCents::new(cents)?
@@ -772,7 +781,8 @@ struct BridgeInvoiceStatusResponse {
     delta_topup_invoice_id: Option<String>,
     merchant_root_pubkey_hex: String,
     server_receipt_pubkey_hex: String,
-    confirmed_at: Option<DateTime<Utc>>,
+    #[serde(with = "time::serde::rfc3339::option")]
+    confirmed_at: Option<OffsetDateTime>,
 }
 
 async fn bridge_invoice_status(
@@ -875,9 +885,15 @@ async fn bridge_create_link(
     headers: HeaderMap,
     body: Bytes,
 ) -> Result<(StatusCode, Json<PaymentLinkRow>), ServerError> {
-    verify_bridge_auth(&state, &Method::POST, "/v1/links", &body, &headers).await?;
-    let payload: CreateLinkRequest = serde_json::from_slice(&body)
-        .map_err(|_| ServerError::BadRequest("invalid create link JSON"))?;
+    let payload: CreateLinkRequest = verify_and_parse_bridge_json(
+        &state,
+        &Method::POST,
+        "/v1/links",
+        &headers,
+        &body,
+        "invalid create link JSON",
+    )
+    .await?;
     let link = create_sanitized_link(&state, payload).await?;
     Ok((StatusCode::CREATED, Json(link)))
 }
@@ -894,7 +910,7 @@ async fn create_sanitized_link(
     let expires_at = payload
         .expires_in_secs
         .filter(|&s| s > 0)
-        .map(|s| Utc::now() + chrono::Duration::seconds(s.min(365 * 86_400)));
+        .map(|s| OffsetDateTime::now_utc() + time::Duration::seconds(s.min(365 * 86_400)));
     let wallets = state.wallets.load();
     repo::create_hardened_payment_link(
         &state.pool,
@@ -1040,6 +1056,23 @@ async fn admin_export_ledger_csv(
 // Internal Helpers
 // ============================================================================
 
+async fn verify_and_parse_bridge_json<T: serde::de::DeserializeOwned>(
+    state: &AppState,
+    method: &Method,
+    path: &str,
+    headers: &HeaderMap,
+    body: &Bytes,
+    invalid_msg: &'static str,
+) -> Result<T, ServerError> {
+    if body.len() > MAX_BODY_BYTES {
+        return Err(ServerError::BadRequest("request payload too large"));
+    }
+    verify_bridge_auth(state, method, path, body, headers).await?;
+    Json::<T>::from_bytes(body)
+        .map(|Json(v)| v)
+        .map_err(|_| ServerError::BadRequest(invalid_msg))
+}
+
 async fn verify_bridge_auth(
     state: &AppState,
     method: &Method,
@@ -1064,7 +1097,7 @@ async fn verify_bridge_auth(
         .to_owned();
 
     let bridge_hdrs = BridgeHeaders { timestamp_unix, nonce_hex: nonce_hex.clone(), signature_hex };
-    let now_unix = Utc::now().timestamp();
+    let now_unix = OffsetDateTime::now_utc().unix_timestamp();
     {
         let mut cache = state.bridge_replay_cache.lock().await;
         verify_bridge_request(
@@ -1328,7 +1361,7 @@ async fn verify_tx_on_quorum(
         .rpc_pools
         .get(&chain)
         .ok_or(ServerError::Overloaded("chain RPC pool not configured"))?;
-    let created_unix = u64::try_from(inv.created_at.timestamp().max(0)).unwrap_or(0);
+    let created_unix = u64::try_from(inv.created_at.unix_timestamp().max(0)).unwrap_or(0);
 
     if chain.is_evm() {
         return verify_evm_quorum(state, inv, pool, chain, asset, deposit_addr, canonical_hash, created_unix).await;
@@ -1372,11 +1405,10 @@ async fn verify_evm_quorum(
             ton_msg_hash: None,
             block_number: t.block_number,
             block_hash: t.block_hash,
-            block_timestamp: DateTime::from_timestamp(
+            block_timestamp: OffsetDateTime::from_unix_timestamp(
                 i64::try_from(t.block_timestamp_unix).unwrap_or(0),
-                0,
             )
-            .unwrap_or_else(Utc::now),
+            .unwrap_or_else(|_| OffsetDateTime::now_utc()),
             from_address: Some(t.from.to_eip55()),
             to_address: t.to.to_eip55(),
             contract_address: t.contract.as_ref().map(EvmAddress::to_eip55),
@@ -1417,11 +1449,10 @@ async fn verify_tron_quorum(
             ton_msg_hash: None,
             block_number: t.block_number,
             block_hash: t.block_hash,
-            block_timestamp: DateTime::from_timestamp(
+            block_timestamp: OffsetDateTime::from_unix_timestamp(
                 i64::try_from(t.block_timestamp_unix).unwrap_or(0),
-                0,
             )
-            .unwrap_or_else(Utc::now),
+            .unwrap_or_else(|_| OffsetDateTime::now_utc()),
             from_address: Some(t.from.to_base58()),
             to_address: t.to.to_base58(),
             contract_address: t.contract.as_ref().map(TronAddress::to_base58),
@@ -1485,11 +1516,10 @@ async fn verify_ton_quorum(
         ton_msg_hash: Some(t.ton_msg_hash),
         block_number: 0,
         block_hash: String::new(),
-        block_timestamp: DateTime::from_timestamp(
+        block_timestamp: OffsetDateTime::from_unix_timestamp(
             i64::try_from(t.block_timestamp_unix).unwrap_or(0),
-            0,
         )
-        .unwrap_or_else(Utc::now),
+        .unwrap_or_else(|_| OffsetDateTime::now_utc()),
         from_address: Some(t.from.to_non_bounceable_uq()),
         to_address: t.to.to_non_bounceable_uq(),
         contract_address: t.jetton_master.as_ref().map(TonAddress::to_non_bounceable_uq),
@@ -1707,12 +1737,12 @@ impl<S: Send + Sync> FromRequestParts<S> for ClientIp {
 }
 
 fn compute_accsell_outcome(inv: &InvoiceRow) -> Result<AccsellGatewayOutcome, ServerError> {
-    let grace_unix = u64::try_from(inv.late_grace_until.timestamp().max(0)).unwrap_or(0);
+    let grace_unix = u64::try_from(inv.late_grace_until.unix_timestamp().max(0)).unwrap_or(0);
     Ok(inv.parsed_state()?.to_accsell_outcome(now_unix_u64(), grace_unix))
 }
 
 pub(crate) fn now_unix_u64() -> u64 {
-    u64::try_from(Utc::now().timestamp().max(0)).unwrap_or(0)
+    u64::try_from(OffsetDateTime::now_utc().unix_timestamp().max(0)).unwrap_or(0)
 }
 
 #[cfg(test)]
@@ -1928,5 +1958,23 @@ mod webui_csp_tests {
             )
             .is_err()
         );
+    }
+
+    #[test]
+    fn bridge_timestamp_serializes_as_rfc3339_utc_string() {
+        let ts = OffsetDateTime::from_unix_timestamp(1_796_000_000).unwrap();
+        let resp = BridgeCreateInvoiceResponse {
+            id: "inv_test".to_owned(),
+            checkout_url: "https://pay.example/pay/inv_test".to_owned(),
+            status: "awaiting_rail".to_owned(),
+            accsell_outcome: AccsellGatewayOutcome::CurrentlyUnpaid,
+            base_usd_cents: 1000,
+            quoted_usd_cents: 1000,
+            expires_at: ts,
+            merchant_root_pubkey_hex: "00".repeat(32),
+            attestation_sig_hex: "11".repeat(64),
+        };
+        let v = serde_json::to_value(&resp).unwrap();
+        assert_eq!(v["expires_at"], serde_json::json!("2026-11-30T00:53:20Z"));
     }
 }

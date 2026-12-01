@@ -302,7 +302,7 @@ pub async fn screen_and_settle_transfer(
     )
     .await?;
 
-    let now_unix = u64::try_from(chrono::Utc::now().timestamp().max(0)).unwrap_or(0);
+    let now_unix = u64::try_from(time::OffsetDateTime::now_utc().unix_timestamp().max(0)).unwrap_or(0);
     let current_oracle_price = state.oracle.get_fresh_price(transfer.asset, now_unix, 3600).ok();
 
     repo::settle_transfer_with_risk_tx(

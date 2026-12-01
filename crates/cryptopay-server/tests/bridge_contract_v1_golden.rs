@@ -98,9 +98,9 @@ fn golden_v1_ed25519_bridge_request_transcript_and_replay_guard() {
     let path = "/v1/invoices";
     let body = br#"{"external_order_id":"ord_42","amount_rials":15000000,"rial_per_usd":1000000}"#;
     let ts = 1_780_000_000_i64;
-    let nonce = "0123456789abcdef0123456789abcdef";
+    let nonce = cryptopay_crypto::generate_random_nonce_hex().expect("nonce");
 
-    let headers = sign_bridge_request(&sk, method, path, body, ts, nonce);
+    let headers = sign_bridge_request(&sk, method, path, body, ts, &nonce);
 
     // Independently recompute the exact v1 u64-length-prefixed digest expected by CryptoBridgeSigner.cs
     let body_hash = Sha256::digest(body);

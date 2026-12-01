@@ -12,7 +12,7 @@ use axum::extract::{Path, Query, Request, State};
 use axum::http::header::{self, HeaderMap};
 use axum::middleware::Next;
 use axum::response::{IntoResponse, Response};
-use chrono::Utc;
+use time::OffsetDateTime;
 use cryptopay_risk::{
     AltchaChallenge, RiskBand, issue_altcha_challenge_scoped, sanitize_merchant_text,
     validate_allowed_host,
@@ -60,7 +60,7 @@ pub async fn get_pow_challenge(
     Query(q): Query<PowChallengeQuery>,
 ) -> Result<Json<AltchaChallenge>, ServerError> {
     state.public_limiter.check(&format!("pow:{ip}")).await?;
-    let now = Utc::now().timestamp();
+    let now = OffsetDateTime::now_utc().unix_timestamp();
     let ch = issue_altcha_challenge_scoped(
         &state.risk_config.pow_hmac_secret,
         state.risk_config.pow_difficulty,
@@ -253,7 +253,7 @@ pub async fn admin_get_sweep_manifest(
     let payload = SweepManifestPayload {
         version: 1,
         merchant_id: wallets.merchant_id.clone(),
-        generated_at_unix: Utc::now().timestamp(),
+        generated_at_unix: OffsetDateTime::now_utc().unix_timestamp(),
         items,
     };
     let payload_json =

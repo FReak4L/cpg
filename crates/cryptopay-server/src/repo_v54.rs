@@ -5,7 +5,8 @@
 //! - Hardened Payment Links (`paid_uses`, `max_active_unpaid`, `expires_at`, instant Kill-Switch)
 //! - Background Expiry Sweeper (`15s`), Post-Confirmation Reorg Reversal (`reorg_suspense`), & Feed Upserts
 
-use chrono::{DateTime, Utc};
+use time::OffsetDateTime;
+use time::format_description::well_known::Rfc3339;
 use cryptopay_crypto::{derive_evm_child, derive_tron_child, generate_opaque_id};
 use cryptopay_risk::{
     ParsedThreatRecords, PermissiveFeedSpec, RiskVerdict, ThreatBloom, normalize_addr, normalize_ip,
@@ -181,7 +182,7 @@ pub async fn create_hardened_payment_link(
     max_usd_cents: Option<i64>,
     max_uses: Option<i32>,
     max_active_unpaid: Option<i32>,
-    expires_at: Option<DateTime<Utc>>,
+    expires_at: Option<OffsetDateTime>,
     require_pre_screen: bool,
 ) -> Result<PaymentLinkRow, ServerError> {
     let id = generate_opaque_id("lnk")?;
@@ -233,7 +234,7 @@ pub async fn validate_and_track_link_start(
     .ok_or(ServerError::NotFound)?;
 
     let link = repo::map_payment_link_row(&row);
-    let now = Utc::now();
+    let now = OffsetDateTime::now_utc();
     if !link.active
         || link.revoked_at.is_some()
         || link.expires_at.is_some_and(|exp| exp <= now)
@@ -348,7 +349,7 @@ pub async fn list_quarantined_invoices(pool: &PgPool) -> Result<Vec<QuarantinedI
                 "hard_veto": ar.get::<bool, _>("hard_veto"),
                 "reasons": ar.get::<serde_json::Value, _>("reasons_json"),
                 "sources": ar.get::<serde_json::Value, _>("sources_json"),
-                "created_at": ar.get::<DateTime<Utc>, _>("created_at"),
+                "created_at": ar.get::<OffsetDateTime, _>("created_at").format(&Rfc3339).unwrap_or_default(),
             })
         });
         out.push(QuarantinedInvoiceItem { invoice: inv, latest_assessment: assess });
@@ -408,7 +409,7 @@ pub async fn decide_quarantined_invoice_tx(
                     atomic_amount: received.to_string(),
                     tx_hash: tr.get("tx_hash"),
                     log_index: u32::try_from(tr.get::<i32, _>("log_index").max(0)).unwrap_or(0),
-                    confirmed_at_unix: Utc::now().timestamp(),
+                    confirmed_at_unix: OffsetDateTime::now_utc().unix_timestamp(),
                 };
                 Some(cryptopay_crypto::issue_signed_receipt(
                     &keys.server_ed25519_seed,

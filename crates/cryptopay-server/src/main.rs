@@ -6,7 +6,6 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use arc_swap::ArcSwap;
-use chrono::Utc;
 use cryptopay_chains::{
     CHAINLINK_FEEDS, ChainCircuitBreaker, FeeStore, OracleQuote, OracleSnapshot, OracleStore,
     TonDualDexTwap, build_safe_http_client, default_mainnet_pools,
@@ -15,7 +14,7 @@ use cryptopay_chains::{
 };
 use cryptopay_crypto::{
     Argon2Gate, NonceReplayCache, SplitMasterKek, encrypt_record, format_totp_otpauth_uri,
-    generate_totp_secret, totp_secret_to_base32,
+    generate_random_secret_hex, generate_totp_secret, totp_secret_to_base32,
 };
 use cryptopay_risk::{KytCredentials, KytProviderKind, ThreatBloom};
 use cryptopay_server::guards::{
@@ -28,6 +27,7 @@ use cryptopay_types::{Asset, Chain};
 use ed25519_dalek::SigningKey;
 use sha2::{Digest, Sha256};
 use sqlx::postgres::PgPoolOptions;
+use time::OffsetDateTime;
 use tokio::sync::{Mutex, RwLock, broadcast};
 use zeroize::Zeroizing;
 
@@ -81,9 +81,8 @@ async fn async_main() -> Result<(), Box<dyn std::error::Error>> {
 
     let http_client = build_safe_http_client(Duration::from_secs(6))?;
     let argon2_gate = Argon2Gate::new();
-    let dummy_argon2_phc = argon2_gate
-        .hash_password("cryptopay_constant_time_dummy_guard_v54")
-        .await?;
+    let dummy_secret = generate_random_secret_hex()?;
+    let dummy_argon2_phc = argon2_gate.hash_password(&dummy_secret).await?;
     let allowed_hosts: Vec<String> = std::env::var("CRYPTOPAY_ALLOWED_HOSTS")
         .ok()
         .map(|s| s.split(',').map(|x| x.trim().to_owned()).filter(|x| !x.is_empty()).collect())
@@ -212,7 +211,7 @@ fn spawn_background_loops(state: Arc<AppState>) {
 }
 
 async fn refresh_live_network_fees(state: &AppState) {
-    let now_unix = u64::try_from(Utc::now().timestamp().max(0)).unwrap_or(0);
+    let now_unix = u64::try_from(OffsetDateTime::now_utc().unix_timestamp().max(0)).unwrap_or(0);
     for (&chain, pool) in &state.rpc_pools {
         if let Some(sample) =
             poll_chain_fee_sample(&state.http_client, chain, &pool.providers, now_unix).await
@@ -223,7 +222,7 @@ async fn refresh_live_network_fees(state: &AppState) {
 }
 
 async fn refresh_zero_cex_oracles(state: &AppState, ton_twap: &mut TonDualDexTwap) {
-    let now_unix = u64::try_from(Utc::now().timestamp().max(0)).unwrap_or(0);
+    let now_unix = u64::try_from(OffsetDateTime::now_utc().unix_timestamp().max(0)).unwrap_or(0);
     let mut quotes = state.oracle.snapshot().quotes.clone();
 
     for spec in CHAINLINK_FEEDS {
@@ -376,7 +375,7 @@ async fn run_seed_admin(args: &[String]) -> Result<(), Box<dyn std::error::Error
 
     let b32 = Zeroizing::new(totp_secret_to_base32(&totp_secret));
     let uri = Zeroizing::new(format_totp_otpauth_uri(&username, &totp_secret));
-    println!("ADMIN_SEEDED username={username}");
+    println!("ADMIN_SEEDED status=ok");
     println!("TOTP_SECRET_BASE32={}", b32.as_str());
     println!("TOTP_OTPAUTH_URI={}", uri.as_str());
     Ok(())
