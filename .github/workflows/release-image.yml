@@ -25,64 +25,8 @@ env:
   IMAGE_NAME: ${{ github.repository }}
 
 jobs:
-  build-native-arch:
-    name: Build Native OCI Image (${{ matrix.platform }})
-    runs-on: ${{ matrix.runner }}
-    permissions:
-      contents: read
-      packages: write
-    strategy:
-      fail-fast: false
-      matrix:
-        include:
-          - platform: linux/amd64
-            arch: amd64
-            runner: ubuntu-latest
-          - platform: linux/arm64
-            arch: arm64
-            runner: ubuntu-24.04-arm
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
-        with:
-          ref: ${{ inputs.tag_name || github.ref }}
-
-      - name: Set up Docker Buildx
-        uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4
-
-      - name: Log in to GitHub Container Registry (GHCR)
-        uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4
-        with:
-          registry: ${{ env.REGISTRY }}
-          username: ${{ github.actor }}
-          password: ${{ secrets.GITHUB_TOKEN }}
-
-      - name: Build & Push Native Architecture Digest
-        id: build
-        uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7
-        with:
-          context: .
-          platforms: ${{ matrix.platform }}
-          outputs: type=image,name=${{ env.REGISTRY }}/${{ env.IMAGE_NAME }},push-by-digest=true,name-canonical=true,push=true
-          cache-from: type=gha,scope=cpg-${{ matrix.arch }}
-          cache-to: type=gha,scope=cpg-${{ matrix.arch }},mode=max
-
-      - name: Export Architecture Digest
-        run: |
-          mkdir -p /tmp/digests
-          digest="${{ steps.build.outputs.digest }}"
-          touch "/tmp/digests/${digest#sha256:}"
-
-      - name: Upload Digest Artifact
-        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
-        with:
-          name: digests-${{ matrix.arch }}
-          path: /tmp/digests/*
-          if-no-files-found: error
-          retention-days: 1
-
-  merge-sign-and-attest:
-    name: Merge Multi-Arch Manifest, Cosign Sign, SLSA Provenance & SBOM
-    needs: [build-native-arch]
+  build-and-sign-image:
+    name: Build & Sign GHCR Image (linux/amd64 + Cosign + SLSA + SBOM)
     runs-on: ubuntu-latest
     permissions:
       contents: read
@@ -93,13 +37,6 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
           ref: ${{ inputs.tag_name || github.ref }}
-
-      - name: Download Architecture Digests
-        uses: actions/download-artifact@37930b1c2abaa49bbe596cd826c3c89aef350131 # v7
-        with:
-          path: /tmp/digests
-          pattern: digests-*
-          merge-multiple: true
 
       - name: Set up Docker Buildx
         uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4
@@ -122,30 +59,28 @@ jobs:
             type=raw,value=latest
             type=sha,prefix=sha-
 
-      - name: Create & Push Multi-Arch Manifest List
-        id: merge
-        working-directory: /tmp/digests
+      - name: Build & Push linux/amd64 Runtime Image
+        id: push
+        uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7
+        with:
+          context: .
+          platforms: linux/amd64
+          push: true
+          tags: ${{ steps.meta.outputs.tags }}
+          labels: ${{ steps.meta.outputs.labels }}
+          cache-from: type=gha
+          cache-to: type=gha,mode=max
+
+      - name: Resolve Lowercase Image Name
+        id: img
         run: |
           IMAGE_LOWER=$(echo "${{ env.IMAGE_NAME }}" | tr '[:upper:]' '[:lower:]')
-          TAG_ARGS=""
-          for t in ${{ steps.meta.outputs.tags }}; do
-            TAG_ARGS="$TAG_ARGS -t $t"
-          done
-          DIGEST_ARGS=""
-          for f in *; do
-            DIGEST_ARGS="$DIGEST_ARGS ${{ env.REGISTRY }}/${IMAGE_LOWER}@sha256:${f}"
-          done
-          docker buildx imagetools create $TAG_ARGS $DIGEST_ARGS
-          FIRST_TAG=$(echo "${{ steps.meta.outputs.tags }}" | head -n 1)
-          INDEX_DIGEST=$(docker buildx imagetools inspect "$FIRST_TAG" --format '{{json .Manifest.Digest}}' | tr -d '"')
-          echo "digest=$INDEX_DIGEST" >> "$GITHUB_OUTPUT"
-          echo "image_lower=$IMAGE_LOWER" >> "$GITHUB_OUTPUT"
-          echo "Published multi-arch index: ${{ env.REGISTRY }}/${IMAGE_LOWER}@${INDEX_DIGEST}"
+          echo "name=$IMAGE_LOWER" >> "$GITHUB_OUTPUT"
 
       - name: Generate CycloneDX SBOM
         uses: anchore/sbom-action@e22c389904149dbc22b58101806040fa8d37a610 # v0
         with:
-          image: ${{ env.REGISTRY }}/${{ steps.merge.outputs.image_lower }}@${{ steps.merge.outputs.digest }}
+          image: ${{ env.REGISTRY }}/${{ steps.img.outputs.name }}@${{ steps.push.outputs.digest }}
           format: cyclonedx-json
           output-file: cpg-sbom.cdx.json
 
@@ -158,10 +93,10 @@ jobs:
       - name: Install Sigstore Cosign
         uses: sigstore/cosign-installer@881c63bd87e38389154debd8331404ce7ca8a3ab # v4.1.4
 
-      - name: Keyless Sign Container Index Digest (Sigstore OIDC)
+      - name: Keyless Sign Container Digest (Sigstore OIDC)
         if: ${{ !github.event.repository.private }}
         env:
-          IMAGE_DIGEST: ${{ env.REGISTRY }}/${{ steps.merge.outputs.image_lower }}@${{ steps.merge.outputs.digest }}
+          IMAGE_DIGEST: ${{ env.REGISTRY }}/${{ steps.img.outputs.name }}@${{ steps.push.outputs.digest }}
         run: |
           cosign sign --yes "$IMAGE_DIGEST"
 
@@ -169,8 +104,8 @@ jobs:
         if: ${{ !github.event.repository.private }}
         uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4
         with:
-          subject-name: ${{ env.REGISTRY }}/${{ steps.merge.outputs.image_lower }}
-          subject-digest: ${{ steps.merge.outputs.digest }}
+          subject-name: ${{ env.REGISTRY }}/${{ steps.img.outputs.name }}
+          subject-digest: ${{ steps.push.outputs.digest }}
           push-to-registry: true
 
   build-offline-keygen-release-asset:
