@@ -6,6 +6,7 @@ wallets.toml
 wallets.toml.sig
 tmp-*
 docs
+fuzz
 *.md
 Dockerfile
 .dockerignore
