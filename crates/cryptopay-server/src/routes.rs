@@ -2231,6 +2231,14 @@ mod webui_csp_tests {
             CHECKOUT_HTML.contains("cryptopay:checkout:v1") && CHECKOUT_HTML.contains("Ed25519"),
             "checkout trust status must cryptographically verify Ed25519 checkout envelope"
         );
+        assert!(
+            CHECKOUT_HTML.contains("TON · Gram") && CHECKOUT_HTML.contains("id=\"tg\""),
+            "checkout must render Gram/TON hybrid icon and clear TON · Gram discoverability"
+        );
+        assert!(
+            CHECKOUT_HTML.contains(".d{fill:currentColor;fill-opacity:.15}"),
+            "checkout must preserve H2-2026 duotone commerce icon styling"
+        );
         for (name, html) in [("checkout.html", CHECKOUT_HTML), ("link.html", LINK_HTML), ("admin.html", ADMIN_HTML)] {
             assert!(html.contains("unicode-range:"), "{name} must gate Persian font via unicode-range");
         }
