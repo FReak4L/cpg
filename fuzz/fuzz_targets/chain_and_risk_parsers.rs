@@ -22,6 +22,7 @@ fuzz_target!(|data: &[u8]| {
     }
 
     let _ = reject_secret_material(&text);
+    let _ = cryptopay_server::email_receipt::validate_strict_email(&text);
     for family in ["evm", "tron", "ton"] {
         let _ = normalize_addr(family, &text);
     }

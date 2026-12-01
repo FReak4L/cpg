@@ -8,6 +8,7 @@
 //! - `#![forbid(unsafe_code)]` and `#![deny(clippy::float_arithmetic)]` inherited from workspace lints.
 
 pub mod config;
+pub mod email_receipt;
 pub mod error;
 pub mod guards;
 pub mod i18n;

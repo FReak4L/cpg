@@ -49,8 +49,11 @@ pub const V54_MIGRATION_SQL: &str =
 /// Embedded additive Order Context Image URL migration (`migrations/0003_order_context_image.sql`).
 pub const ORDER_IMAGE_MIGRATION_SQL: &str =
     include_str!("../../../migrations/0003_order_context_image.sql");
+/// Embedded additive zero-PII Email Receipt delivery marker (`migrations/0004_email_receipt_sent_marker.sql`).
+pub const EMAIL_RECEIPT_MARKER_MIGRATION_SQL: &str =
+    include_str!("../../../migrations/0004_email_receipt_sent_marker.sql");
 
-/// Applies `0001_init.sql`, `0002_v54_airlock_risk_antiphishing.sql`, and `0003_order_context_image.sql` idempotently via `schema_migrations`.
+/// Applies migrations `0001` through `0004` idempotently via `schema_migrations`.
 pub async fn ensure_schema(pool: &PgPool) -> Result<(), ServerError> {
     let has_invoices: bool = sqlx::query_scalar(
         "SELECT EXISTS (SELECT 1 FROM information_schema.tables WHERE table_schema = 'public' AND table_name = 'invoices')",
@@ -85,7 +88,133 @@ pub async fn ensure_schema(pool: &PgPool) -> Result<(), ServerError> {
     if !img_applied {
         sqlx::raw_sql(ORDER_IMAGE_MIGRATION_SQL).execute(pool).await?;
     }
+    let em_applied: bool = sqlx::query_scalar(
+        "SELECT EXISTS (SELECT 1 FROM schema_migrations WHERE version = '0004_email_receipt_sent_marker')",
+    )
+    .fetch_one(pool)
+    .await?;
+    if !em_applied {
+        sqlx::raw_sql(EMAIL_RECEIPT_MARKER_MIGRATION_SQL)
+            .execute(pool)
+            .await?;
+    }
     Ok(())
+}
+
+/// Outcome of attempting to acquire a recoverable 120s lease for email receipt dispatch.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum EmailReceiptClaim {
+    /// Caller acquired the 120s in-progress lease and may contact the relay.
+    Claimed,
+    /// Receipt was already durably delivered for this invoice.
+    AlreadySent,
+    /// Another worker holds an active (<120s) dispatch lease for this invoice.
+    InProgress,
+    /// Invoice is not currently in a settled paid state (e.g., pending, expired, or reorged).
+    NotPaid,
+}
+
+/// Atomically acquires a recoverable 120s lease for email receipt dispatch on a paid invoice.
+pub async fn try_claim_email_receipt_lease(
+    pool: &PgPool,
+    invoice_id: &str,
+) -> Result<EmailReceiptClaim, ServerError> {
+    let claimed: Option<String> = sqlx::query_scalar(
+        "UPDATE invoices
+         SET email_receipt_claimed_at = NOW()
+         WHERE id = $1
+           AND status IN ('confirmed', 'overpaid')
+           AND email_receipt_sent_at IS NULL
+           AND (email_receipt_claimed_at IS NULL OR email_receipt_claimed_at < NOW() - INTERVAL '120 seconds')
+         RETURNING id",
+    )
+    .bind(invoice_id)
+    .fetch_optional(pool)
+    .await?;
+    if claimed.is_some() {
+        return Ok(EmailReceiptClaim::Claimed);
+    }
+
+    let state: Option<(String, bool, bool)> = sqlx::query_as(
+        "SELECT status,
+                email_receipt_sent_at IS NOT NULL,
+                email_receipt_claimed_at IS NOT NULL AND email_receipt_claimed_at >= NOW() - INTERVAL '120 seconds'
+         FROM invoices WHERE id = $1",
+    )
+    .bind(invoice_id)
+    .fetch_optional(pool)
+    .await?;
+
+    Ok(match state {
+        Some((_, true, _)) => EmailReceiptClaim::AlreadySent,
+        Some((st, false, _)) if matches!(st.as_str(), "confirmed" | "overpaid") => {
+            EmailReceiptClaim::InProgress
+        }
+        _ => EmailReceiptClaim::NotPaid,
+    })
+}
+
+/// Returns `true` if the durable zero-PII email receipt marker is already finalized on `invoice_id`.
+pub async fn is_email_receipt_sent(pool: &PgPool, invoice_id: &str) -> Result<bool, ServerError> {
+    let sent: Option<bool> = sqlx::query_scalar(
+        "SELECT email_receipt_sent_at IS NOT NULL FROM invoices WHERE id = $1",
+    )
+    .bind(invoice_id)
+    .fetch_optional(pool)
+    .await?;
+    Ok(sent.unwrap_or(false))
+}
+
+/// Finalizes the durable once-per-invoice email receipt marker AFTER relay acceptance.
+pub async fn mark_email_receipt_sent(pool: &PgPool, invoice_id: &str) -> Result<(), ServerError> {
+    sqlx::query(
+        "UPDATE invoices
+         SET email_receipt_sent_at = COALESCE(email_receipt_sent_at, NOW()),
+             email_receipt_claimed_at = NULL
+         WHERE id = $1",
+    )
+    .bind(invoice_id)
+    .execute(pool)
+    .await?;
+    Ok(())
+}
+
+/// Releases an active in-progress lease on clean pre-delivery rejection (never clears a finalized sent marker).
+pub async fn release_email_receipt_lease(pool: &PgPool, invoice_id: &str) -> Result<(), ServerError> {
+    sqlx::query(
+        "UPDATE invoices
+         SET email_receipt_claimed_at = NULL
+         WHERE id = $1 AND email_receipt_sent_at IS NULL",
+    )
+    .bind(invoice_id)
+    .execute(pool)
+    .await?;
+    Ok(())
+}
+
+/// If `child_invoice_id` is a delta top-up whose parent invoice also settled, returns that parent row.
+pub async fn get_settled_parent_invoice(
+    pool: &PgPool,
+    child_invoice_id: &str,
+) -> Result<Option<InvoiceRow>, ServerError> {
+    let parent_id: Option<String> = sqlx::query_scalar(
+        "SELECT parent_invoice_id FROM invoices WHERE id = $1 AND parent_invoice_id IS NOT NULL",
+    )
+    .bind(child_invoice_id)
+    .fetch_optional(pool)
+    .await?
+    .flatten();
+    let Some(pid) = parent_id else {
+        return Ok(None);
+    };
+    let Some(parent) = get_invoice_by_id(pool, &pid).await? else {
+        return Ok(None);
+    };
+    if matches!(parent.status.as_str(), "confirmed" | "overpaid") {
+        Ok(Some(parent))
+    } else {
+        Ok(None)
+    }
 }
 
 /// Persisted invoice row returned to API, SSE, Accsell bridge, and checkout UI.

@@ -25,7 +25,10 @@ use serde_json::json;
 use crate::error::ServerError;
 use crate::repo::{self, IncomingSettlement, InvoiceRow};
 use crate::risk_gate::screen_and_settle_transfer;
-use crate::routes::{broadcast_snapshot, build_checkout_snapshot, parse_asset_str, parse_chain_str};
+use crate::routes::{
+    broadcast_settled_parent_if_any, broadcast_snapshot, build_checkout_snapshot, parse_asset_str,
+    parse_chain_str,
+};
 use crate::state::AppState;
 
 /// Minimum invoice value (`$500` = `50_000` cents) monitored by the 60s post-confirmation reorg loop.
@@ -141,6 +144,9 @@ pub async fn run_demand_poller_once(state: &AppState) -> Result<usize, ServerErr
                             .is_ok_and(|s| s.is_settled() || s == cryptopay_types::InvoiceState::QuarantinedAmlHold);
                         if let Ok(snap) = build_checkout_snapshot(state, outcome.invoice).await {
                             broadcast_snapshot(state, &snap, is_term);
+                            if matches!(snap.status.as_str(), "confirmed" | "overpaid") {
+                                broadcast_settled_parent_if_any(state, &snap.id).await;
+                            }
                         }
                         if is_term {
                             break 'cand;

@@ -37,10 +37,10 @@
     "tsl": "Status:",
     "tc1": "Memeriksa",
     "tc2": "Pembayaran aman",
-    "sgt": "Jaminan Keamanan",
-    "sg1": "Langsung ke dompet merchant terverifikasi",
-    "sg2": "Verifikasi on-chain otomatis tanpa unggah bukti",
-    "sg3": "Kurs terkunci & tanda terima PASETO v4",
+    "sgt": "Keamanan Pembayaran",
+    "sg1": "Langsung ke dompet bertanda tangan",
+    "sg2": "Verifikasi otomatis & tanda terima",
+    "sg3": "Cek URL; jangan bagikan kunci",
     "trp": "Transparansi Transaksi",
     "tp1": "Koin & Jaringan",
     "tp2": "Nilai Pesanan & Biaya Gateway",
@@ -89,6 +89,12 @@
     "gf": " · Biaya gateway 0%",
     "nw": "Jaringan ",
     "ct": "Kontrak ",
-    "nt": "Asli"
+    "nt": "Asli",
+    "emp": "Email untuk tanda terima aman",
+    "emb": "Kirim",
+    "ema": "Tersimpan; dikirim saat terkonfirmasi",
+    "ems": "Tanda terima terkirim ✓",
+    "eme": "Email tidak valid atau dibatasi",
+    "tc3": "Tidak aman · Verifikasi"
   }
 }

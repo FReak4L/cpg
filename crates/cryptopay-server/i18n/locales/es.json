@@ -37,10 +37,10 @@
     "tsl": "Estado:",
     "tc1": "Verificando",
     "tc2": "Pago seguro",
-    "sgt": "Garantías de pago",
-    "sg1": "Directo a la cartera verificada del comercio",
-    "sg2": "Verificación automática on-chain sin comprobantes",
-    "sg3": "Cotización fija y recibo firmado PASETO v4",
+    "sgt": "Seguridad de pago",
+    "sg1": "Directo a cartera firmada",
+    "sg2": "Verificación y recibo firmado",
+    "sg3": "Verifique URL; nunca dé claves",
     "trp": "Transparencia de transacción",
     "tp1": "Moneda y red",
     "tp2": "Pedido y comisión de pasarela",
@@ -89,6 +89,12 @@
     "gf": " · Comisión pasarela 0%",
     "nw": "Red ",
     "ct": "Contrato ",
-    "nt": "Nativa"
+    "nt": "Nativa",
+    "emp": "Correo para recibo firmado",
+    "emb": "Enviar",
+    "ema": "Guardado; se envía al confirmar",
+    "ems": "Recibo firmado enviado ✓",
+    "eme": "Correo inválido o límite alcanzado",
+    "tc3": "No seguro · Verificar"
   }
 }
