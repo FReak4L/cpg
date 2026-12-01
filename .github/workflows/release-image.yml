@@ -53,10 +53,11 @@ jobs:
         uses: docker/metadata-action@dc802804100637a589fabce1cb79ff13a1411302 # v6
         with:
           images: ${{ env.REGISTRY }}/${{ env.IMAGE_NAME }}
+          flavor: |
+            latest=auto
           tags: |
             type=semver,pattern={{version}},value=${{ inputs.tag_name || github.ref_name }}
             type=semver,pattern={{major}}.{{minor}},value=${{ inputs.tag_name || github.ref_name }}
-            type=raw,value=latest
             type=sha,prefix=sha-
 
       - name: Build & Push linux/amd64 Runtime Image

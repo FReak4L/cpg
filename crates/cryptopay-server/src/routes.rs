@@ -200,11 +200,10 @@ async fn serve_webui_font() -> Response {
 }
 
 async fn serve_i18n_bundle(
-    State(state): State<Arc<AppState>>,
     ClientIp(ip): ClientIp,
     Path(lang): Path<String>,
 ) -> Result<Response, ServerError> {
-    state.public_limiter.check(&format!("i18n:{ip}")).await?;
+    crate::i18n::check_i18n_rate_limit(ip).await?;
     let locale = crate::i18n::Locale::from_code(&lang).ok_or(ServerError::NotFound)?;
     Ok((
         [
@@ -1996,7 +1995,7 @@ mod webui_csp_tests {
                 .expect("unclosed flag symbol");
             total_flag_bytes += end - start;
             let autonym_pos = CHECKOUT_HTML
-                .find(&format!("'{}','{}'", meta.code, meta.native_name))
+                .find(&format!("{}:{}", meta.code, meta.native_name))
                 .unwrap_or_else(|| panic!("checkout menu missing ordered locale {}", meta.code));
             assert!(
                 autonym_pos >= prev_pos,
@@ -2009,6 +2008,12 @@ mod webui_csp_tests {
             total_flag_bytes < 2300,
             "13 colored SVG flag symbols exceeded compact budget: {total_flag_bytes}B >= 2300B"
         );
+        // Verify PR #15 hardening: null/Array rejection + boot-time menu population + RTL/LTR font unicode-range
+        assert!(CHECKOUT_HTML.contains("!Array.isArray(o)"), "checkout i18n loader must reject arrays/null");
+        assert!(CHECKOUT_HTML.contains("LC=il;rM();"), "checkout menu must populate at boot before fetch");
+        for (name, html) in [("checkout.html", CHECKOUT_HTML), ("link.html", LINK_HTML), ("admin.html", ADMIN_HTML)] {
+            assert!(html.contains("unicode-range:"), "{name} must gate Persian font via unicode-range");
+        }
     }
 
     #[test]

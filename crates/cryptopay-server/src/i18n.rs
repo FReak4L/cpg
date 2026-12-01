@@ -7,9 +7,22 @@
 //! low-RAM HTTP serving on `/v1/i18n/{lang}`.
 
 use std::collections::BTreeMap;
+use std::net::IpAddr;
 use std::sync::LazyLock;
 
 use serde::{Deserialize, Serialize};
+
+use crate::error::ServerError;
+use crate::guards::GcraRateLimiter;
+
+/// Dedicated bounded GCRA rate limiter for static `/v1/i18n/{lang}` requests so locale
+/// traffic can never evict checkout/link rate-limit buckets from `AppState::public_limiter`.
+static I18N_LIMITER: LazyLock<GcraRateLimiter> = LazyLock::new(|| GcraRateLimiter::new(240, 60));
+
+/// Enforces the isolated per-IP GCRA budget for `/v1/i18n/{lang}`.
+pub async fn check_i18n_rate_limit(ip: IpAddr) -> Result<(), ServerError> {
+    I18N_LIMITER.check(&ip.to_string()).await
+}
 
 /// Supported checkout locales ordered by global usage / total speakers (Ethnologue).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -272,6 +285,14 @@ mod tests {
         }
         for bad in ["", "EN", "Fa", "BAL", "de", "fr", "../en", "en.json", "fa/../../etc/passwd", "hi%00"] {
             assert_eq!(Locale::from_code(bad), None, "must reject invalid locale {bad:?}");
+        }
+    }
+
+    #[tokio::test]
+    async fn dedicated_i18n_rate_limiter_allows_normal_traffic() {
+        let ip: IpAddr = "198.51.100.42".parse().expect("valid test ip");
+        for _ in 0..5 {
+            assert!(check_i18n_rate_limit(ip).await.is_ok());
         }
     }
 }
