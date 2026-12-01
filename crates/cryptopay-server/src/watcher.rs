@@ -10,7 +10,7 @@
 
 use std::sync::Arc;
 
-use chrono::{DateTime, Utc};
+use time::OffsetDateTime;
 use cryptopay_chains::{
     ERC20_TRANSFER_TOPIC0, EvmInvoiceTarget, MAX_RPC_RESPONSE_BYTES, canonicalize_ton_hash,
     fetch_and_verify_evm_tx, fetch_and_verify_ton_jetton_tx, read_bounded_json,
@@ -281,7 +281,7 @@ async fn verify_discovered_tx(
         .rpc_pools
         .get(&chain)
         .ok_or(ServerError::Overloaded("missing chain pool"))?;
-    let created_unix = u64::try_from(inv.created_at.timestamp().max(0)).unwrap_or(0);
+    let created_unix = u64::try_from(inv.created_at.unix_timestamp().max(0)).unwrap_or(0);
 
     if chain.is_evm() {
         let recipient = EvmAddress::parse(deposit_addr)?;
@@ -308,8 +308,8 @@ async fn verify_discovered_tx(
                         ton_msg_hash: None,
                         block_number: t.block_number,
                         block_hash: t.block_hash,
-                        block_timestamp: DateTime::from_timestamp(i64::try_from(t.block_timestamp_unix).unwrap_or(0), 0)
-                            .unwrap_or_else(Utc::now),
+                        block_timestamp: OffsetDateTime::from_unix_timestamp(i64::try_from(t.block_timestamp_unix).unwrap_or(0))
+                            .unwrap_or_else(|_| OffsetDateTime::now_utc()),
                         from_address: Some(t.from.to_eip55()),
                         to_address: t.to.to_eip55(),
                         contract_address: t.contract.as_ref().map(EvmAddress::to_eip55),
@@ -338,8 +338,8 @@ async fn verify_discovered_tx(
                 ton_msg_hash: Some(t.ton_msg_hash),
                 block_number: 0,
                 block_hash: String::new(),
-                block_timestamp: DateTime::from_timestamp(i64::try_from(t.block_timestamp_unix).unwrap_or(0), 0)
-                    .unwrap_or_else(Utc::now),
+                block_timestamp: OffsetDateTime::from_unix_timestamp(i64::try_from(t.block_timestamp_unix).unwrap_or(0))
+                    .unwrap_or_else(|_| OffsetDateTime::now_utc()),
                 from_address: Some(t.from.to_non_bounceable_uq()),
                 to_address: t.to.to_non_bounceable_uq(),
                 contract_address: t.jetton_master.as_ref().map(TonAddress::to_non_bounceable_uq),

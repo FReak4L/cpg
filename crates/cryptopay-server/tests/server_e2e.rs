@@ -15,16 +15,17 @@ use axum::extract::State as AxumState;
 use axum::http::HeaderMap;
 use axum::routing::post;
 use axum::{Json, Router};
-use chrono::Utc;
 use cryptopay_chains::{
     ChainCircuitBreaker, ChainRpcPool, ERC20_TRANSFER_TOPIC0, OracleQuote, OracleSnapshot,
     OracleStore, ProviderEndpoint,
 };
 use cryptopay_crypto::{
     Argon2Gate, BridgeHeaders, NonceReplayCache, SplitMasterKek, decrypt_customer_metadata,
-    encrypt_customer_metadata, encrypt_record, generate_opaque_id, generate_totp_secret,
-    sign_bridge_request, sign_wallet_manifest, verify_bridge_request, verify_signed_receipt,
+    encrypt_customer_metadata, encrypt_record, generate_opaque_id, generate_random_secret_hex,
+    generate_totp_secret, sign_bridge_request, sign_wallet_manifest, verify_bridge_request,
+    verify_signed_receipt,
 };
+use time::OffsetDateTime;
 use cryptopay_risk::ThreatBloom;
 use cryptopay_server::guards::{
     GcraRateLimiter, NegativeTxidCache, SseConnectionTracker, TxidSingleflight,
@@ -175,16 +176,20 @@ async fn spawn_webhook_receiver(
             .and_then(|v| v.to_str().ok())
             .and_then(|s| s.parse().ok())
             .unwrap_or(0);
-        let nonce = headers
+        let Some(nonce) = headers
             .get("x-cryptopay-nonce")
             .and_then(|v| v.to_str().ok())
-            .unwrap_or("")
-            .to_owned();
-        let sig = headers
+            .map(str::to_owned)
+        else {
+            return axum::http::StatusCode::UNAUTHORIZED;
+        };
+        let Some(sig) = headers
             .get("x-cryptopay-signature")
             .and_then(|v| v.to_str().ok())
-            .unwrap_or("")
-            .to_owned();
+            .map(str::to_owned)
+        else {
+            return axum::http::StatusCode::UNAUTHORIZED;
+        };
         let hdrs = BridgeHeaders { timestamp_unix: ts, nonce_hex: nonce, signature_hex: sig };
         let mut cache = st.replay.lock().await;
         if verify_bridge_request(
@@ -193,7 +198,7 @@ async fn spawn_webhook_receiver(
             "/hooks/cryptopay",
             &body,
             &hdrs,
-            Utc::now().timestamp(),
+            OffsetDateTime::now_utc().unix_timestamp(),
             &mut cache,
         )
         .is_err()
@@ -201,7 +206,7 @@ async fn spawn_webhook_receiver(
             return axum::http::StatusCode::UNAUTHORIZED;
         }
         drop(cache);
-        if let Ok(val) = serde_json::from_slice::<Value>(&body) {
+        if let Ok(Json(val)) = Json::<Value>::from_bytes(&body) {
             st.delivered.lock().await.push(val);
         }
         axum::http::StatusCode::OK
@@ -259,7 +264,7 @@ ton_addresses = ["{merchant_ton_1}"]
     let rogue_hits = Arc::new(AtomicUsize::new(0));
     let arb_hits = Arc::new(AtomicUsize::new(0));
 
-    let block_ts = Utc::now().timestamp() + 120;
+    let block_ts = OffsetDateTime::now_utc().unix_timestamp() + 120;
     let bsc_url_1 = spawn_mock_evm_rpc("0x38", block_ts, bsc_txs.clone(), honest_hits.clone()).await;
     let bsc_url_2 = spawn_mock_evm_rpc("0x38", block_ts, bsc_txs, honest_hits.clone()).await;
     // Rogue RPC claims BSC Testnet (0x61) — MUST be rejected by eth_chainId while 2 honest nodes still reach 2-of-3 Quorum!
@@ -325,7 +330,7 @@ ton_addresses = ["{merchant_ton_1}"]
         breakers.insert(chain, ChainCircuitBreaker::new(chain, &p.providers, 3, 60));
     }
 
-    let now_u64 = u64::try_from(Utc::now().timestamp().max(0)).unwrap_or(0);
+    let now_u64 = u64::try_from(OffsetDateTime::now_utc().unix_timestamp().max(0)).unwrap_or(0);
     let mut quotes = HashMap::new();
     for (asset, price) in [
         (Asset::Usdt, 1_000_000_u128),
@@ -359,7 +364,8 @@ ton_addresses = ["{merchant_ton_1}"]
         .expect("combine split kek");
     let (sse_tx, _) = broadcast::channel(128);
     let argon2_gate = Argon2Gate::new();
-    let dummy_phc = argon2_gate.hash_password("dummy_timing_guard_e2e").await.expect("dummy phc");
+    let dummy_secret = generate_random_secret_hex().expect("dummy secret");
+    let dummy_phc = argon2_gate.hash_password(&dummy_secret).await.expect("dummy phc");
     let mut risk_config = RiskRuntimeConfig::production_default(Vec::new(), Zeroizing::new(rand_32()), dummy_phc);
     // Phase 3 legacy mock harness tests core ledger/quorum/UI (v54_security_e2e tests strict PoW + live AML + Host lock!)
     risk_config.require_pow_on_links = false;
@@ -421,7 +427,7 @@ async fn signed_bridge_post(
     let body = serde_json::to_vec(payload).expect("serialize");
     let nonce_raw = generate_opaque_id("tst").expect("nonce");
     let nonce_hex = hex::encode(nonce_raw.as_bytes());
-    let hdrs = sign_bridge_request(sk, "POST", path, &body, Utc::now().timestamp(), &nonce_hex);
+    let hdrs = sign_bridge_request(sk, "POST", path, &body, OffsetDateTime::now_utc().unix_timestamp(), &nonce_hex);
     let resp = client
         .post(format!("{base_url}{path}"))
         .header("Content-Type", "application/json")
@@ -443,7 +449,7 @@ async fn signed_bridge_get(
 ) -> reqwest::Response {
     let nonce_raw = generate_opaque_id("tst").expect("nonce");
     let nonce_hex = hex::encode(nonce_raw.as_bytes());
-    let hdrs = sign_bridge_request(sk, "GET", path, &[], Utc::now().timestamp(), &nonce_hex);
+    let hdrs = sign_bridge_request(sk, "GET", path, &[], OffsetDateTime::now_utc().unix_timestamp(), &nonce_hex);
     client
         .get(format!("{base_url}{path}"))
         .header("X-CryptoPay-Timestamp", hdrs.timestamp_unix.to_string())
@@ -907,8 +913,8 @@ async fn test_5_admin_argon2id_totp_2fa_replay_defense_csv_and_link_max_uses() {
     let client = reqwest::Client::new();
 
     // Provision admin user with Argon2id PHC + SplitMasterKek-encrypted TOTP secret
-    let pw = "UltraSecureMerchant#2026!";
-    let phc = h.state.argon2_gate.hash_password(pw).await.expect("argon2 hash");
+    let pw = generate_random_secret_hex().expect("admin pw");
+    let phc = h.state.argon2_gate.hash_password(&pw).await.expect("argon2 hash");
     let totp_secret = generate_totp_secret().expect("totp secret");
     let enc_totp = encrypt_record(&h.state.keys.split_kek, b"admin_totp:owner", &totp_secret).expect("encrypt totp");
     repo::create_admin_user(&pool, "owner", &phc, &enc_totp).await.expect("create admin");
@@ -929,7 +935,7 @@ async fn test_5_admin_argon2id_totp_2fa_replay_defense_csv_and_link_max_uses() {
             atomic_amount: "100".to_owned(),
             tx_hash: "0x00".to_owned(),
             log_index: 0,
-            confirmed_at_unix: Utc::now().timestamp(),
+            confirmed_at_unix: OffsetDateTime::now_utc().unix_timestamp(),
         },
     )
     .expect("receipt");
@@ -952,12 +958,12 @@ async fn test_5_admin_argon2id_totp_2fa_replay_defense_csv_and_link_max_uses() {
         .with_account_name("admin")
         .build()
         .expect("totp builder");
-    let code = totp.generate(u64::try_from(Utc::now().timestamp().max(0)).unwrap_or(0)).to_string();
+    let code = totp.generate(u64::try_from(OffsetDateTime::now_utc().unix_timestamp().max(0)).unwrap_or(0)).to_string();
 
     // Valid login succeeds and sets hardened __Host-cp_admin cookie!
     let r_login = client
         .post(format!("{}/admin/login", h.base_url))
-        .json(&json!({ "username": "owner", "password": pw, "totp_code": code }))
+        .json(&json!({ "username": "owner", "password": pw.as_str(), "totp_code": code }))
         .send()
         .await
         .expect("login");
@@ -975,7 +981,7 @@ async fn test_5_admin_argon2id_totp_2fa_replay_defense_csv_and_link_max_uses() {
     // RFC 6238 §5.2 anti-replay: immediate reuse of the exact same 6-digit TOTP code MUST fail 401!
     let r_replay_totp = client
         .post(format!("{}/admin/login", h.base_url))
-        .json(&json!({ "username": "owner", "password": pw, "totp_code": code }))
+        .json(&json!({ "username": "owner", "password": pw.as_str(), "totp_code": code }))
         .send()
         .await
         .expect("totp replay");

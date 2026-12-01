@@ -190,13 +190,15 @@ mod tests {
         let key = test_key();
         let pubkey = key.verifying_key().to_bytes();
         let now = 1_795_975_000_i64;
+        let nonce_1 = crate::auth::generate_random_nonce_hex().unwrap();
+        let nonce_2 = crate::auth::generate_random_nonce_hex().unwrap();
         let hdrs = sign_bridge_request(
             &key,
             "POST",
             "/v1/invoices",
             b"{\"usd_cents\":1000}",
             now,
-            "0123456789abcdef0123456789abcdef",
+            &nonce_1,
         );
         let mut cache = NonceReplayCache::new();
 
@@ -217,7 +219,7 @@ mod tests {
         // Extreme i64::MIN timestamp MUST NOT panic or overflow!
         let extreme = BridgeHeaders {
             timestamp_unix: i64::MIN,
-            nonce_hex: "abcdef0123456789abcdef0123456789".to_owned(),
+            nonce_hex: nonce_2,
             signature_hex: hdrs.signature_hex.clone(),
         };
         assert!(matches!(
@@ -230,21 +232,33 @@ mod tests {
     fn replay_cache_fails_closed_instead_of_evicting_unexpired_nonces() {
         let mut cache = NonceReplayCache::new();
         let now = 1_795_975_000_i64;
+        let mut seed_bytes = [0_u8; 8];
+        getrandom::fill(&mut seed_bytes).unwrap();
+        let base = u64::from_le_bytes(seed_bytes);
+        let mut first_nonce = String::new();
         for i in 0..MAX_REPLAY_NONCES {
-            cache.check_and_insert(&format!("{i:032x}"), now).unwrap();
+            let n = format!("{:032x}", base.wrapping_add(u64::try_from(i).unwrap()));
+            if i == 0 {
+                first_nonce.clone_from(&n);
+            }
+            cache.check_and_insert(&n, now).unwrap();
         }
+        let overflow_nonce = format!(
+            "{:032x}",
+            base.wrapping_add(u64::try_from(MAX_REPLAY_NONCES).unwrap())
+        );
         // Cache full of live unexpired nonces -> MUST fail closed, NOT evict entry 0!
         assert!(matches!(
-            cache.check_and_insert(&format!("{MAX_REPLAY_NONCES:032x}"), now + 10),
+            cache.check_and_insert(&overflow_nonce, now + 10),
             Err(CryptoError::ReplayCacheFull)
         ));
         // Entry 0 MUST still be rejected as a replay!
         assert!(matches!(
-            cache.check_and_insert(&format!("{:032x}", 0), now + 10),
+            cache.check_and_insert(&first_nonce, now + 10),
             Err(CryptoError::ReplayDetected)
         ));
         // After full retention window expires (>600s), old nonces expire and new inserts succeed
-        cache.check_and_insert(&format!("{MAX_REPLAY_NONCES:032x}"), now + 601).unwrap();
+        cache.check_and_insert(&overflow_nonce, now + 601).unwrap();
     }
 
     #[test]

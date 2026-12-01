@@ -25,23 +25,29 @@ use zeroize::Zeroizing;
 fn vector_01_altcha_blocks_salt_forging_giant_salt_dos_and_cross_scope_replay() {
     let secret = [0x42_u8; 32];
     let now = 1_796_000_000_i64;
-    let ch = issue_altcha_challenge_scoped(&secret, 400, 120, now, Some("lnk_alpha")).unwrap();
+    let mut rnd_a = [0_u8; 8];
+    let mut rnd_b = [0_u8; 8];
+    getrandom::fill(&mut rnd_a).unwrap();
+    getrandom::fill(&mut rnd_b).unwrap();
+    let scope_a = hex::encode(rnd_a);
+    let scope_b = hex::encode(rnd_b);
+    let ch = issue_altcha_challenge_scoped(&secret, 400, 120, now, Some(&scope_a)).unwrap();
     let sol = solve_altcha_challenge(&ch).expect("solvable");
 
     // Valid scope passes
     assert_eq!(
-        verify_altcha_solution_scoped(&secret, &sol, now + 5, Some("lnk_alpha")).unwrap(),
+        verify_altcha_solution_scoped(&secret, &sol, now + 5, Some(&scope_a)).unwrap(),
         ch.challenge
     );
 
     // Cross-scope replay against another payment link or unscoped endpoint MUST FAIL!
-    assert!(verify_altcha_solution_scoped(&secret, &sol, now + 5, Some("lnk_beta")).is_err());
+    assert!(verify_altcha_solution_scoped(&secret, &sol, now + 5, Some(&scope_b)).is_err());
     assert!(verify_altcha_solution_scoped(&secret, &sol, now + 5, None).is_err());
 
     // Forged expires in salt (reusing valid challenge+signature) MUST FAIL HMAC immediately!
     let mut forged = sol.clone();
-    forged.salt = format!("deadbeef?expires={}&scope=lnk_alpha", now + 999_999);
-    assert!(verify_altcha_solution_scoped(&secret, &forged, now + 200, Some("lnk_alpha")).is_err());
+    forged.salt = format!("deadbeef?expires={}&scope={scope_a}", now + 999_999);
+    assert!(verify_altcha_solution_scoped(&secret, &forged, now + 200, Some(&scope_a)).is_err());
 
     // Giant salt CPU-DoS payload (>128 bytes) MUST be rejected before hashing!
     let mut giant = sol;

@@ -4,14 +4,18 @@
 
 **Do not open a public GitHub issue for security vulnerabilities.**
 
-Please report suspected vulnerabilities privately using **GitHub Private Vulnerability Reporting** under the **Security -> Advisories** tab of `FReak4L/cpg`.
+Please report suspected vulnerabilities privately using **GitHub Private Vulnerability Reporting** at [https://github.com/FReak4L/cpg/security/advisories/new](https://github.com/FReak4L/cpg/security/advisories/new) (or via the **Security -> Advisories** tab of [FReak4L/cpg](https://github.com/FReak4L/cpg/security)).
 
 Include in your report:
 - Affected crate, file, or endpoint (e.g. `cryptopay-crypto`, `cryptopay-risk`, `/v1/invoices`, `/pay/{id}`, `/admin`).
 - Reproduction steps or proof-of-concept test vector.
 - Impact assessment (fund loss, signature bypass, replay, SSRF, CSP/XSS bypass, host-lock bypass, DoS).
 
-We aim to acknowledge reports within **48 hours** and issue a coordinated fix & advisory as rapidly as verified.
+### Coordinated Disclosure Policy
+
+- **Acknowledgement:** Within **48 hours** of report receipt.
+- **Triage & Fix:** Critical/high findings are prioritized for an immediate patch, regression test, and signed release.
+- **Public Disclosure:** Coordinated via [GitHub Security Advisories](https://github.com/FReak4L/cpg/security/advisories) once a fix is published.
 
 ---
 

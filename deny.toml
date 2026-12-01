@@ -8,9 +8,7 @@ no-default-features = false
 [advisories]
 version = 2
 yanked = "warn"
-ignore = [
-    { id = "RUSTSEC-2026-0543", reason = "chrono unmaintained notice (non-CVE), transitive via sqlx; tracked for future jiff/time migration" },
-]
+ignore = []
 
 [licenses]
 version = 2

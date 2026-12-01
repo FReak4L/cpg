@@ -38,7 +38,6 @@ base64 = "0.22"
 bip32 = { version = "0.6", default-features = false, features = ["alloc", "secp256k1"] }
 bs58 = { version = "0.5", features = ["check"] }
 chacha20poly1305 = "0.11"
-chrono = { version = "0.4", default-features = false, features = ["clock", "serde", "std"] }
 clap = { version = "4.5", features = ["derive"] }
 ed25519-dalek = { version = "3.0", features = ["zeroize"] }
 futures-util = { version = "0.3", default-features = false, features = ["std"] }
@@ -53,9 +52,10 @@ reqwest = { version = "0.13", default-features = false, features = ["rustls", "j
 serde = { version = "1.0", features = ["derive"] }
 serde_json = "1.0"
 sha2 = "0.11"
-sqlx = { version = "0.9", default-features = false, features = ["runtime-tokio", "tls-rustls-aws-lc-rs", "postgres", "chrono", "uuid", "json"] }
+sqlx = { version = "0.9", default-features = false, features = ["runtime-tokio", "tls-rustls-aws-lc-rs", "postgres", "time", "uuid", "json"] }
 subtle = "2.6"
 thiserror = "2.0"
+time = { version = "0.3", default-features = false, features = ["std", "formatting", "parsing", "serde-well-known"] }
 tiny-keccak = { version = "2.0", features = ["keccak"] }
 tokio = { version = "1.54", features = ["sync", "rt", "rt-multi-thread", "macros", "time", "net", "signal"] }
 toml = "0.8"

@@ -117,7 +117,7 @@ EOF
 Expected output:
 
 ```text
-ADMIN_SEEDED username=ops_admin
+ADMIN_SEEDED status=ok
 TOTP_SECRET_BASE32=<32-char RFC 4648 Base32 secret>
 TOTP_OTPAUTH_URI=otpauth://totp/CryptoPay:ops_admin?secret=...&issuer=CryptoPay&algorithm=SHA1&digits=6&period=30
 ```

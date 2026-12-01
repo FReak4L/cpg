@@ -17,16 +17,16 @@ use arc_swap::ArcSwap;
 use axum::extract::State as AxumState;
 use axum::routing::post;
 use axum::{Json, Router};
-use chrono::Utc;
 use cryptopay_chains::{
     ChainCircuitBreaker, ChainRpcPool, ERC20_TRANSFER_TOPIC0, OracleQuote, OracleSnapshot,
     OracleStore, ProviderEndpoint,
 };
 use cryptopay_crypto::{
     Argon2Gate, NonceReplayCache, SplitMasterKek, derive_evm_child, encrypt_record,
-    generate_opaque_id, generate_totp_secret, sign_bridge_request, sign_wallet_manifest,
-    verify_signed_receipt,
+    generate_opaque_id, generate_random_secret_hex, generate_totp_secret, sign_bridge_request,
+    sign_wallet_manifest, verify_signed_receipt,
 };
+use time::OffsetDateTime;
 use cryptopay_risk::{AltchaChallenge, BLOOM_BYTES, ThreatBloom, solve_altcha_challenge};
 use cryptopay_server::guards::{
     GcraRateLimiter, NegativeTxidCache, SseConnectionTracker, TxidSingleflight,
@@ -104,7 +104,7 @@ async fn spawn_v54_mock_rpc(
             }
             "eth_getBlockByHash" => {
                 let txs_map = st.txs.read().await;
-                let ts = txs_map.values().next().map_or_else(|| Utc::now().timestamp() + 60, |t| t.block_ts_unix);
+                let ts = txs_map.values().next().map_or_else(|| OffsetDateTime::now_utc().unix_timestamp() + 60, |t| t.block_ts_unix);
                 json!({ "number": "0x2625a00", "hash": active_blk_hash, "timestamp": format!("0x{ts:x}") })
             }
             "eth_call" => {
@@ -307,7 +307,7 @@ ton_addresses = ["{ton_air}"]
         breakers.insert(ch, ChainCircuitBreaker::new(ch, &p.providers, 3, 60));
     }
 
-    let now_u64 = u64::try_from(Utc::now().timestamp().max(0)).unwrap_or(0);
+    let now_u64 = u64::try_from(OffsetDateTime::now_utc().unix_timestamp().max(0)).unwrap_or(0);
     let mut quotes = HashMap::new();
     for (asset, price) in [
         (Asset::Usdt, 1_000_000_u128),
@@ -328,7 +328,8 @@ ton_addresses = ["{ton_air}"]
 
     let split_kek = SplitMasterKek::combine(b"share_a_v54_e2e_secret_2026!", b"share_b_v54_e2e_secret_2026!").unwrap();
     let argon2_gate = Argon2Gate::new();
-    let dummy_phc = argon2_gate.hash_password("dummy_timing_oracle_guard_2026").await.unwrap();
+    let dummy_secret = generate_random_secret_hex().unwrap();
+    let dummy_phc = argon2_gate.hash_password(&dummy_secret).await.unwrap();
     let mut risk_config = RiskRuntimeConfig::production_default(allowed_hosts, Zeroizing::new(rand_32()), dummy_phc);
     risk_config.pow_difficulty = 500; // fast deterministic PoW in CI while exercising full SHA-256 + HMAC + replay!
     risk_config.goplus_base_url = None; // offline deterministic mock run (live GoPlus proved in live_risk_proof!)
@@ -366,8 +367,8 @@ ton_addresses = ["{ton_air}"]
     });
 
     // Seed an authenticated admin user & sign in to obtain valid __Host-cp_admin cookie
-    let pw = "V54_Admin_Strong_Pass_2026!";
-    let phc = state.argon2_gate.hash_password(pw).await.unwrap();
+    let pw = generate_random_secret_hex().unwrap();
+    let phc = state.argon2_gate.hash_password(&pw).await.unwrap();
     let totp_raw = generate_totp_secret().unwrap();
     let totp_enc = encrypt_record(&state.keys.split_kek, b"admin_totp:v54admin", &totp_raw).unwrap();
     repo::create_admin_user(&pool, "v54admin", &phc, &totp_enc).await.unwrap();
@@ -387,11 +388,11 @@ ton_addresses = ["{ton_air}"]
         .with_account_name("v54admin")
         .build()
         .unwrap();
-    let code = totp.generate(u64::try_from(Utc::now().timestamp().max(0)).unwrap_or(0)).to_string();
+    let code = totp.generate(u64::try_from(OffsetDateTime::now_utc().unix_timestamp().max(0)).unwrap_or(0)).to_string();
     let client = reqwest::Client::new();
     let lr = client
         .post(format!("{base_url}/admin/login"))
-        .json(&json!({ "username": "v54admin", "password": pw, "totp_code": code }))
+        .json(&json!({ "username": "v54admin", "password": pw.as_str(), "totp_code": code }))
         .send()
         .await
         .unwrap();
@@ -421,7 +422,7 @@ ton_addresses = ["{ton_air}"]
 async fn bridge_post(client: &reqwest::Client, h: &V54Harness, path: &str, payload: &Value) -> reqwest::Response {
     let body = serde_json::to_vec(payload).unwrap();
     let nonce_hex = hex::encode(generate_opaque_id("n").unwrap().as_bytes());
-    let hdrs = sign_bridge_request(&h.bridge_sk, "POST", path, &body, Utc::now().timestamp(), &nonce_hex);
+    let hdrs = sign_bridge_request(&h.bridge_sk, "POST", path, &body, OffsetDateTime::now_utc().unix_timestamp(), &nonce_hex);
     client
         .post(format!("{}{path}", h.base_url))
         .header("Content-Type", "application/json")
@@ -436,7 +437,7 @@ async fn bridge_post(client: &reqwest::Client, h: &V54Harness, path: &str, paylo
 
 async fn bridge_get(client: &reqwest::Client, h: &V54Harness, path: &str) -> reqwest::Response {
     let nonce_hex = hex::encode(generate_opaque_id("g").unwrap().as_bytes());
-    let hdrs = sign_bridge_request(&h.bridge_sk, "GET", path, &[], Utc::now().timestamp(), &nonce_hex);
+    let hdrs = sign_bridge_request(&h.bridge_sk, "GET", path, &[], OffsetDateTime::now_utc().unix_timestamp(), &nonce_hex);
     client
         .get(format!("{}{path}", h.base_url))
         .header("X-CryptoPay-Timestamp", hdrs.timestamp_unix.to_string())
@@ -505,7 +506,7 @@ async fn gate_1_to_3_airlock_hd_zero_contamination_cex_allowlist_and_base_prescr
             to: addr1.clone(),
             contract: Some(BASE_USDC_CONTRACT.to_owned()),
             amount_atomic: exp1,
-            block_ts_unix: Utc::now().timestamp() + 60,
+            block_ts_unix: OffsetDateTime::now_utc().unix_timestamp() + 60,
         },
     );
     let sub1: Value = client
@@ -587,7 +588,7 @@ async fn gate_1_to_3_airlock_hd_zero_contamination_cex_allowlist_and_base_prescr
             to: addr2.clone(),
             contract: Some(BASE_USDC_CONTRACT.to_owned()),
             amount_atomic: exp2,
-            block_ts_unix: Utc::now().timestamp() + 60,
+            block_ts_unix: OffsetDateTime::now_utc().unix_timestamp() + 60,
         },
     );
     let sub2: Value = client
@@ -696,7 +697,7 @@ async fn gate_4_and_5_antiphishing_host_lock_signed_checkout_webhook_block_and_a
     let inv_id = r_inv.json::<Value>().await.unwrap()["id"].as_str().unwrap().to_owned();
     let snap: Value = client.get(format!("{}/v1/checkout/{inv_id}", h.base_url)).send().await.unwrap().json().await.unwrap();
     assert_eq!(snap["order_context_image_url"], json!("https://accsell.ir/images/chatgpt-plus.webp"));
-    let now_u64 = u64::try_from(Utc::now().timestamp().max(0)).unwrap_or(0);
+    let now_u64 = u64::try_from(OffsetDateTime::now_utc().unix_timestamp().max(0)).unwrap_or(0);
     // Live FeeStore proof: quiet Base (0.006 Gwei) -> <$0.01, low congestion, recommended=true!
     h.state.fees.upsert_sample(cryptopay_chains::ChainFeeSample {
         chain: Chain::Base,
@@ -896,7 +897,7 @@ async fn gate_6_to_11_delta_parent_fx_slippage_watchers_reorg_timing_p99_and_web
             to: p_addr.clone(),
             contract: Some(BASE_USDC_CONTRACT.to_owned()),
             amount_atomic: p_exp - 5_000_000,
-            block_ts_unix: Utc::now().timestamp() + 60,
+            block_ts_unix: OffsetDateTime::now_utc().unix_timestamp() + 60,
         },
     );
     let under_res: Value = client
@@ -922,7 +923,7 @@ async fn gate_6_to_11_delta_parent_fx_slippage_watchers_reorg_timing_p99_and_web
             to: p_addr,
             contract: Some(BASE_USDC_CONTRACT.to_owned()),
             amount_atomic: c_exp,
-            block_ts_unix: Utc::now().timestamp() + 60,
+            block_ts_unix: OffsetDateTime::now_utc().unix_timestamp() + 60,
         },
     );
     let child_done: Value = client
@@ -948,11 +949,11 @@ async fn gate_6_to_11_delta_parent_fx_slippage_watchers_reorg_timing_p99_and_web
     let taint_addr = taint_snap["deposit_address"].as_str().unwrap().to_owned();
     let taint_exp: u128 = taint_snap["expected_atomic"].as_str().unwrap().parse().unwrap();
     let tx_taint_clean = format!("0x{}", "c3".repeat(32));
-    h.txs.write().await.insert(tx_taint_clean.clone(), MockTxEntry { from: CLEAN_SENDER.to_owned(), to: taint_addr.clone(), contract: Some(BASE_USDC_CONTRACT.to_owned()), amount_atomic: taint_exp - 2_000_000, block_ts_unix: Utc::now().timestamp() + 60 });
+    h.txs.write().await.insert(tx_taint_clean.clone(), MockTxEntry { from: CLEAN_SENDER.to_owned(), to: taint_addr.clone(), contract: Some(BASE_USDC_CONTRACT.to_owned()), amount_atomic: taint_exp - 2_000_000, block_ts_unix: OffsetDateTime::now_utc().unix_timestamp() + 60 });
     let taint_under: Value = client.post(format!("{}/v1/checkout/{taint_parent_id}/txid", h.base_url)).json(&json!({ "tx_hash": tx_taint_clean })).send().await.unwrap().json().await.unwrap();
     let taint_child_id = taint_under["delta_topup_invoice_id"].as_str().unwrap().to_owned();
     let tx_taint_dirty = format!("0x{}", "c4".repeat(32));
-    h.txs.write().await.insert(tx_taint_dirty.clone(), MockTxEntry { from: SANCTIONED_SENDER.to_owned(), to: taint_addr, contract: Some(BASE_USDC_CONTRACT.to_owned()), amount_atomic: 2_000_000, block_ts_unix: Utc::now().timestamp() + 60 });
+    h.txs.write().await.insert(tx_taint_dirty.clone(), MockTxEntry { from: SANCTIONED_SENDER.to_owned(), to: taint_addr, contract: Some(BASE_USDC_CONTRACT.to_owned()), amount_atomic: 2_000_000, block_ts_unix: OffsetDateTime::now_utc().unix_timestamp() + 60 });
     let taint_child_res: Value = client.post(format!("{}/v1/checkout/{taint_child_id}/txid", h.base_url)).json(&json!({ "tx_hash": tx_taint_dirty })).send().await.unwrap().json().await.unwrap();
     assert_eq!(taint_child_res["status"], json!("quarantined_aml_hold"));
     let taint_parent_after = repo::get_invoice_by_id(&pool, &taint_parent_id).await.unwrap().unwrap();
@@ -971,7 +972,7 @@ async fn gate_6_to_11_delta_parent_fx_slippage_watchers_reorg_timing_p99_and_web
         .execute(&pool)
         .await
         .unwrap();
-    let now_u64 = u64::try_from(Utc::now().timestamp().max(0)).unwrap_or(0);
+    let now_u64 = u64::try_from(OffsetDateTime::now_utc().unix_timestamp().max(0)).unwrap_or(0);
     let mut dropped = h.state.oracle.snapshot().quotes.clone();
     dropped.insert(Asset::Eth, OracleQuote { asset: Asset::Eth, price_usd_micros: 3_230_000_000, updated_at_unix: now_u64, source: "drop".to_owned() });
     h.state.oracle.update(OracleSnapshot { quotes: dropped, refreshed_at_unix: now_u64 });
@@ -984,7 +985,7 @@ async fn gate_6_to_11_delta_parent_fx_slippage_watchers_reorg_timing_p99_and_web
             to: eth_addr,
             contract: None,
             amount_atomic: eth_exp,
-            block_ts_unix: Utc::now().timestamp() + 60,
+            block_ts_unix: OffsetDateTime::now_utc().unix_timestamp() + 60,
         },
     );
     let late_eth: Value = client
@@ -1012,7 +1013,7 @@ async fn gate_6_to_11_delta_parent_fx_slippage_watchers_reorg_timing_p99_and_web
             to: big_addr,
             contract: Some(BASE_USDC_CONTRACT.to_owned()),
             amount_atomic: big_exp,
-            block_ts_unix: Utc::now().timestamp() + 60,
+            block_ts_unix: OffsetDateTime::now_utc().unix_timestamp() + 60,
         },
     );
     // Demand poller discovers & settles the $600 Base USDC tx automatically!
