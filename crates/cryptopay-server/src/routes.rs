@@ -199,12 +199,18 @@ async fn serve_webui_font() -> Response {
         .into_response()
 }
 
-async fn serve_i18n_bundle(Path(lang): Path<String>) -> Result<Response, ServerError> {
+async fn serve_i18n_bundle(
+    State(state): State<Arc<AppState>>,
+    ClientIp(ip): ClientIp,
+    Path(lang): Path<String>,
+) -> Result<Response, ServerError> {
+    state.public_limiter.check(&format!("i18n:{ip}")).await?;
     let locale = crate::i18n::Locale::from_code(&lang).ok_or(ServerError::NotFound)?;
     Ok((
         [
             (header::CONTENT_TYPE, "application/json; charset=utf-8"),
             (header::CACHE_CONTROL, "public, max-age=86400, immutable"),
+            (header::VARY, "Accept-Encoding"),
         ],
         locale.minified_json(),
     )
