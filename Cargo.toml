@@ -8,6 +8,7 @@ members = [
     "crates/cryptopay-server",
     "crates/cryptopay-offline-keygen",
 ]
+exclude = ["fuzz"]
 
 [workspace.package]
 version = "0.1.2"

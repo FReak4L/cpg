@@ -179,47 +179,124 @@ mod precompressed {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum WireEncoding {
+pub enum WireEncoding {
     Brotli,
     Gzip,
     Identity,
 }
 
-/// Parses RFC 9110 `Accept-Encoding`, preferring `br` over `gzip` over `identity` while honoring `q=0`.
-fn negotiate_encoding(headers: &HeaderMap) -> WireEncoding {
-    let mut allow_br = false;
-    let mut allow_gz = false;
-    for raw in headers.get_all(header::ACCEPT_ENCODING).iter().filter_map(|v| v.to_str().ok()) {
+/// Parses an RFC 9110 §12.4.2 quality value (`0`..=`1` with up to 3 decimal digits) into `0..=1000`
+/// without floating-point arithmetic.
+fn parse_qvalue(raw: &str) -> Option<u16> {
+    let s = raw.trim();
+    if s == "1" {
+        return Some(1000);
+    }
+    if let Some(frac) = s.strip_prefix("1.") {
+        return (frac.len() <= 3 && frac.bytes().all(|b| b == b'0')).then_some(1000);
+    }
+    if s == "0" {
+        return Some(0);
+    }
+    if let Some(frac) = s.strip_prefix("0.") {
+        if frac.len() > 3 || !frac.bytes().all(|b| b.is_ascii_digit()) {
+            return None;
+        }
+        let mut q = 0u16;
+        let mut mult = 100u16;
+        for b in frac.bytes() {
+            q += u16::from(b - b'0') * mult;
+            mult /= 10;
+        }
+        return Some(q);
+    }
+    None
+}
+
+fn record_q(slot: &mut Option<u16>, q: u16) {
+    *slot = Some(match *slot {
+        None => q,
+        Some(0) => 0,
+        Some(_) if q == 0 => 0,
+        Some(prev) => prev.max(q),
+    });
+}
+
+/// Negotiates RFC 9110 §12.5.3 `Accept-Encoding` values without floating-point math.
+///
+/// Honors explicit `q` weights, `*` wildcards, `x-gzip`, and `identity;q=0` / `*;q=0` exclusions.
+/// Returns `None` when the client excludes every available representation (`406 Not Acceptable`).
+pub fn negotiate_encoding_values<'a, I>(values: I) -> Option<WireEncoding>
+where
+    I: IntoIterator<Item = &'a str>,
+{
+    let mut q_br: Option<u16> = None;
+    let mut q_gz: Option<u16> = None;
+    let mut q_id: Option<u16> = None;
+    let mut q_star: Option<u16> = None;
+
+    for raw in values {
         for part in raw.split(',') {
             let mut segs = part.split(';');
             let coding = segs.next().unwrap_or("").trim().to_ascii_lowercase();
-            let mut rejected = false;
+            if coding.is_empty() {
+                continue;
+            }
+            let mut quality = Some(1000u16);
             for param in segs {
                 if let Some((k, v)) = param.split_once('=')
                     && k.trim().eq_ignore_ascii_case("q")
                 {
-                    let val = v.trim();
-                    if !val.is_empty() && val.chars().all(|c| matches!(c, '0' | '.')) {
-                        rejected = true;
-                    }
+                    quality = parse_qvalue(v);
                 }
             }
-            if !rejected {
-                if coding == "br" {
-                    allow_br = true;
-                } else if coding == "gzip" {
-                    allow_gz = true;
-                }
+            let Some(q) = quality else {
+                continue;
+            };
+            match coding.as_str() {
+                "br" => record_q(&mut q_br, q),
+                "gzip" | "x-gzip" => record_q(&mut q_gz, q),
+                "identity" => record_q(&mut q_id, q),
+                "*" => record_q(&mut q_star, q),
+                _ => {}
             }
         }
     }
-    if allow_br {
-        WireEncoding::Brotli
-    } else if allow_gz {
-        WireEncoding::Gzip
-    } else {
-        WireEncoding::Identity
-    }
+
+    let eff_br = q_br.or(q_star).unwrap_or(0);
+    let eff_gz = q_gz.or(q_star).unwrap_or(0);
+    let eff_id = q_id.or(q_star).unwrap_or(0);
+    let id_allowed = q_id.or(q_star).is_none_or(|q| q > 0);
+
+    let best = [
+        (eff_br, 3u8, WireEncoding::Brotli),
+        (eff_gz, 2u8, WireEncoding::Gzip),
+        (eff_id, 1u8, WireEncoding::Identity),
+    ]
+    .into_iter()
+    .filter(|(q, _, _)| *q > 0)
+    .max_by_key(|(q, prio, _)| (*q, *prio))
+    .map(|(_, _, enc)| enc);
+
+    best.or_else(|| id_allowed.then_some(WireEncoding::Identity))
+}
+
+/// Parses RFC 9110 `Accept-Encoding` request headers, preferring highest quality then `br` > `gzip` > `identity`.
+pub fn negotiate_encoding(headers: &HeaderMap) -> Option<WireEncoding> {
+    negotiate_encoding_values(
+        headers
+            .get_all(header::ACCEPT_ENCODING)
+            .iter()
+            .filter_map(|v| v.to_str().ok()),
+    )
+}
+
+fn not_acceptable_response() -> Response {
+    (
+        StatusCode::NOT_ACCEPTABLE,
+        [(header::VARY, "Accept-Encoding")],
+    )
+        .into_response()
 }
 
 fn html_with_cached_csp(
@@ -229,7 +306,10 @@ fn html_with_cached_csp(
     gz: &'static [u8],
     csp: &'static std::sync::LazyLock<Option<HeaderValue>>,
 ) -> Response {
-    let (body, encoding): (&'static [u8], Option<&'static str>) = match negotiate_encoding(headers) {
+    let Some(chosen) = negotiate_encoding(headers) else {
+        return not_acceptable_response();
+    };
+    let (body, encoding): (&'static [u8], Option<&'static str>) = match chosen {
         WireEncoding::Brotli => (br, Some("br")),
         WireEncoding::Gzip => (gz, Some("gzip")),
         WireEncoding::Identity => (raw.as_bytes(), None),
@@ -280,7 +360,10 @@ async fn serve_i18n_bundle(
     crate::i18n::check_i18n_rate_limit(ip).await?;
     let locale = crate::i18n::Locale::from_code(&lang).ok_or(ServerError::NotFound)?;
     let code = locale.meta().code;
-    let (body, encoding): (&'static [u8], Option<&'static str>) = match negotiate_encoding(&headers) {
+    let Some(chosen) = negotiate_encoding(&headers) else {
+        return Ok(not_acceptable_response());
+    };
+    let (body, encoding): (&'static [u8], Option<&'static str>) = match chosen {
         WireEncoding::Brotli => (
             precompressed::locale_br(code).unwrap_or_else(|| locale.minified_json().as_bytes()),
             precompressed::locale_br(code).map(|_| "br"),
@@ -2154,15 +2237,50 @@ mod webui_csp_tests {
             assert!(br.len() <= gz.len(), "locale {code} br larger than gz");
         }
 
-        // Verify RFC 9110 Accept-Encoding negotiation including q=0 rejection
+        // Verify full RFC 9110 §12.5.3 Accept-Encoding negotiation (*, q-weights, identity;q=0, 406)
         let mut h = HeaderMap::new();
-        assert_eq!(negotiate_encoding(&h), WireEncoding::Identity);
+        assert_eq!(negotiate_encoding(&h), Some(WireEncoding::Identity));
         h.insert(header::ACCEPT_ENCODING, HeaderValue::from_static("gzip, deflate, br"));
-        assert_eq!(negotiate_encoding(&h), WireEncoding::Brotli);
+        assert_eq!(negotiate_encoding(&h), Some(WireEncoding::Brotli));
         h.insert(header::ACCEPT_ENCODING, HeaderValue::from_static("br;q=0, gzip;q=1"));
-        assert_eq!(negotiate_encoding(&h), WireEncoding::Gzip);
+        assert_eq!(negotiate_encoding(&h), Some(WireEncoding::Gzip));
+        h.insert(header::ACCEPT_ENCODING, HeaderValue::from_static("br;q=0.5, gzip;q=0.9"));
+        assert_eq!(negotiate_encoding(&h), Some(WireEncoding::Gzip));
+        h.insert(header::ACCEPT_ENCODING, HeaderValue::from_static("x-gzip;q=0.8"));
+        assert_eq!(negotiate_encoding(&h), Some(WireEncoding::Gzip));
         h.insert(header::ACCEPT_ENCODING, HeaderValue::from_static("br;q=0.0, gzip;q=0"));
-        assert_eq!(negotiate_encoding(&h), WireEncoding::Identity);
+        assert_eq!(negotiate_encoding(&h), Some(WireEncoding::Identity));
+        h.insert(header::ACCEPT_ENCODING, HeaderValue::from_static("*"));
+        assert_eq!(negotiate_encoding(&h), Some(WireEncoding::Brotli));
+        h.insert(header::ACCEPT_ENCODING, HeaderValue::from_static("*;q=1, identity;q=0"));
+        assert_eq!(negotiate_encoding(&h), Some(WireEncoding::Brotli));
+        h.insert(header::ACCEPT_ENCODING, HeaderValue::from_static("br;q=0, *"));
+        assert_eq!(negotiate_encoding(&h), Some(WireEncoding::Gzip));
+        h.insert(header::ACCEPT_ENCODING, HeaderValue::from_static("br;q=0, gzip;q=0, *"));
+        assert_eq!(negotiate_encoding(&h), Some(WireEncoding::Identity));
+        h.insert(header::ACCEPT_ENCODING, HeaderValue::from_static("gzip;q=0.5, identity;q=0.9"));
+        assert_eq!(negotiate_encoding(&h), Some(WireEncoding::Identity));
+        h.insert(header::ACCEPT_ENCODING, HeaderValue::from_static("identity;q=0"));
+        assert_eq!(negotiate_encoding(&h), None);
+        h.insert(header::ACCEPT_ENCODING, HeaderValue::from_static("br;q=0, gzip;q=0, identity;q=0"));
+        assert_eq!(negotiate_encoding(&h), None);
+        h.insert(header::ACCEPT_ENCODING, HeaderValue::from_static("deflate, *;q=0"));
+        assert_eq!(negotiate_encoding(&h), None);
+        h.insert(header::ACCEPT_ENCODING, HeaderValue::from_static("deflate"));
+        assert_eq!(negotiate_encoding(&h), Some(WireEncoding::Identity));
+
+        // Verify 406 Not Acceptable response when client excludes all available representations
+        let mut na = HeaderMap::new();
+        na.insert(header::ACCEPT_ENCODING, HeaderValue::from_static("identity;q=0"));
+        let na_resp = html_with_cached_csp(
+            &na,
+            CHECKOUT_HTML,
+            precompressed::CHECKOUT_HTML_BR,
+            precompressed::CHECKOUT_HTML_GZ,
+            &CHECKOUT_CSP,
+        );
+        assert_eq!(na_resp.status(), StatusCode::NOT_ACCEPTABLE);
+        assert_eq!(na_resp.headers().get(header::VARY).and_then(|v| v.to_str().ok()), Some("Accept-Encoding"));
 
         // Verify cached SHA-256 CSP + Content-Encoding + Vary headers stay intact
         let mut bh = HeaderMap::new();

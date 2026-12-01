@@ -1,0 +1,39 @@
+[package]
+name = "cryptopay-fuzz"
+version = "0.0.0"
+edition = "2024"
+publish = false
+
+[package.metadata]
+cargo-fuzz = true
+
+[dependencies]
+libfuzzer-sys = "0.4"
+cryptopay-crypto = { path = "../crates/cryptopay-crypto" }
+cryptopay-risk = { path = "../crates/cryptopay-risk" }
+cryptopay-server = { path = "../crates/cryptopay-server" }
+cryptopay-types = { path = "../crates/cryptopay-types" }
+
+[workspace]
+members = ["."]
+
+[[bin]]
+name = "accept_encoding"
+path = "fuzz_targets/accept_encoding.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "i18n_locale"
+path = "fuzz_targets/i18n_locale.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "chain_and_risk_parsers"
+path = "fuzz_targets/chain_and_risk_parsers.rs"
+test = false
+doc = false
+bench = false
