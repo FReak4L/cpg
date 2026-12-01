@@ -806,11 +806,67 @@ pub async fn list_active_watch_invoices(pool: &PgPool) -> Result<Vec<InvoiceRow>
          WHERE deposit_address IS NOT NULL AND chain IS NOT NULL AND asset IS NOT NULL \
            AND (status IN ('awaiting_payment','detected_unconfirmed','confirming','underpaid') \
                 OR (status = 'expired' AND late_grace_until > NOW())) \
-         ORDER BY created_at DESC LIMIT 100",
+         ORDER BY created_at DESC LIMIT 1000",
     )
     .fetch_all(pool)
     .await?;
     Ok(rows.iter().map(map_invoice_row).collect())
+}
+
+/// Persisted per-address blockchain scan cursor (`chain_scan_cursors`).
+#[derive(Debug, Clone, Copy, Default)]
+pub struct ChainScanCursor {
+    pub last_block: u64,
+    pub last_ton_lt: i64,
+    pub last_tron_ts_ms: i64,
+}
+
+/// Reads the persisted scan cursor for `(chain, deposit_address)`.
+pub async fn get_chain_scan_cursor(
+    pool: &PgPool,
+    chain: Chain,
+    deposit_address: &str,
+) -> Result<Option<ChainScanCursor>, ServerError> {
+    let row = sqlx::query(
+        "SELECT last_block, last_ton_lt, last_tron_ts_ms \
+         FROM chain_scan_cursors WHERE chain = $1 AND deposit_address = $2",
+    )
+    .bind(chain.as_str())
+    .bind(deposit_address)
+    .fetch_optional(pool)
+    .await?;
+    Ok(row.map(|r| ChainScanCursor {
+        last_block: u64::try_from(r.get::<i64, _>("last_block").max(0)).unwrap_or(0),
+        last_ton_lt: r.get::<i64, _>("last_ton_lt").max(0),
+        last_tron_ts_ms: r.get::<i64, _>("last_tron_ts_ms").max(0),
+    }))
+}
+
+/// Monotonically advances the persisted scan cursor for `(chain, deposit_address)`.
+pub async fn advance_chain_scan_cursor(
+    pool: &PgPool,
+    chain: Chain,
+    deposit_address: &str,
+    cursor: ChainScanCursor,
+) -> Result<(), ServerError> {
+    let blk = i64::try_from(cursor.last_block).unwrap_or(i64::MAX);
+    sqlx::query(
+        "INSERT INTO chain_scan_cursors (chain, deposit_address, last_block, last_ton_lt, last_tron_ts_ms, updated_at) \
+         VALUES ($1, $2, $3, $4, $5, NOW()) \
+         ON CONFLICT (chain, deposit_address) DO UPDATE SET \
+             last_block = GREATEST(chain_scan_cursors.last_block, EXCLUDED.last_block), \
+             last_ton_lt = GREATEST(chain_scan_cursors.last_ton_lt, EXCLUDED.last_ton_lt), \
+             last_tron_ts_ms = GREATEST(chain_scan_cursors.last_tron_ts_ms, EXCLUDED.last_tron_ts_ms), \
+             updated_at = NOW()",
+    )
+    .bind(chain.as_str())
+    .bind(deposit_address)
+    .bind(blk)
+    .bind(cursor.last_ton_lt.max(0))
+    .bind(cursor.last_tron_ts_ms.max(0))
+    .execute(pool)
+    .await?;
+    Ok(())
 }
 
 /// Pure integer volatile-asset late-payment FX slippage check (`> 2%` adverse price drop!).

@@ -95,6 +95,7 @@
     "ema": "Guardado; se envía al confirmar",
     "ems": "Recibo firmado enviado ✓",
     "eme": "Correo inválido o límite alcanzado",
-    "tc3": "No seguro · Verificar"
+    "tc3": "No seguro · Verificar",
+    "cx": "Cancelar"
   }
 }

@@ -95,6 +95,7 @@
     "ema": "Saved; sends once confirmed",
     "ems": "Signed receipt sent ✓",
     "eme": "Invalid email or rate limit",
-    "tc3": "Unsafe · Verify"
+    "tc3": "Unsafe · Verify",
+    "cx": "Cancel"
   }
 }

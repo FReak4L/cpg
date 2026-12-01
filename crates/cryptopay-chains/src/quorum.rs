@@ -64,38 +64,43 @@ pub fn default_mainnet_pools() -> HashMap<Chain, ChainRpcPool> {
         (
             Chain::Ethereum,
             &[
-                ("drpc", "https://eth.drpc.org"),
                 ("publicnode", "https://ethereum-rpc.publicnode.com"),
+                ("onerpc", "https://1rpc.io/eth"),
+                ("drpc", "https://eth.drpc.org"),
             ],
         ),
         (
             Chain::Arbitrum,
             &[
-                ("drpc", "https://arbitrum.drpc.org"),
                 ("arb_official", "https://arb1.arbitrum.io/rpc"),
+                ("onerpc", "https://1rpc.io/arb"),
                 ("publicnode", "https://arbitrum-one-rpc.publicnode.com"),
+                ("drpc", "https://arbitrum.drpc.org"),
             ],
         ),
         (
             Chain::Base,
             &[
-                ("drpc", "https://base.drpc.org"),
-                ("base_official", "https://mainnet.base.org"),
                 ("publicnode", "https://base-rpc.publicnode.com"),
+                ("onerpc", "https://1rpc.io/base"),
+                ("base_official", "https://mainnet.base.org"),
+                ("drpc", "https://base.drpc.org"),
             ],
         ),
         (
             Chain::Bsc,
             &[
                 ("publicnode", "https://bsc-rpc.publicnode.com"),
+                ("binance_defibit", "https://bsc-dataseed1.defibit.io"),
                 ("binance_dataseed", "https://bsc-dataseed.binance.org"),
             ],
         ),
         (
             Chain::Polygon,
             &[
-                ("drpc", "https://polygon.drpc.org"),
                 ("publicnode", "https://polygon-bor-rpc.publicnode.com"),
+                ("quiknode", "https://rpc-mainnet.matic.quiknode.pro"),
+                ("drpc", "https://polygon.drpc.org"),
             ],
         ),
         (

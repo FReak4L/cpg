@@ -507,10 +507,10 @@ async fn test_2_post_v1_invoices_p99_under_15ms_idempotency_and_replay_guard() {
     let h = setup_harness(pool, HashMap::new(), HashMap::new()).await;
     let client = reqwest::Client::new();
 
-    // 1. Prove automatic Cold-Address Slot Overflow: 20 active $10.00 slots fill MERCHANT_EVM_1,
-    //    and invoice #21 cleanly overflows to MERCHANT_EVM_2 with ZERO errors!
+    // 1. Prove v0.1.4 sub-cent micro-slot packing: 25 concurrent $10.00 slots fit cleanly on the
+    //    primary address with 25 strictly unique micro-slot amounts (`10.0001..=10.0025`, max +$0.0025)!
     let mut saw_evm_1 = 0_usize;
-    let mut saw_evm_2 = 0_usize;
+    let mut distinct_displays = std::collections::HashSet::new();
     for i in 0..25_u32 {
         let body = json!({
             "external_order_id": format!("ovf_{i}_{}", generate_opaque_id("w").unwrap()),
@@ -522,14 +522,13 @@ async fn test_2_post_v1_invoices_p99_under_15ms_idempotency_and_replay_guard() {
         assert_eq!(r.status(), reqwest::StatusCode::CREATED);
         let inv_id = r.json::<Value>().await.unwrap()["id"].as_str().unwrap().to_owned();
         let snap: Value = client.get(format!("{}/v1/checkout/{inv_id}", h.base_url)).send().await.unwrap().json().await.unwrap();
-        match snap["deposit_address"].as_str() {
-            Some(a) if a == MERCHANT_EVM_1 => saw_evm_1 += 1,
-            Some(a) if a == MERCHANT_EVM_2 => saw_evm_2 += 1,
-            other => panic!("unexpected deposit address: {other:?}"),
-        }
+        assert_eq!(snap["deposit_address"].as_str(), Some(MERCHANT_EVM_1));
+        saw_evm_1 += 1;
+        let disp = snap["display_amount"].as_str().expect("display_amount").to_owned();
+        assert!(distinct_displays.insert(disp), "every micro-slot display_amount must be unique");
     }
-    assert_eq!(saw_evm_1, 20, "first 20 $10.00 slots fill primary cold address");
-    assert_eq!(saw_evm_2, 5, "invoices 21..=25 must auto-overflow cleanly to secondary cold address");
+    assert_eq!(saw_evm_1, 25, "all 25 $10.00 micro-slots fit comfortably on primary address (cap 999)");
+    assert_eq!(distinct_displays.len(), 25);
 
     // 2. Measure 100 live Ed25519-signed POST /v1/invoices requests (true P99 = sorted[98] < 15ms gate!)
     let mut latencies_us: Vec<u128> = Vec::with_capacity(100);
@@ -596,11 +595,11 @@ async fn test_3_full_quorum_settlement_sse_e2e_metadata_ledger_paseto_webhook_an
     let wrong_chain_hash = format!("0x{}", "bb".repeat(32));
     let missing_hash = format!("0x{}", "cc".repeat(32));
 
-    // Pre-register a BSC USDT transfer matching $25.01 slot (`25.01 * 10^18` wei) to MERCHANT_EVM_1
+    // Pre-register a BSC USDT transfer matching $25.0001 micro-slot (`25.0001 * 10^18` wei) to MERCHANT_EVM_1
     let mut bsc_txs = HashMap::new();
-    bsc_txs.insert(honest_tx_hash.clone(), (MERCHANT_EVM_1.to_owned(), 25_010_000_000_000_000_000_u128));
+    bsc_txs.insert(honest_tx_hash.clone(), (MERCHANT_EVM_1.to_owned(), 25_000_100_000_000_000_000_u128));
     let mut arb_txs = HashMap::new();
-    arb_txs.insert(wrong_chain_hash.clone(), (MERCHANT_EVM_1.to_owned(), 25_010_000_u128));
+    arb_txs.insert(wrong_chain_hash.clone(), (MERCHANT_EVM_1.to_owned(), 25_000_100_u128));
 
     let h = setup_harness(pool.clone(), bsc_txs, arb_txs).await;
     let client = reqwest::Client::new();
@@ -640,7 +639,7 @@ async fn test_3_full_quorum_settlement_sse_e2e_metadata_ledger_paseto_webhook_an
     assert!(sse_text.contains(&inv_id), "initial SSE chunk missing invoice id: {sse_text}");
     drop(sse_resp);
 
-    // 3. Test rail switching cap (initial select = 0 switches; then 5 switches OK; same rail = no burn; 6th switch REJECTED!)
+    // 3. Test rail switching cap (initial select = 0 switches; then 15 switches OK; same rail = no burn; 16th switch REJECTED!)
     let rails_seq = [
         ("bsc", "USDT"),      // initial selection from `created` -> rail_switch_count = 0
         ("bsc", "USDT"),      // same rail again -> STILL 0!
@@ -648,7 +647,17 @@ async fn test_3_full_quorum_settlement_sse_e2e_metadata_ledger_paseto_webhook_an
         ("base", "USDC"),     // switch 2
         ("polygon", "USDC"),  // switch 3
         ("tron", "USDT"),     // switch 4
-        ("bsc", "USDT"),      // switch 5 (lands on BSC USDT!)
+        ("bsc", "USDT"),      // switch 5
+        ("arbitrum", "USDT"), // switch 6
+        ("base", "USDC"),     // switch 7
+        ("polygon", "USDC"),  // switch 8
+        ("tron", "USDT"),     // switch 9
+        ("bsc", "USDT"),      // switch 10
+        ("arbitrum", "USDT"), // switch 11
+        ("base", "USDC"),     // switch 12
+        ("polygon", "USDC"),  // switch 13
+        ("tron", "USDT"),     // switch 14
+        ("bsc", "USDT"),      // switch 15 (lands on BSC USDT!)
     ];
     let mut last_snap = Value::Null;
     for (chain, asset) in rails_seq {
@@ -662,18 +671,21 @@ async fn test_3_full_quorum_settlement_sse_e2e_metadata_ledger_paseto_webhook_an
         last_snap = r.json().await.expect("snap");
     }
     assert_eq!(last_snap["deposit_address"], json!(MERCHANT_EVM_1));
-    assert_eq!(last_snap["display_amount"], json!("25.01"));
+    assert_eq!(last_snap["display_amount"], json!("25.0001"));
     assert_eq!(last_snap["token_contract_tail_6"], json!("197955"));
     assert!(last_snap["qr_svg"].as_str().unwrap_or("").contains("<svg"));
-    assert!(last_snap["wallet_deep_link"].as_str().unwrap_or("").starts_with("ethereum:"));
+    assert!(
+        last_snap["wallet_deep_link"].is_null(),
+        "non-Mainnet EVM ERC-20 must NOT emit unsafe ethereum: deep link (prevents Trust Wallet wrong-network bug)"
+    );
 
-    // 6th switch MUST be rejected (max 5 switches)!
+    // 16th switch MUST be rejected (max 15 switches)!
     let r_over = client
         .post(format!("{}/v1/checkout/{inv_id}/select-rail", h.base_url))
         .json(&json!({ "chain": "arbitrum", "asset": "USDC" }))
         .send()
         .await
-        .expect("6th switch");
+        .expect("16th switch");
     assert_eq!(r_over.status(), reqwest::StatusCode::BAD_REQUEST);
 
     // 4. Customer uploads E2E-encrypted metadata (opaque to server & PG16; only Merchant offline key decrypts!)
@@ -830,8 +842,8 @@ async fn test_4_cex_underpayment_delta_topup_and_late_payment_grace_recovery() {
     let mut bsc_txs = HashMap::new();
     // $30.01 slot gets $28.00 (CEX deducted ~$2 fee!) -> underpaid + Delta Top-Up sub-slot!
     bsc_txs.insert(underpay_tx.clone(), (MERCHANT_EVM_1.to_owned(), 28_000_000_000_000_000_000_u128));
-    // $40.01 expired invoice receives full $40.01 inside 24h late grace window -> recovers to confirmed!
-    bsc_txs.insert(late_tx.clone(), (MERCHANT_EVM_1.to_owned(), 40_010_000_000_000_000_000_u128));
+    // $40.0001 expired invoice receives full $40.0001 inside 24h late grace window -> recovers to confirmed!
+    bsc_txs.insert(late_tx.clone(), (MERCHANT_EVM_1.to_owned(), 40_000_100_000_000_000_000_u128));
 
     let h = setup_harness(pool.clone(), bsc_txs, HashMap::new()).await;
     let client = reqwest::Client::new();
@@ -1057,4 +1069,202 @@ async fn test_5_admin_argon2id_totp_2fa_replay_defense_csv_and_link_max_uses() {
         csv_body.contains("\"'=HYPERLINK("),
         "CSV formula injection MUST be neutralized with leading single quote: {csv_body}"
     );
+}
+
+#[tokio::test]
+#[ignore = "requires live PostgreSQL 16 DATABASE_URL"]
+async fn test_6_v014_100_concurrent_payers_anti_frontrun_audit_chain_and_renew_cap() {
+    let pool = connect_test_pool().await;
+    // Pre-register Victim B's exact `$5.0002` BSC USDT transfer (`5.0002 * 10^18` wei)
+    let victim_tx_hash = format!("0x{}", "d4".repeat(32));
+    let mut bsc_txs = HashMap::new();
+    bsc_txs.insert(victim_tx_hash.clone(), (MERCHANT_EVM_1.to_owned(), 5_000_200_000_000_000_000_u128));
+
+    let h = setup_harness(pool.clone(), bsc_txs, HashMap::new()).await;
+    let client = reqwest::Client::new();
+
+    // 1. 100 concurrent $1.00 BSC USDT payers on 1 shared address -> 100 unique micro-slots (`1.0001..=1.0100`)!
+    let mut tasks = Vec::with_capacity(100);
+    for idx in 0..100_usize {
+        let cli = client.clone();
+        let base_url = h.base_url.clone();
+        let sk = h.bridge_sk.clone();
+        tasks.push(tokio::spawn(async move {
+            let ext = format!("conc100_{idx}_{}", generate_opaque_id("x").unwrap());
+            let (resp, _) = signed_bridge_post(
+                &cli,
+                &base_url,
+                "/v1/invoices",
+                &sk,
+                &json!({
+                    "external_order_id": ext,
+                    "usd_cents": 100,
+                    "chain": "bsc",
+                    "asset": "USDT"
+                }),
+            )
+            .await;
+            assert_eq!(resp.status(), reqwest::StatusCode::CREATED, "concurrent payer #{idx} failed");
+            let body: Value = resp.json().await.expect("invoice json");
+            body["id"].as_str().expect("id").to_owned()
+        }));
+    }
+
+    let mut inv_ids = Vec::with_capacity(100);
+    for t in tasks {
+        inv_ids.push(t.await.expect("join concurrent payer"));
+    }
+    let rows: Vec<(String, String, i64)> = sqlx::query_as(
+        "SELECT id, expected_atomic::text, tolerance_cents FROM invoices WHERE id = ANY($1)",
+    )
+    .bind(&inv_ids)
+    .fetch_all(&pool)
+    .await
+    .expect("load 100 invoices");
+    assert_eq!(rows.len(), 100);
+    let mut unique_amounts = std::collections::HashSet::new();
+    for (_, exp_s, tol_c) in &rows {
+        assert_eq!(*tol_c, 0, "shared pool micro-slots MUST store tolerance_cents = 0");
+        let amt = exp_s.parse::<u128>().expect("u128");
+        assert!(
+            (1_000_100_000_000_000_000_u128..=1_010_000_000_000_000_000_u128).contains(&amt),
+            "micro-slot {amt} outside 1.0001..=1.0100"
+        );
+        assert!(unique_amounts.insert(amt), "duplicate micro-slot detected: {amt}");
+    }
+    assert_eq!(unique_amounts.len(), 100);
+
+    // 2. Concurrent `audit_log` hash-chain MUST be strictly linear with ZERO forked `prev_hash_hex`!
+    let audit_rows: Vec<(i64, String, String)> = sqlx::query_as(
+        "SELECT id, prev_hash_hex, entry_hash_hex FROM audit_log ORDER BY id ASC",
+    )
+    .fetch_all(&pool)
+    .await
+    .expect("read audit_log");
+    assert!(audit_rows.len() >= 100, "expected >= 100 audit_log rows, got {}", audit_rows.len());
+    for pair in audit_rows.windows(2) {
+        assert_eq!(
+            pair[1].1, pair[0].2,
+            "audit_log hash chain forked between id={} and id={}",
+            pair[0].0, pair[1].0
+        );
+    }
+
+    // 3. TXID Front-Running Theft Blocked: Attacker A ($5.0001) cannot hijack Victim B ($5.0002)'s TXID!
+    let (ra, _) = signed_bridge_post(
+        &client,
+        &h.base_url,
+        "/v1/invoices",
+        &h.bridge_sk,
+        &json!({
+            "external_order_id": format!("frontrun_a_{}", generate_opaque_id("x").unwrap()),
+            "usd_cents": 500,
+            "chain": "bsc",
+            "asset": "USDT"
+        }),
+    )
+    .await;
+    assert_eq!(ra.status(), reqwest::StatusCode::CREATED);
+    let inv_a = ra.json::<Value>().await.unwrap()["id"].as_str().unwrap().to_owned();
+
+    let (rb, _) = signed_bridge_post(
+        &client,
+        &h.base_url,
+        "/v1/invoices",
+        &h.bridge_sk,
+        &json!({
+            "external_order_id": format!("frontrun_b_{}", generate_opaque_id("x").unwrap()),
+            "usd_cents": 500,
+            "chain": "bsc",
+            "asset": "USDT"
+        }),
+    )
+    .await;
+    assert_eq!(rb.status(), reqwest::StatusCode::CREATED);
+    let inv_b = rb.json::<Value>().await.unwrap()["id"].as_str().unwrap().to_owned();
+
+    // Attacker A submits Victim B's $5.0002 TXID -> MUST fail 409 Conflict!
+    let steal_resp = client
+        .post(format!("{}/v1/checkout/{inv_a}/txid", h.base_url))
+        .header("CF-Connecting-IP", "203.0.113.10")
+        .json(&json!({ "tx_hash": victim_tx_hash }))
+        .send()
+        .await
+        .expect("attacker txid");
+    assert_eq!(
+        steal_resp.status(),
+        reqwest::StatusCode::CONFLICT,
+        "Attacker submitting Victim's TXID on shared pool MUST be rejected 409 Conflict"
+    );
+
+    // Invoice A MUST remain awaiting_payment (not hijacked)
+    let st_a: String = sqlx::query_scalar("SELECT status FROM invoices WHERE id = $1")
+        .bind(&inv_a)
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+    assert_eq!(st_a, "awaiting_payment");
+
+    // Victim B submits their own $5.0002 TXID -> MUST succeed 200 OK and settle to confirmed!
+    let victim_resp = client
+        .post(format!("{}/v1/checkout/{inv_b}/txid", h.base_url))
+        .header("CF-Connecting-IP", "203.0.113.11")
+        .json(&json!({ "tx_hash": victim_tx_hash }))
+        .send()
+        .await
+        .expect("victim txid");
+    assert_eq!(victim_resp.status(), reqwest::StatusCode::OK);
+    let victim_snap: Value = victim_resp.json().await.unwrap();
+    assert_eq!(victim_snap["status"], json!("confirmed"));
+    assert_eq!(victim_snap["display_amount"], json!("5.0002"));
+
+    // 4. Unpaid Renew Cap (`MAX_INVOICE_RENEWS = 3`): 3 renews OK, 4th renew rejected 409 Conflict!
+    for round in 1..=3_u8 {
+        sqlx::query("UPDATE invoices SET status = 'expired', expires_at = NOW() - INTERVAL '1 minute' WHERE id = $1")
+            .bind(&inv_a)
+            .execute(&pool)
+            .await
+            .unwrap();
+        let r_ren = client
+            .post(format!("{}/v1/checkout/{inv_a}/renew", h.base_url))
+            .header("CF-Connecting-IP", "203.0.113.12")
+            .send()
+            .await
+            .expect("renew");
+        assert_eq!(r_ren.status(), reqwest::StatusCode::OK, "renew #{round} must succeed");
+    }
+    sqlx::query("UPDATE invoices SET status = 'expired', expires_at = NOW() - INTERVAL '1 minute' WHERE id = $1")
+        .bind(&inv_a)
+        .execute(&pool)
+        .await
+        .unwrap();
+    let r_ren4 = client
+        .post(format!("{}/v1/checkout/{inv_a}/renew", h.base_url))
+        .header("CF-Connecting-IP", "203.0.113.12")
+        .send()
+        .await
+        .expect("renew 4");
+    assert_eq!(
+        r_ren4.status(),
+        reqwest::StatusCode::CONFLICT,
+        "4th unpaid renewal MUST be rejected 409 Conflict"
+    );
+
+    // 5. Trusted Proxy `ClientIp`: 6 simultaneous SSE streams from distinct CF-Connecting-IPs behind 127.0.0.1 ALL succeed!
+    let mut sse_streams = Vec::new();
+    for i in 1..=6_u8 {
+        let r_sse = client
+            .get(format!("{}/v1/sse/{inv_a}", h.base_url))
+            .header("CF-Connecting-IP", format!("203.0.113.{}", 100 + i))
+            .send()
+            .await
+            .expect("sse");
+        assert_eq!(
+            r_sse.status(),
+            reqwest::StatusCode::OK,
+            "distinct Cloudflare client #{i} MUST NOT collide on MAX_SSE_PER_IP=5"
+        );
+        sse_streams.push(r_sse);
+    }
+    drop(sse_streams);
 }

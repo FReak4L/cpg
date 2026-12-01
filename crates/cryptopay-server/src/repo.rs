@@ -2,14 +2,14 @@ use std::fmt::Write as _;
 
 use time::format_description::well_known::Rfc3339;
 use time::{Duration, OffsetDateTime};
-use cryptopay_chains::{CheckoutQuote, build_checkout_quote};
+use cryptopay_chains::{CheckoutQuote, build_checkout_quote, build_checkout_quote_micro};
 use cryptopay_crypto::{
     CustomerMetadataEnvelope, PaymentReceiptClaims, generate_opaque_id, issue_signed_receipt,
 };
 use cryptopay_risk::{RiskBand, RiskVerdict};
 use cryptopay_types::{
     Asset, AtomicAmount, AtomicPaymentMatch, Chain, DEFAULT_TOLERANCE_CENTS, InvoiceState,
-    PaymentRail, UsdCents, evaluate_atomic_payment,
+    MAX_INVOICE_RENEWS, PaymentRail, UsdCents, evaluate_atomic_payment, micro_step_atomic,
 };
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
@@ -52,8 +52,11 @@ pub const ORDER_IMAGE_MIGRATION_SQL: &str =
 /// Embedded additive zero-PII Email Receipt delivery marker (`migrations/0004_email_receipt_sent_marker.sql`).
 pub const EMAIL_RECEIPT_MARKER_MIGRATION_SQL: &str =
     include_str!("../../../migrations/0004_email_receipt_sent_marker.sql");
+/// Embedded v0.1.4 micro-slots, renew cap & 7-chain scan cursor migration (`migrations/0005_v014_micro_slots_and_cursors.sql`).
+pub const V014_MIGRATION_SQL: &str =
+    include_str!("../../../migrations/0005_v014_micro_slots_and_cursors.sql");
 
-/// Applies migrations `0001` through `0004` idempotently via `schema_migrations`.
+/// Applies migrations `0001` through `0005` idempotently via `schema_migrations`.
 pub async fn ensure_schema(pool: &PgPool) -> Result<(), ServerError> {
     let has_invoices: bool = sqlx::query_scalar(
         "SELECT EXISTS (SELECT 1 FROM information_schema.tables WHERE table_schema = 'public' AND table_name = 'invoices')",
@@ -97,6 +100,14 @@ pub async fn ensure_schema(pool: &PgPool) -> Result<(), ServerError> {
         sqlx::raw_sql(EMAIL_RECEIPT_MARKER_MIGRATION_SQL)
             .execute(pool)
             .await?;
+    }
+    let v014_applied: bool = sqlx::query_scalar(
+        "SELECT EXISTS (SELECT 1 FROM schema_migrations WHERE version = '0005_v014_micro_slots_and_cursors')",
+    )
+    .fetch_one(pool)
+    .await?;
+    if !v014_applied {
+        sqlx::raw_sql(V014_MIGRATION_SQL).execute(pool).await?;
     }
     Ok(())
 }
@@ -383,7 +394,13 @@ pub async fn create_invoice_tx(
         };
 
     let base_i64 = i64::try_from(params.base_usd_cents.raw()).unwrap_or(i64::MAX);
-    let tol_i64 = i64::try_from(DEFAULT_TOLERANCE_CENTS).unwrap_or(2);
+    // Shared pools use 0.0001 sub-cent micro-slots with exact micro-tolerance (`tolerance_cents = 0`)
+    // so up to 999 concurrent payers never collide; exclusive HD addresses keep ±$0.02 CEX tolerance.
+    let tol_i64 = if params.initial_rail.is_some() && airlock_mode != "hd_per_invoice" {
+        0_i64
+    } else {
+        i64::try_from(DEFAULT_TOLERANCE_CENTS).unwrap_or(2)
+    };
     let insert_res = sqlx::query(concat!(
         "INSERT INTO invoices (id, merchant_id, external_order_id, payment_link_id, status, \
          base_usd_cents, quoted_usd_cents, tolerance_cents, chain, asset, deposit_address, \
@@ -491,6 +508,11 @@ pub async fn select_rail_tx(
     .await?;
     let quote = alloc.quote;
 
+    let tol_i64 = if alloc.airlock_mode == "hd_per_invoice" {
+        i64::try_from(DEFAULT_TOLERANCE_CENTS).unwrap_or(2)
+    } else {
+        0_i64
+    };
     sqlx::query(
         r"
         UPDATE invoices
@@ -504,6 +526,7 @@ pub async fn select_rail_tx(
             expected_atomic = $8::numeric,
             oracle_price_usd_micros = $9,
             rail_switch_count = $10,
+            tolerance_cents = $11,
             updated_at = NOW()
         WHERE id = $1
         ",
@@ -518,6 +541,7 @@ pub async fn select_rail_tx(
     .bind(quote.expected_atomic.raw().to_string())
     .bind(i64::try_from(price_micros).unwrap_or(i64::MAX))
     .bind(i16::from(next_switches))
+    .bind(tol_i64)
     .execute(&mut *tx)
     .await?;
 
@@ -543,6 +567,13 @@ pub async fn renew_expired_invoice_tx(
     if cur.parsed_state()? != InvoiceState::Expired || cur.received_atomic != "0" {
         return Err(ServerError::Conflict("only unpaid expired invoices can be renewed"));
     }
+    let renew_count: i16 = sqlx::query_scalar("SELECT renew_count FROM invoices WHERE id = $1")
+        .bind(invoice_id)
+        .fetch_one(&mut *tx)
+        .await?;
+    if renew_count >= i16::from(MAX_INVOICE_RENEWS) {
+        return Err(ServerError::Conflict("invoice renewal limit reached"));
+    }
     let now = OffsetDateTime::now_utc();
     let new_exp = now + Duration::minutes(15);
     let new_grace = now + Duration::hours(24);
@@ -554,22 +585,44 @@ pub async fn renew_expired_invoice_tx(
             serde_json::from_str::<Asset>(&format!("\"{as_s}\"")),
         )
     {
-        let alloc = allocate_deposit_slot_tx(
-            &mut tx,
-            wallets,
-            PaymentRail { chain, asset },
-            base_cents,
-            pm,
-            cur.ton_memo.as_deref(),
-            Some(invoice_id),
-        )
-        .await?;
+        // On hd_per_invoice, reuse the existing exclusive HD child address so renewals never exhaust HD gap limits!
+        let alloc = if cur.airlock_mode == "hd_per_invoice"
+            && let (Some(existing_addr), Some(existing_idx)) = (cur.deposit_address.as_deref(), cur.hd_derivation_index)
+            && let Ok(parsed_addr) = parse_canonical_addr_for_chain(chain, existing_addr)
+        {
+            let q = build_checkout_quote(
+                PaymentRail { chain, asset },
+                base_cents,
+                &[],
+                pm,
+                parsed_addr,
+                cur.ton_memo.as_deref(),
+                false,
+            )?;
+            AllocatedDeposit { quote: q, airlock_mode: "hd_per_invoice", hd_derivation_index: Some(existing_idx) }
+        } else {
+            allocate_deposit_slot_tx(
+                &mut tx,
+                wallets,
+                PaymentRail { chain, asset },
+                base_cents,
+                pm,
+                cur.ton_memo.as_deref(),
+                Some(invoice_id),
+            )
+            .await?
+        };
         let q = alloc.quote;
+        let tol_i64 = if alloc.airlock_mode == "hd_per_invoice" {
+            i64::try_from(DEFAULT_TOLERANCE_CENTS).unwrap_or(2)
+        } else {
+            0_i64
+        };
         sqlx::query(
             "UPDATE invoices SET status = 'awaiting_payment', deposit_address = $2, \
              hd_derivation_index = $3, airlock_mode = $4, quoted_usd_cents = $5, \
-             expected_atomic = $6::numeric, oracle_price_usd_micros = $7, \
-             expires_at = $8, late_grace_until = $9, updated_at = NOW() WHERE id = $1",
+             expected_atomic = $6::numeric, oracle_price_usd_micros = $7, tolerance_cents = $8, \
+             renew_count = renew_count + 1, expires_at = $9, late_grace_until = $10, updated_at = NOW() WHERE id = $1",
         )
         .bind(invoice_id)
         .bind(&q.deposit_address)
@@ -578,13 +631,15 @@ pub async fn renew_expired_invoice_tx(
         .bind(i64::try_from(q.quoted_usd_cents.raw()).unwrap_or(i64::MAX))
         .bind(q.expected_atomic.raw().to_string())
         .bind(i64::try_from(pm).unwrap_or(i64::MAX))
+        .bind(tol_i64)
         .bind(new_exp)
         .bind(new_grace)
         .execute(&mut *tx)
         .await?;
     } else {
         sqlx::query(
-            "UPDATE invoices SET status = 'created', expires_at = $2, late_grace_until = $3, updated_at = NOW() WHERE id = $1",
+            "UPDATE invoices SET status = 'created', renew_count = renew_count + 1, \
+             expires_at = $2, late_grace_until = $3, updated_at = NOW() WHERE id = $1",
         )
         .bind(invoice_id)
         .bind(new_exp)
@@ -786,7 +841,12 @@ pub async fn settle_transfer_with_risk_tx(
         eff_price = cur_price;
     }
 
-    let tol_atomic = cryptopay_types::usd_cents_to_tolerance_atomic(tol_cents, eff_price, rail_spec.decimals)?;
+    let tol_atomic = compute_invoice_tolerance_atomic(
+        transfer.asset,
+        rail_spec.decimals,
+        tol_cents,
+        eff_price,
+    )?;
     let eval = evaluate_atomic_payment(AtomicAmount(eff_expected_atomic), AtomicAmount(new_total), tol_atomic);
 
     let (target_state, event_type, overpaid_excess) = match eval {
@@ -1477,7 +1537,8 @@ async fn allocate_deposit_slot_tx(
         });
     }
 
-    // 2. Fallback to isolated Airlock Pool (v2) or Static Pool (v1) with unique-amount slot allocation
+    // 2. Fallback to isolated Airlock Pool (v2) or Static Pool (v1) using 0.0001 sub-cent micro-slots
+    //    (supports up to 999 concurrent invoices per address within <$0.10, 100 users within <=$0.01!).
     let (candidates, pool_mode) = wallets.deposit_pool_for_chain(rail.chain);
     if candidates.is_empty() {
         return Err(ServerError::BadRequest("no active merchant address configured for chain"));
@@ -1485,12 +1546,20 @@ async fn allocate_deposit_slot_tx(
     for addr in candidates {
         let addr_str = addr.to_display_string();
         let lock_key = format!("slot:{}:{}:{addr_str}", rail.chain.as_str(), rail.asset.as_str());
-        let active_cents: Vec<i64> = sqlx::query_scalar(
+        // CRITICAL PostgreSQL MVCC invariant: acquire advisory lock in its OWN statement BEFORE
+        // running SELECT! Fusing `pg_advisory_xact_lock` into a CTE causes `READ COMMITTED` to
+        // take the SELECT's snapshot BEFORE waiting on the lock, making concurrent callers see
+        // stale active slots and collide on `idx_active_amount_slot`!
+        sqlx::query("SELECT pg_advisory_xact_lock(hashtext($1))")
+            .bind(&lock_key)
+            .execute(&mut **tx)
+            .await?;
+        let active_atomic_strs: Vec<String> = sqlx::query_scalar(
             r"
-            WITH _lock AS MATERIALIZED (SELECT pg_advisory_xact_lock(hashtext($5)))
-            SELECT quoted_usd_cents
-            FROM invoices, _lock
+            SELECT expected_atomic::text
+            FROM invoices
             WHERE chain = $1 AND asset = $2 AND deposit_address = $3
+              AND expected_atomic IS NOT NULL
               AND status IN ('awaiting_payment', 'detected_unconfirmed', 'confirming')
               AND ($4::text IS NULL OR id <> $4)
             ",
@@ -1499,14 +1568,13 @@ async fn allocate_deposit_slot_tx(
         .bind(rail.asset.as_str())
         .bind(&addr_str)
         .bind(exclude_invoice_id)
-        .bind(&lock_key)
         .fetch_all(&mut **tx)
         .await?;
-        let active_u64: Vec<u64> = active_cents
+        let active_atomic: Vec<u128> = active_atomic_strs
             .into_iter()
-            .filter_map(|v| u64::try_from(v).ok())
+            .filter_map(|s| s.parse::<u128>().ok())
             .collect();
-        match build_checkout_quote(rail, base_usd_cents, &active_u64, price_micros, addr, memo, false) {
+        match build_checkout_quote_micro(rail, base_usd_cents, &active_atomic, price_micros, addr, memo, false) {
             Ok(quote) => {
                 return Ok(AllocatedDeposit { quote, airlock_mode: pool_mode, hd_derivation_index: None });
             }
@@ -1515,6 +1583,95 @@ async fn allocate_deposit_slot_tx(
         }
     }
     Err(ServerError::Types(cryptopay_types::TypesError::SlotExhausted))
+}
+
+/// Computes exact atomic tolerance for an invoice:
+/// - `tolerance_cents == 0` (shared sub-cent micro-slot pool): strictly `micro_step / 3` (`< 0.00004`),
+///   guaranteeing ZERO overlap between adjacent `0.0001` concurrent slots.
+/// - `tolerance_cents > 0` (exclusive per-invoice HD address): `±tolerance_cents` USD band.
+pub fn compute_invoice_tolerance_atomic(
+    asset: Asset,
+    decimals: u8,
+    tolerance_cents: u64,
+    price_micros: u128,
+) -> Result<AtomicAmount, ServerError> {
+    if tolerance_cents == 0 {
+        let display_dec: u8 = if asset.is_stablecoin() || matches!(asset, Asset::Trx | Asset::Ton) {
+            4
+        } else {
+            6
+        };
+        let step = micro_step_atomic(decimals, display_dec)?;
+        Ok(AtomicAmount(step / 3))
+    } else {
+        Ok(cryptopay_types::usd_cents_to_tolerance_atomic(
+            tolerance_cents,
+            price_micros,
+            decimals,
+        )?)
+    }
+}
+
+fn parse_canonical_addr_for_chain(
+    chain: Chain,
+    raw: &str,
+) -> Result<cryptopay_types::CanonicalAddress, ServerError> {
+    if chain.is_evm() {
+        Ok(cryptopay_types::CanonicalAddress::Evm(cryptopay_types::EvmAddress::parse(raw)?))
+    } else if chain == Chain::Tron {
+        Ok(cryptopay_types::CanonicalAddress::Tron(
+            cryptopay_types::TronAddress::parse_base58(raw)?,
+        ))
+    } else {
+        Ok(cryptopay_types::CanonicalAddress::Ton(cryptopay_types::TonAddress::parse(raw)?))
+    }
+}
+
+/// Anti-TXID-Front-Running Guard for shared static/airlock pools:
+/// Returns `true` if `received_atomic` matches ANOTHER active/grace invoice's expected amount slot
+/// on the same `(chain, asset, deposit_address)` within that other invoice's tolerance window!
+pub async fn is_tx_amount_claimed_by_other_active_invoice(
+    pool: &PgPool,
+    current_invoice_id: &str,
+    chain: Chain,
+    asset: Asset,
+    deposit_address: &str,
+    received_atomic: u128,
+) -> Result<bool, ServerError> {
+    let spec = (PaymentRail { chain, asset }).spec()?;
+    let rows = sqlx::query(
+        "SELECT expected_atomic::text AS expected_atomic, tolerance_cents, oracle_price_usd_micros \
+         FROM invoices \
+         WHERE id <> $1 AND chain = $2 AND asset = $3 AND deposit_address = $4 \
+           AND expected_atomic IS NOT NULL \
+           AND (status IN ('awaiting_payment','detected_unconfirmed','confirming','underpaid') \
+                OR (status = 'expired' AND late_grace_until > NOW()))",
+    )
+    .bind(current_invoice_id)
+    .bind(chain.as_str())
+    .bind(asset.as_str())
+    .bind(deposit_address)
+    .fetch_all(pool)
+    .await?;
+
+    for r in rows {
+        let exp_s: String = r.get("expected_atomic");
+        let Ok(exp) = exp_s.parse::<u128>() else { continue };
+        let tol_c = u64::try_from(r.get::<i64, _>("tolerance_cents").max(0)).unwrap_or(0);
+        let price = if asset.is_stablecoin() {
+            1_000_000_u128
+        } else {
+            u128::try_from(r.get::<Option<i64>, _>("oracle_price_usd_micros").unwrap_or(1_000_000).max(1))
+                .unwrap_or(1_000_000)
+        };
+        let Ok(tol) = compute_invoice_tolerance_atomic(asset, spec.decimals, tol_c, price) else {
+            continue;
+        };
+        if received_atomic.abs_diff(exp) <= tol.raw() {
+            return Ok(true);
+        }
+    }
+    Ok(false)
 }
 
 pub(crate) async fn fetch_invoice_for_update(
@@ -1566,6 +1723,10 @@ pub(crate) async fn append_audit_log_tx(
     target: &str,
     detail: &serde_json::Value,
 ) -> Result<(), ServerError> {
+    // Serialize hash-chain appends across concurrent transactions so prev_hash_hex NEVER forks!
+    sqlx::query("SELECT pg_advisory_xact_lock(hashtext('cryptopay:audit_log_chain'))")
+        .execute(&mut **tx)
+        .await?;
     let prev_hash: String = sqlx::query_scalar(
         "SELECT entry_hash_hex FROM audit_log ORDER BY id DESC LIMIT 1",
     )

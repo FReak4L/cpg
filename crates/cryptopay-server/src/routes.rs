@@ -54,10 +54,22 @@ use crate::state::{AppState, InvoiceBroadcast, render_qr_svg};
 
 /// Hard HTTP request body ceiling (`16 KiB` — prevents RAM exhaustion attacks).
 pub const MAX_BODY_BYTES: usize = 16 * 1024;
-/// Maximum allowed oracle quote age before new checkouts fail closed (`180s`).
+/// Maximum allowed oracle quote age for volatile coins before new checkouts fail closed (`180s`).
 pub const MAX_ORACLE_AGE_SECS: u64 = 180;
+/// Maximum allowed oracle quote age for USD-pegged stablecoins (`600s` — prevents transient RPC outages from hiding USDT/USDC).
+pub const MAX_STABLECOIN_ORACLE_AGE_SECS: u64 = 600;
+/// NTP clock-skew grace window (`30s`) applied when verifying on-chain block timestamps against `invoice.created_at`.
+pub const CLOCK_SKEW_GRACE_SECS: u64 = 30;
 /// Admin session cookie lifetime (`1 hour`).
 pub const ADMIN_SESSION_TTL_SECS: u64 = 3_600;
+
+const fn oracle_max_age_secs(asset: Asset) -> u64 {
+    if asset.is_stablecoin() {
+        MAX_STABLECOIN_ORACLE_AGE_SECS
+    } else {
+        MAX_ORACLE_AGE_SECS
+    }
+}
 /// Embedded zero-CDN Persian/English Checkout SPA HTML.
 pub const CHECKOUT_HTML: &str = include_str!("../webui/checkout.html");
 /// Embedded zero-CDN Shareable Payment Link SPA HTML.
@@ -574,7 +586,8 @@ async fn select_checkout_rail(
             cb.ensure_quorum_available(now_unix)?;
         }
     }
-    let price_micros = state.oracle.get_fresh_price(rail.asset, now_unix, MAX_ORACLE_AGE_SECS)?;
+    let price_micros =
+        state.oracle.get_fresh_price(rail.asset, now_unix, oracle_max_age_secs(rail.asset))?;
     let wallets = state.wallets.load();
     let (updated, _) = repo::select_rail_tx(&state.pool, &wallets, &invoice_id, rail, price_micros).await?;
     let snap = build_checkout_snapshot(&state, updated).await?;
@@ -678,9 +691,15 @@ async fn submit_checkout_txid(
         }
     };
 
-    // 5. Run Post-Deposit Clean-Funds AML Risk Gate + Atomic PG16 Settlement + Broadcast live SSE!
+    // 5. Anti-Front-Running Guard on shared pool addresses (before touching `chain_txs` or settling)
+    if let Err(err) = ensure_shared_pool_tx_not_frontrun(&state, &inv, chain, asset, &deposit_addr, &transfers).await {
+        permit.release().await;
+        return Err(err);
+    }
+
+    // 6. Run Post-Deposit Clean-Funds AML Risk Gate + Atomic PG16 Settlement + Broadcast live SSE!
     let mut final_row = inv;
-    for transfer in &transfers {
+    for (transfer, _) in &transfers {
         let outcome = screen_and_settle_transfer(&state, &final_row, transfer, Some(ip)).await?;
         final_row = outcome.invoice;
     }
@@ -695,6 +714,49 @@ async fn submit_checkout_txid(
         broadcast_settled_parent_if_any(&state, &snap.id).await;
     }
     Ok(Json(snap))
+}
+
+async fn ensure_shared_pool_tx_not_frontrun(
+    state: &AppState,
+    inv: &InvoiceRow,
+    chain: Chain,
+    asset: Asset,
+    deposit_addr: &str,
+    transfers: &[(IncomingSettlement, Option<String>)],
+) -> Result<(), ServerError> {
+    if inv.airlock_mode == "hd_per_invoice" {
+        return Ok(());
+    }
+    for (transfer, ton_memo_opt) in transfers {
+        if chain == Chain::Ton
+            && let Some(expected_memo) = inv.ton_memo.as_deref()
+            && let Some(actual_memo) = ton_memo_opt.as_deref().map(str::trim).filter(|m| !m.is_empty())
+            && !actual_memo.eq_ignore_ascii_case(expected_memo)
+        {
+            return Err(ServerError::Conflict("TON memo belongs to a different invoice"));
+        }
+        if !crate::watcher::matches_shared_pool_invoice(
+            inv,
+            chain,
+            asset,
+            transfer.amount_atomic.raw(),
+            ton_memo_opt.as_deref(),
+        ) && repo::is_tx_amount_claimed_by_other_active_invoice(
+            &state.pool,
+            &inv.id,
+            chain,
+            asset,
+            deposit_addr,
+            transfer.amount_atomic.raw(),
+        )
+        .await?
+        {
+            return Err(ServerError::Conflict(
+                "transaction amount matches another active invoice on this shared address",
+            ));
+        }
+    }
+    Ok(())
 }
 
 struct SseLoopState {
@@ -902,7 +964,7 @@ async fn bridge_create_invoice(
             let rail = PaymentRail { chain, asset };
             let _ = rail.spec()?;
             let now_unix = now_unix_u64();
-            let price = state.oracle.get_fresh_price(asset, now_unix, MAX_ORACLE_AGE_SECS)?;
+            let price = state.oracle.get_fresh_price(asset, now_unix, oracle_max_age_secs(asset))?;
             Some((rail, price))
         }
         (None, None) => None,
@@ -1136,7 +1198,7 @@ async fn create_sanitized_link(
         payload.min_usd_cents,
         payload.max_usd_cents,
         payload.max_uses,
-        payload.max_active_unpaid,
+        payload.max_active_unpaid.or(Some(25)),
         expires_at,
         payload.require_pre_screen,
     )
@@ -1528,7 +1590,12 @@ fn compute_invoice_display_fields(inv: &InvoiceRow) -> DisplayTuple {
         return (None, None, None, None, None, None);
     };
     let display_dec: u8 = if asset.is_stablecoin() || asset == Asset::Trx {
-        2
+        let cent_unit = 10_u128.pow(u32::from(spec.decimals.saturating_sub(2)));
+        if inv.tolerance_cents == 0 || (cent_unit > 0 && exp_u128 % cent_unit != 0) {
+            4
+        } else {
+            2
+        }
     } else if asset == Asset::Ton {
         4
     } else {
@@ -1541,7 +1608,14 @@ fn compute_invoice_display_fields(inv: &InvoiceRow) -> DisplayTuple {
     let (visual_chk, visual_chk_3z, deep_link) = if chain.is_evm() {
         EvmAddress::parse(addr_s).ok().map_or((None, None, None), |evm| {
             let ca = CanonicalAddress::Evm(evm);
-            let dl = build_eip681_uri(chain, asset, evm, AtomicAmount(exp_u128)).ok();
+            // ONLY emit `ethereum:` deep link for native ETH on Ethereum Mainnet. Non-Mainnet EVM
+            // chains & ERC-20 tokens intentionally return `None` because Trust Wallet / mobile wallets
+            // ignore `@56`/`@8453` chain IDs and open Ethereum Mainnet by mistake!
+            let dl = if chain == Chain::Ethereum && asset == Asset::Eth {
+                build_eip681_uri(Chain::Ethereum, Asset::Eth, evm, AtomicAmount(exp_u128)).ok()
+            } else {
+                None
+            };
             (Some(ca.visual_checksum_parts()), Some(ca.visual_checksum_3zone()), dl)
         })
     } else if chain == Chain::Tron {
@@ -1571,12 +1645,14 @@ async fn verify_tx_on_quorum(
     asset: Asset,
     deposit_addr: &str,
     canonical_hash: &str,
-) -> Result<Vec<IncomingSettlement>, ServerError> {
+) -> Result<Vec<(IncomingSettlement, Option<String>)>, ServerError> {
     let pool = state
         .rpc_pools
         .get(&chain)
         .ok_or(ServerError::Overloaded("chain RPC pool not configured"))?;
-    let created_unix = u64::try_from(inv.created_at.unix_timestamp().max(0)).unwrap_or(0);
+    let created_unix = u64::try_from(inv.created_at.unix_timestamp().max(0))
+        .unwrap_or(0)
+        .saturating_sub(CLOCK_SKEW_GRACE_SECS);
 
     if chain.is_evm() {
         return verify_evm_quorum(state, inv, pool, chain, asset, deposit_addr, canonical_hash, created_unix).await;
@@ -1597,7 +1673,7 @@ async fn verify_evm_quorum(
     deposit_addr: &str,
     canonical_hash: &str,
     created_unix: u64,
-) -> Result<Vec<IncomingSettlement>, ServerError> {
+) -> Result<Vec<(IncomingSettlement, Option<String>)>, ServerError> {
     let recipient = EvmAddress::parse(deposit_addr)?;
     let target = EvmInvoiceTarget {
         chain,
@@ -1611,24 +1687,29 @@ async fn verify_evm_quorum(
     Ok(quorum
         .value
         .into_iter()
-        .map(|t| IncomingSettlement {
-            chain: t.chain,
-            asset: t.asset,
-            tx_hash: t.tx_hash,
-            log_index: t.log_index,
-            ton_lt: None,
-            ton_msg_hash: None,
-            block_number: t.block_number,
-            block_hash: t.block_hash,
-            block_timestamp: OffsetDateTime::from_unix_timestamp(
-                i64::try_from(t.block_timestamp_unix).unwrap_or(0),
+        .map(|t| {
+            (
+                IncomingSettlement {
+                    chain: t.chain,
+                    asset: t.asset,
+                    tx_hash: t.tx_hash,
+                    log_index: t.log_index,
+                    ton_lt: None,
+                    ton_msg_hash: None,
+                    block_number: t.block_number,
+                    block_hash: t.block_hash,
+                    block_timestamp: OffsetDateTime::from_unix_timestamp(
+                        i64::try_from(t.block_timestamp_unix).unwrap_or(0),
+                    )
+                    .unwrap_or_else(|_| OffsetDateTime::now_utc()),
+                    from_address: Some(t.from.to_eip55()),
+                    to_address: t.to.to_eip55(),
+                    contract_address: t.contract.as_ref().map(EvmAddress::to_eip55),
+                    amount_atomic: t.amount,
+                    quorum_providers: providers.clone(),
+                },
+                None,
             )
-            .unwrap_or_else(|_| OffsetDateTime::now_utc()),
-            from_address: Some(t.from.to_eip55()),
-            to_address: t.to.to_eip55(),
-            contract_address: t.contract.as_ref().map(EvmAddress::to_eip55),
-            amount_atomic: t.amount,
-            quorum_providers: providers.clone(),
         })
         .collect())
 }
@@ -1640,7 +1721,7 @@ async fn verify_tron_quorum(
     deposit_addr: &str,
     canonical_hash: &str,
     created_unix: u64,
-) -> Result<Vec<IncomingSettlement>, ServerError> {
+) -> Result<Vec<(IncomingSettlement, Option<String>)>, ServerError> {
     let recipient = TronAddress::parse_base58(deposit_addr)?;
     let quorum = fetch_and_verify_tron_tx(
         &state.http_client,
@@ -1655,24 +1736,29 @@ async fn verify_tron_quorum(
     Ok(quorum
         .value
         .into_iter()
-        .map(|t| IncomingSettlement {
-            chain: Chain::Tron,
-            asset: t.asset,
-            tx_hash: t.tx_hash,
-            log_index: t.log_index,
-            ton_lt: None,
-            ton_msg_hash: None,
-            block_number: t.block_number,
-            block_hash: t.block_hash,
-            block_timestamp: OffsetDateTime::from_unix_timestamp(
-                i64::try_from(t.block_timestamp_unix).unwrap_or(0),
+        .map(|t| {
+            (
+                IncomingSettlement {
+                    chain: Chain::Tron,
+                    asset: t.asset,
+                    tx_hash: t.tx_hash,
+                    log_index: t.log_index,
+                    ton_lt: None,
+                    ton_msg_hash: None,
+                    block_number: t.block_number,
+                    block_hash: t.block_hash,
+                    block_timestamp: OffsetDateTime::from_unix_timestamp(
+                        i64::try_from(t.block_timestamp_unix).unwrap_or(0),
+                    )
+                    .unwrap_or_else(|_| OffsetDateTime::now_utc()),
+                    from_address: Some(t.from.to_base58()),
+                    to_address: t.to.to_base58(),
+                    contract_address: t.contract.as_ref().map(TronAddress::to_base58),
+                    amount_atomic: t.amount,
+                    quorum_providers: providers.clone(),
+                },
+                None,
             )
-            .unwrap_or_else(|_| OffsetDateTime::now_utc()),
-            from_address: Some(t.from.to_base58()),
-            to_address: t.to.to_base58(),
-            contract_address: t.contract.as_ref().map(TronAddress::to_base58),
-            amount_atomic: t.amount,
-            quorum_providers: providers.clone(),
         })
         .collect())
 }
@@ -1684,7 +1770,7 @@ async fn verify_ton_quorum(
     deposit_addr: &str,
     canonical_hash: &str,
     created_unix: u64,
-) -> Result<Vec<IncomingSettlement>, ServerError> {
+) -> Result<Vec<(IncomingSettlement, Option<String>)>, ServerError> {
     let recipient = TonAddress::parse(deposit_addr)?;
     let toncenter_ep = pool
         .providers
@@ -1722,25 +1808,28 @@ async fn verify_ton_quorum(
         return Err(ServerError::BadRequest("unsupported asset on TON"));
     };
     let t = quorum.value;
-    Ok(vec![IncomingSettlement {
-        chain: Chain::Ton,
-        asset: t.asset,
-        tx_hash: t.tx_hash,
-        log_index: 0,
-        ton_lt: Some(t.ton_lt),
-        ton_msg_hash: Some(t.ton_msg_hash),
-        block_number: 0,
-        block_hash: String::new(),
-        block_timestamp: OffsetDateTime::from_unix_timestamp(
-            i64::try_from(t.block_timestamp_unix).unwrap_or(0),
-        )
-        .unwrap_or_else(|_| OffsetDateTime::now_utc()),
-        from_address: Some(t.from.to_non_bounceable_uq()),
-        to_address: t.to.to_non_bounceable_uq(),
-        contract_address: t.jetton_master.as_ref().map(TonAddress::to_non_bounceable_uq),
-        amount_atomic: t.amount,
-        quorum_providers: quorum.agreed_providers,
-    }])
+    Ok(vec![(
+        IncomingSettlement {
+            chain: Chain::Ton,
+            asset: t.asset,
+            tx_hash: t.tx_hash,
+            log_index: 0,
+            ton_lt: Some(t.ton_lt),
+            ton_msg_hash: Some(t.ton_msg_hash),
+            block_number: 0,
+            block_hash: String::new(),
+            block_timestamp: OffsetDateTime::from_unix_timestamp(
+                i64::try_from(t.block_timestamp_unix).unwrap_or(0),
+            )
+            .unwrap_or_else(|_| OffsetDateTime::now_utc()),
+            from_address: Some(t.from.to_non_bounceable_uq()),
+            to_address: t.to.to_non_bounceable_uq(),
+            contract_address: t.jetton_master.as_ref().map(TonAddress::to_non_bounceable_uq),
+            amount_atomic: t.amount,
+            quorum_providers: quorum.agreed_providers,
+        },
+        t.memo,
+    )])
 }
 
 pub(crate) fn broadcast_snapshot(state: &AppState, snap: &CheckoutSnapshotDto, is_terminal: bool) {
@@ -1946,6 +2035,119 @@ async fn validate_safe_image_url(
 #[derive(Debug, Clone, Copy)]
 pub struct ClientIp(pub IpAddr);
 
+#[derive(Debug, Clone, Copy)]
+struct TrustedCidr {
+    network: IpAddr,
+    prefix_len: u8,
+}
+
+impl TrustedCidr {
+    fn parse(raw: &str) -> Option<Self> {
+        let trimmed = raw.trim();
+        if trimmed.is_empty() {
+            return None;
+        }
+        if let Some((ip_s, pfx_s)) = trimmed.split_once('/') {
+            let network: IpAddr = ip_s.trim().parse().ok()?;
+            let max_bits: u8 = match network {
+                IpAddr::V4(_) => 32,
+                IpAddr::V6(_) => 128,
+            };
+            let prefix_len: u8 = pfx_s.trim().parse().ok()?;
+            (prefix_len <= max_bits).then_some(Self { network, prefix_len })
+        } else {
+            let network: IpAddr = trimmed.parse().ok()?;
+            let prefix_len = match network {
+                IpAddr::V4(_) => 32,
+                IpAddr::V6(_) => 128,
+            };
+            Some(Self { network, prefix_len })
+        }
+    }
+
+    const fn contains(self, ip: IpAddr) -> bool {
+        match (self.network, ip) {
+            (IpAddr::V4(net), IpAddr::V4(cand)) => {
+                if self.prefix_len == 0 {
+                    return true;
+                }
+                let mask = u32::MAX << (32 - self.prefix_len);
+                (u32::from_be_bytes(net.octets()) & mask) == (u32::from_be_bytes(cand.octets()) & mask)
+            }
+            (IpAddr::V6(net), IpAddr::V6(cand)) => {
+                if self.prefix_len == 0 {
+                    return true;
+                }
+                let mask = u128::MAX << (128 - self.prefix_len);
+                (u128::from_be_bytes(net.octets()) & mask) == (u128::from_be_bytes(cand.octets()) & mask)
+            }
+            _ => false,
+        }
+    }
+}
+
+fn extra_trusted_proxy_cidrs() -> &'static [TrustedCidr] {
+    static EXTRA: std::sync::OnceLock<Vec<TrustedCidr>> = std::sync::OnceLock::new();
+    EXTRA.get_or_init(|| {
+        std::env::var("CRYPTOPAY_TRUSTED_PROXY_CIDRS")
+            .ok()
+            .map(|raw| raw.split(',').filter_map(TrustedCidr::parse).collect())
+            .unwrap_or_default()
+    })
+}
+
+fn is_trusted_proxy_ip(ip: IpAddr, extra: &[TrustedCidr]) -> bool {
+    let builtin = match ip {
+        IpAddr::V4(v4) => {
+            v4.is_loopback() || v4.is_private() || v4.is_link_local()
+        }
+        IpAddr::V6(v6) => {
+            if let Some(v4) = v6.to_ipv4_mapped() {
+                v4.is_loopback() || v4.is_private() || v4.is_link_local()
+            } else {
+                v6.is_loopback() || (v6.segments()[0] & 0xfe00) == 0xfc00 || (v6.segments()[0] & 0xffc0) == 0xfe80
+            }
+        }
+    };
+    builtin || extra.iter().any(|c| c.contains(ip))
+}
+
+fn resolve_client_ip(peer_ip: IpAddr, headers: &HeaderMap, extra_trusted: &[TrustedCidr]) -> IpAddr {
+    if !is_trusted_proxy_ip(peer_ip, extra_trusted) {
+        return peer_ip;
+    }
+    // 1. Cloudflare edge header (`CF-Connecting-IP`) when behind trusted reverse proxy/tunnel
+    if let Some(cf) = headers
+        .get("cf-connecting-ip")
+        .and_then(|v| v.to_str().ok())
+        .and_then(|s| s.trim().parse::<IpAddr>().ok())
+    {
+        return cf;
+    }
+    // 2. Rightmost non-proxy hop in `X-Forwarded-For` (prevents client-prepended header spoofing!)
+    if let Some(xff) = headers.get("x-forwarded-for").and_then(|v| v.to_str().ok()) {
+        let hops: Vec<IpAddr> = xff
+            .split(',')
+            .filter_map(|part| part.trim().parse::<IpAddr>().ok())
+            .collect();
+        if let Some(&client) = hops.iter().rev().find(|&&h| !is_trusted_proxy_ip(h, extra_trusted)) {
+            return client;
+        }
+        if let Some(&first) = hops.first() {
+            return first;
+        }
+    }
+    // 3. `X-Real-IP` fallback (Nginx / Traefik / Caddy)
+    if let Some(real) = headers
+        .get("x-real-ip")
+        .and_then(|v| v.to_str().ok())
+        .and_then(|s| s.trim().parse::<IpAddr>().ok())
+    {
+        return real;
+    }
+    peer_ip
+}
+
 impl<S: Send + Sync> FromRequestParts<S> for ClientIp {
     type Rejection = Infallible;
 
@@ -1953,11 +2155,12 @@ impl<S: Send + Sync> FromRequestParts<S> for ClientIp {
         parts: &mut Parts,
         _state: &S,
     ) -> impl std::future::Future<Output = Result<Self, Self::Rejection>> + Send {
-        let ip = parts
+        let peer_ip = parts
             .extensions
             .get::<ConnectInfo<SocketAddr>>()
             .map_or(IpAddr::V4(Ipv4Addr::LOCALHOST), |ci| ci.0.ip());
-        std::future::ready(Ok(Self(ip)))
+        let resolved = resolve_client_ip(peer_ip, &parts.headers, extra_trusted_proxy_cidrs());
+        std::future::ready(Ok(Self(resolved)))
     }
 }
 
@@ -2035,6 +2238,39 @@ mod webui_csp_tests {
         }
         let too_long = format!("https://accsell.ir/{}", "a".repeat(500));
         assert!(validate_safe_image_url_syntax(&too_long, ret).is_err());
+    }
+
+    #[test]
+    fn client_ip_trusts_proxy_headers_only_from_trusted_peers() {
+        let cf_ip: IpAddr = "203.0.113.42".parse().unwrap();
+        let xff_client: IpAddr = "203.0.113.99".parse().unwrap();
+        let real_ip: IpAddr = "203.0.113.55".parse().unwrap();
+        let public_peer: IpAddr = "198.51.100.10".parse().unwrap();
+        let docker_proxy: IpAddr = "172.18.0.2".parse().unwrap();
+
+        // 1. Loopback + Cloudflare header -> trusts CF-Connecting-IP
+        let mut h_cf = HeaderMap::new();
+        h_cf.insert("cf-connecting-ip", HeaderValue::from_static("203.0.113.42"));
+        h_cf.insert("x-forwarded-for", HeaderValue::from_static("1.1.1.1"));
+        assert_eq!(resolve_client_ip(IpAddr::V4(Ipv4Addr::LOCALHOST), &h_cf, &[]), cf_ip);
+
+        // 2. Docker RFC1918 proxy + multi-hop XFF -> picks rightmost non-proxy hop (anti-spoofing!)
+        let mut h_xff = HeaderMap::new();
+        h_xff.insert("x-forwarded-for", HeaderValue::from_static("198.51.100.7, 203.0.113.99, 10.0.0.5"));
+        assert_eq!(resolve_client_ip(docker_proxy, &h_xff, &[]), xff_client);
+
+        // 3. Loopback + X-Real-IP fallback
+        let mut h_real = HeaderMap::new();
+        h_real.insert("x-real-ip", HeaderValue::from_static("203.0.113.55"));
+        assert_eq!(resolve_client_ip(IpAddr::V4(Ipv4Addr::LOCALHOST), &h_real, &[]), real_ip);
+
+        // 4. Direct untrusted public peer attempting to spoof CF-Connecting-IP / XFF -> IGNORED!
+        assert_eq!(resolve_client_ip(public_peer, &h_cf, &[]), public_peer);
+        assert_eq!(resolve_client_ip(public_peer, &h_xff, &[]), public_peer);
+
+        // 5. Explicit CRYPTOPAY_TRUSTED_PROXY_CIDRS entry allows custom edge proxy CIDR
+        let extra = [TrustedCidr::parse("198.51.100.0/24").unwrap()];
+        assert_eq!(resolve_client_ip(public_peer, &h_cf, &extra), cf_ip);
     }
 
     #[test]
