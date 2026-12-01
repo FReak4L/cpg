@@ -125,6 +125,14 @@ async fn security_headers_middleware(request: Request, next: Next) -> Response {
     headers.insert(header::REFERRER_POLICY, HeaderValue::from_static("no-referrer"));
     headers.insert(header::X_FRAME_OPTIONS, HeaderValue::from_static("DENY"));
     headers.insert(
+        HeaderName::from_static("cross-origin-opener-policy"),
+        HeaderValue::from_static("same-origin"),
+    );
+    headers.insert(
+        HeaderName::from_static("cross-origin-resource-policy"),
+        HeaderValue::from_static("same-origin"),
+    );
+    headers.insert(
         HeaderName::from_static("x-robots-tag"),
         HeaderValue::from_static("noindex, nofollow"),
     );
@@ -145,18 +153,38 @@ fn sha256_csp_tag(html: &str, open_tag: &str, close_tag: &str) -> Option<String>
     Some(format!("'sha256-{}'", B64_STD.encode(digest)))
 }
 
-fn html_with_strict_csp(html: &'static str) -> Response {
+fn build_strict_csp_header(html: &'static str) -> Option<HeaderValue> {
     let script_src = sha256_csp_tag(html, "<script>", "</script>").unwrap_or_else(|| "'none'".to_owned());
     let style_src = sha256_csp_tag(html, "<style>", "</style>").unwrap_or_else(|| "'none'".to_owned());
     let csp = format!(
         "default-src 'none'; script-src {script_src}; style-src {style_src}; img-src 'self' data: https:; connect-src 'self'; font-src 'self'; object-src 'none'; frame-ancestors 'none'; base-uri 'none'; form-action 'self'"
     );
+    HeaderValue::from_str(&csp).ok()
+}
+
+#[cfg(test)]
+fn html_with_strict_csp(html: &'static str) -> Response {
     let mut resp = Html(html).into_response();
-    if let Ok(hv) = HeaderValue::from_str(&csp) {
+    if let Some(hv) = build_strict_csp_header(html) {
         resp.headers_mut().insert(header::CONTENT_SECURITY_POLICY, hv);
     }
     resp
 }
+
+fn html_with_cached_csp(html: &'static str, csp: &'static std::sync::LazyLock<Option<HeaderValue>>) -> Response {
+    let mut resp = Html(html).into_response();
+    if let Some(hv) = csp.as_ref() {
+        resp.headers_mut().insert(header::CONTENT_SECURITY_POLICY, hv.clone());
+    }
+    resp
+}
+
+static CHECKOUT_CSP: std::sync::LazyLock<Option<HeaderValue>> =
+    std::sync::LazyLock::new(|| build_strict_csp_header(CHECKOUT_HTML));
+static LINK_CSP: std::sync::LazyLock<Option<HeaderValue>> =
+    std::sync::LazyLock::new(|| build_strict_csp_header(LINK_HTML));
+static ADMIN_CSP: std::sync::LazyLock<Option<HeaderValue>> =
+    std::sync::LazyLock::new(|| build_strict_csp_header(ADMIN_HTML));
 
 async fn serve_webui_font() -> Response {
     (
@@ -171,15 +199,15 @@ async fn serve_webui_font() -> Response {
 }
 
 async fn serve_checkout_html() -> Response {
-    html_with_strict_csp(CHECKOUT_HTML)
+    html_with_cached_csp(CHECKOUT_HTML, &CHECKOUT_CSP)
 }
 
 async fn serve_link_html() -> Response {
-    html_with_strict_csp(LINK_HTML)
+    html_with_cached_csp(LINK_HTML, &LINK_CSP)
 }
 
 async fn serve_admin_html() -> Response {
-    html_with_strict_csp(ADMIN_HTML)
+    html_with_cached_csp(ADMIN_HTML, &ADMIN_CSP)
 }
 
 async fn healthz(State(state): State<Arc<AppState>>) -> Result<Json<serde_json::Value>, ServerError> {
