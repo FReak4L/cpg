@@ -39,7 +39,7 @@ jobs:
       - name: Sync Cargo.lock Workspace Versions on Release PR
         if: ${{ steps.release.outputs.pr != '' && steps.release.outputs.release_created != 'true' }}
         run: |
-          cargo update --workspace --offline
+          cargo update --workspace
           if ! git diff --quiet Cargo.lock; then
             git config user.name "github-actions[bot]"
             git config user.email "41898282+github-actions[bot]@users.noreply.github.com"

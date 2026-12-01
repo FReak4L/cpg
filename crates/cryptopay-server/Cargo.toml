@@ -35,6 +35,11 @@ url.workspace = true
 uuid.workspace = true
 zeroize.workspace = true
 
+[build-dependencies]
+brotli = { version = "8", default-features = false, features = ["std"] }
+flate2 = { version = "1", default-features = false, features = ["rust_backend"] }
+serde_json.workspace = true
+
 [dev-dependencies]
 getrandom.workspace = true
 totp-rs.workspace = true
