@@ -1,5 +1,18 @@
 # Changelog
 
+## [0.1.2](https://github.com/FReak4L/cpg/compare/v0.1.1...v0.1.2) (2026-12-01)
+
+
+### Features
+
+* **webui:** borderless stepper, calm status animation, checkmark step 3 & softer light palette ([#9](https://github.com/FReak4L/cpg/issues/9)) ([6673807](https://github.com/FReak4L/cpg/commit/667380780e9f48d3fa7683880029e972caac1e20))
+* **webui:** sharpen subtle security micro-dot background & card-to-canvas contrast ([#10](https://github.com/FReak4L/cpg/issues/10)) ([e2c79e0](https://github.com/FReak4L/cpg/commit/e2c79e05558733935eb3929136b93fb849708b93))
+
+
+### Performance
+
+* **ci:** make GitHub Actions PR checks blazingly fast (~45s) ([#7](https://github.com/FReak4L/cpg/issues/7)) ([8e18e6b](https://github.com/FReak4L/cpg/commit/8e18e6bea574cd4c36fd63c85ddb38f8a7430537))
+
 ## [0.1.1](https://github.com/FReak4L/cpg/compare/v0.1.0...v0.1.1) (2026-11-30)
 
 
