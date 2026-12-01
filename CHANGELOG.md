@@ -1,5 +1,26 @@
 # Changelog
 
+## [0.1.3](https://github.com/FReak4L/cpg/compare/v0.1.2...v0.1.3) (2026-12-01)
+
+
+### Features
+
+* **i18n:** [Stack 1/2] modular 13-locale JSON catalog & hardened /v1/i18n endpoint ([#13](https://github.com/FReak4L/cpg/issues/13)) ([3b4bb87](https://github.com/FReak4L/cpg/commit/3b4bb8779730e2109d82b6591983e19c8a912587))
+* **security,webui,ci:** real Ed25519 checkout status, Cloudflare email receipt, concise trust copy & Sigstore release signing ([#19](https://github.com/FReak4L/cpg/issues/19)) ([ba21662](https://github.com/FReak4L/cpg/commit/ba216623d86bea888f2709f7acf9792a4b8f863b))
+* **webui:** add 13-language colored SVG flag menu & hardened modular i18n loader ([#15](https://github.com/FReak4L/cpg/issues/15)) ([db27190](https://github.com/FReak4L/cpg/commit/db2719070215101d04505f3f74ea4a6244c6a9ef))
+
+
+### Bug Fixes
+
+* **security,ci:** complete RFC 9110 Accept-Encoding, Release Please sync, CodeQL PR SAST, and Rust fuzz targets ([#18](https://github.com/FReak4L/cpg/issues/18)) ([a282219](https://github.com/FReak4L/cpg/commit/a282219411c40fcd8a2a0b332c464ef3ad43cf0a))
+* **security,ci:** resolve CodeRabbit audit findings and gate LTR font download ([#16](https://github.com/FReak4L/cpg/issues/16)) ([fcaac1b](https://github.com/FReak4L/cpg/commit/fcaac1b12507f7c5627f628a469591d6c36ff572))
+* **security:** resolve CodeQL and OpenSSF Scorecard code-scanning alerts ([#11](https://github.com/FReak4L/cpg/issues/11)) ([87108f5](https://github.com/FReak4L/cpg/commit/87108f51869e24325a8b07ff4e0ec94da282ada4))
+
+
+### Performance
+
+* **webui:** [Stack B/2] build-time Brotli-11/Gzip-9 pre-compression & zero-font LTR delivery ([#17](https://github.com/FReak4L/cpg/issues/17)) ([6dd8820](https://github.com/FReak4L/cpg/commit/6dd8820f4b44376d158b4a637a15f2523a7a0e56))
+
 ## [0.1.2](https://github.com/FReak4L/cpg/compare/v0.1.1...v0.1.2) (2026-12-01)
 
 
