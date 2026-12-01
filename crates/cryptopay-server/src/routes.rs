@@ -11,7 +11,9 @@ use axum::http::request::Parts;
 use axum::http::{Method, StatusCode};
 use axum::middleware::{self, Next};
 use axum::response::sse::{Event, KeepAlive, Sse};
-use axum::response::{Html, IntoResponse, Response};
+#[cfg(test)]
+use axum::response::Html;
+use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
 use axum::{Json, Router};
 use base64::Engine as _;
@@ -172,8 +174,79 @@ fn html_with_strict_csp(html: &'static str) -> Response {
     resp
 }
 
-fn html_with_cached_csp(html: &'static str, csp: &'static std::sync::LazyLock<Option<HeaderValue>>) -> Response {
-    let mut resp = Html(html).into_response();
+mod precompressed {
+    include!(concat!(env!("OUT_DIR"), "/precompressed.rs"));
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum WireEncoding {
+    Brotli,
+    Gzip,
+    Identity,
+}
+
+/// Parses RFC 9110 `Accept-Encoding`, preferring `br` over `gzip` over `identity` while honoring `q=0`.
+fn negotiate_encoding(headers: &HeaderMap) -> WireEncoding {
+    let mut allow_br = false;
+    let mut allow_gz = false;
+    for raw in headers.get_all(header::ACCEPT_ENCODING).iter().filter_map(|v| v.to_str().ok()) {
+        for part in raw.split(',') {
+            let mut segs = part.split(';');
+            let coding = segs.next().unwrap_or("").trim().to_ascii_lowercase();
+            let mut rejected = false;
+            for param in segs {
+                if let Some((k, v)) = param.split_once('=')
+                    && k.trim().eq_ignore_ascii_case("q")
+                {
+                    let val = v.trim();
+                    if !val.is_empty() && val.chars().all(|c| matches!(c, '0' | '.')) {
+                        rejected = true;
+                    }
+                }
+            }
+            if !rejected {
+                if coding == "br" {
+                    allow_br = true;
+                } else if coding == "gzip" {
+                    allow_gz = true;
+                }
+            }
+        }
+    }
+    if allow_br {
+        WireEncoding::Brotli
+    } else if allow_gz {
+        WireEncoding::Gzip
+    } else {
+        WireEncoding::Identity
+    }
+}
+
+fn html_with_cached_csp(
+    headers: &HeaderMap,
+    raw: &'static str,
+    br: &'static [u8],
+    gz: &'static [u8],
+    csp: &'static std::sync::LazyLock<Option<HeaderValue>>,
+) -> Response {
+    let (body, encoding): (&'static [u8], Option<&'static str>) = match negotiate_encoding(headers) {
+        WireEncoding::Brotli => (br, Some("br")),
+        WireEncoding::Gzip => (gz, Some("gzip")),
+        WireEncoding::Identity => (raw.as_bytes(), None),
+    };
+    let mut resp = (
+        StatusCode::OK,
+        [
+            (header::CONTENT_TYPE, "text/html; charset=utf-8"),
+            (header::VARY, "Accept-Encoding"),
+        ],
+        body,
+    )
+        .into_response();
+    if let Some(enc) = encoding {
+        resp.headers_mut()
+            .insert(header::CONTENT_ENCODING, HeaderValue::from_static(enc));
+    }
     if let Some(hv) = csp.as_ref() {
         resp.headers_mut().insert(header::CONTENT_SECURITY_POLICY, hv.clone());
     }
@@ -201,31 +274,68 @@ async fn serve_webui_font() -> Response {
 
 async fn serve_i18n_bundle(
     ClientIp(ip): ClientIp,
+    headers: HeaderMap,
     Path(lang): Path<String>,
 ) -> Result<Response, ServerError> {
     crate::i18n::check_i18n_rate_limit(ip).await?;
     let locale = crate::i18n::Locale::from_code(&lang).ok_or(ServerError::NotFound)?;
-    Ok((
+    let code = locale.meta().code;
+    let (body, encoding): (&'static [u8], Option<&'static str>) = match negotiate_encoding(&headers) {
+        WireEncoding::Brotli => (
+            precompressed::locale_br(code).unwrap_or_else(|| locale.minified_json().as_bytes()),
+            precompressed::locale_br(code).map(|_| "br"),
+        ),
+        WireEncoding::Gzip => (
+            precompressed::locale_gz(code).unwrap_or_else(|| locale.minified_json().as_bytes()),
+            precompressed::locale_gz(code).map(|_| "gzip"),
+        ),
+        WireEncoding::Identity => (locale.minified_json().as_bytes(), None),
+    };
+    let mut resp = (
+        StatusCode::OK,
         [
             (header::CONTENT_TYPE, "application/json; charset=utf-8"),
             (header::CACHE_CONTROL, "public, max-age=86400, immutable"),
             (header::VARY, "Accept-Encoding"),
         ],
-        locale.minified_json(),
+        body,
     )
-        .into_response())
+        .into_response();
+    if let Some(enc) = encoding {
+        resp.headers_mut()
+            .insert(header::CONTENT_ENCODING, HeaderValue::from_static(enc));
+    }
+    Ok(resp)
 }
 
-async fn serve_checkout_html() -> Response {
-    html_with_cached_csp(CHECKOUT_HTML, &CHECKOUT_CSP)
+async fn serve_checkout_html(headers: HeaderMap) -> Response {
+    html_with_cached_csp(
+        &headers,
+        CHECKOUT_HTML,
+        precompressed::CHECKOUT_HTML_BR,
+        precompressed::CHECKOUT_HTML_GZ,
+        &CHECKOUT_CSP,
+    )
 }
 
-async fn serve_link_html() -> Response {
-    html_with_cached_csp(LINK_HTML, &LINK_CSP)
+async fn serve_link_html(headers: HeaderMap) -> Response {
+    html_with_cached_csp(
+        &headers,
+        LINK_HTML,
+        precompressed::LINK_HTML_BR,
+        precompressed::LINK_HTML_GZ,
+        &LINK_CSP,
+    )
 }
 
-async fn serve_admin_html() -> Response {
-    html_with_cached_csp(ADMIN_HTML, &ADMIN_CSP)
+async fn serve_admin_html(headers: HeaderMap) -> Response {
+    html_with_cached_csp(
+        &headers,
+        ADMIN_HTML,
+        precompressed::ADMIN_HTML_BR,
+        precompressed::ADMIN_HTML_GZ,
+        &ADMIN_CSP,
+    )
 }
 
 async fn healthz(State(state): State<Arc<AppState>>) -> Result<Json<serde_json::Value>, ServerError> {
@@ -2014,6 +2124,59 @@ mod webui_csp_tests {
         for (name, html) in [("checkout.html", CHECKOUT_HTML), ("link.html", LINK_HTML), ("admin.html", ADMIN_HTML)] {
             assert!(html.contains("unicode-range:"), "{name} must gate Persian font via unicode-range");
         }
+    }
+
+    #[test]
+    fn precompressed_webui_and_i18n_enforce_tight_wire_budgets_and_encoding_negotiation() {
+        // Verify compile-time Brotli-11 & Gzip-9 wire size budgets
+        assert!(
+            precompressed::CHECKOUT_HTML_BR.len() < 16 * 1024,
+            "checkout.html br too large: {}B",
+            precompressed::CHECKOUT_HTML_BR.len()
+        );
+        assert!(
+            precompressed::LINK_HTML_BR.len() < 2600,
+            "link.html br too large: {}B",
+            precompressed::LINK_HTML_BR.len()
+        );
+        assert!(
+            precompressed::ADMIN_HTML_BR.len() < 4600,
+            "admin.html br too large: {}B",
+            precompressed::ADMIN_HTML_BR.len()
+        );
+        assert!(precompressed::CHECKOUT_HTML_BR.len() < precompressed::CHECKOUT_HTML_GZ.len());
+
+        for locale in crate::i18n::SUPPORTED_LOCALES {
+            let code = locale.meta().code;
+            let br = precompressed::locale_br(code).expect("missing br locale");
+            let gz = precompressed::locale_gz(code).expect("missing gz locale");
+            assert!(br.len() < 1600, "locale {code} br exceeded 1.6KB: {}B", br.len());
+            assert!(br.len() <= gz.len(), "locale {code} br larger than gz");
+        }
+
+        // Verify RFC 9110 Accept-Encoding negotiation including q=0 rejection
+        let mut h = HeaderMap::new();
+        assert_eq!(negotiate_encoding(&h), WireEncoding::Identity);
+        h.insert(header::ACCEPT_ENCODING, HeaderValue::from_static("gzip, deflate, br"));
+        assert_eq!(negotiate_encoding(&h), WireEncoding::Brotli);
+        h.insert(header::ACCEPT_ENCODING, HeaderValue::from_static("br;q=0, gzip;q=1"));
+        assert_eq!(negotiate_encoding(&h), WireEncoding::Gzip);
+        h.insert(header::ACCEPT_ENCODING, HeaderValue::from_static("br;q=0.0, gzip;q=0"));
+        assert_eq!(negotiate_encoding(&h), WireEncoding::Identity);
+
+        // Verify cached SHA-256 CSP + Content-Encoding + Vary headers stay intact
+        let mut bh = HeaderMap::new();
+        bh.insert(header::ACCEPT_ENCODING, HeaderValue::from_static("br, gzip"));
+        let resp = html_with_cached_csp(
+            &bh,
+            CHECKOUT_HTML,
+            precompressed::CHECKOUT_HTML_BR,
+            precompressed::CHECKOUT_HTML_GZ,
+            &CHECKOUT_CSP,
+        );
+        assert_eq!(resp.headers().get(header::CONTENT_ENCODING).and_then(|v| v.to_str().ok()), Some("br"));
+        assert_eq!(resp.headers().get(header::VARY).and_then(|v| v.to_str().ok()), Some("Accept-Encoding"));
+        assert!(resp.headers().get(header::CONTENT_SECURITY_POLICY).is_some());
     }
 
     #[test]
