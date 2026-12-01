@@ -691,6 +691,9 @@ async fn submit_checkout_txid(
         final_state.is_settled() || final_state == cryptopay_types::InvoiceState::QuarantinedAmlHold;
     let snap = build_checkout_snapshot(&state, final_row).await?;
     broadcast_snapshot(&state, &snap, is_terminal);
+    if final_state.is_settled() {
+        broadcast_settled_parent_if_any(&state, &snap.id).await;
+    }
     Ok(Json(snap))
 }
 
@@ -1748,6 +1751,15 @@ pub(crate) fn broadcast_snapshot(state: &AppState, snap: &CheckoutSnapshotDto, i
             payload_json,
             is_terminal,
         });
+    }
+}
+
+/// Broadcasts & triggers armed email receipts for a parent invoice that auto-settled via a delta top-up child.
+pub(crate) async fn broadcast_settled_parent_if_any(state: &AppState, child_invoice_id: &str) {
+    if let Ok(Some(parent)) = repo::get_settled_parent_invoice(&state.pool, child_invoice_id).await
+        && let Ok(parent_snap) = build_checkout_snapshot(state, parent).await
+    {
+        broadcast_snapshot(state, &parent_snap, true);
     }
 }
 

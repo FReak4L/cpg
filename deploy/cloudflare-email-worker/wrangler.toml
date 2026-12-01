@@ -8,8 +8,6 @@ workers_dev = false
 ALLOWED_CANONICAL_ORIGIN = "https://pay.yourdomain.com"
 # Strictly authenticated sender address on your Cloudflare-managed domain.
 MAIL_FROM = "receipts@yourdomain.com"
-# Supported providers: "resend" or "postmark"
-MAIL_PROVIDER = "resend"
 
 # Secrets (NEVER commit! Set with `wrangler secret put`):
 # - wrangler secret put CRYPTOPAY_EMAIL_HMAC_SECRET   # 64+ hex chars, identical to server env

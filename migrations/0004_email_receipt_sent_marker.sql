@@ -1,10 +1,12 @@
 -- ============================================================================
--- CryptoPay Gateway — Migration 0004: Durable Zero-PII Email Receipt Marker
--- Records ONLY a timestamp marker (never an email address) so confirmed
--- invoices enforce a durable, restart-safe, once-per-invoice receipt cap.
+-- CryptoPay Gateway — Migration 0004: Durable Zero-PII Email Receipt Lease & Marker
+-- Records ONLY timestamps (never email addresses):
+--   - email_receipt_claimed_at: recoverable 120s in-progress dispatch lease
+--   - email_receipt_sent_at: finalized durable once-per-invoice delivery marker
 -- ============================================================================
 
 ALTER TABLE invoices
+    ADD COLUMN IF NOT EXISTS email_receipt_claimed_at TIMESTAMPTZ,
     ADD COLUMN IF NOT EXISTS email_receipt_sent_at TIMESTAMPTZ;
 
 INSERT INTO schema_migrations (version)

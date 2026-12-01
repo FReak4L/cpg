@@ -14,7 +14,7 @@ const MAX_BODY_BYTES = 8192;
 const MAX_SKEW_SECS = 60;
 const STRICT_EMAIL_RE = /^[A-Za-z0-9._+-]{1,64}@[A-Za-z0-9-]+(?:\.[A-Za-z0-9-]+)*\.[A-Za-z]{2,24}$/;
 const STRICT_PASETO_RE = /^v4\.public\.[A-Za-z0-9_-]{40,2048}(?:\.[A-Za-z0-9_-]{1,512})?$/;
-const STRICT_IDEM_RE = /^[A-Za-z0-9:_-]{4,128}$/;
+const STRICT_INVOICE_RE = /^[A-Za-z0-9_-]{4,64}$/;
 
 const JSON_HEADERS = {
   "Content-Type": "application/json; charset=utf-8",
@@ -119,40 +119,17 @@ function buildReceiptEmail(payload, pinnedOrigin, paseto) {
   return { subject, text, html };
 }
 
-async function sendViaProvider(env, { from, to, subject, text, html, idempotencyKey }) {
-  const provider = (env.MAIL_PROVIDER || "resend").toLowerCase();
-  const signal = AbortSignal.timeout(7000);
-  if (provider === "postmark") {
-    return fetch("https://api.postmarkapp.com/email", {
-      method: "POST",
-      signal,
-      headers: {
-        "Content-Type": "application/json",
-        Accept: "application/json",
-        "X-Postmark-Server-Token": env.MAIL_API_KEY,
-      },
-      body: JSON.stringify({
-        From: from,
-        To: to,
-        Subject: subject,
-        TextBody: text,
-        HtmlBody: html,
-        MessageStream: "outbound",
-      }),
-    });
-  }
-  // Default: Resend transactional API (DKIM/SPF/DMARC verified on Cloudflare DNS)
-  const headers = {
-    "Content-Type": "application/json",
-    Authorization: `Bearer ${env.MAIL_API_KEY}`,
-  };
-  if (idempotencyKey) {
-    headers["Idempotency-Key"] = idempotencyKey;
-  }
+async function sendViaResend(env, { from, to, subject, text, html, idempotencyKey }) {
+  // Strictly uses Resend transactional API with native Idempotency-Key derived from the
+  // HMAC-authenticated invoice_id so retries after ambiguous timeouts never double-send.
   return fetch("https://api.resend.com/emails", {
     method: "POST",
-    signal,
-    headers,
+    signal: AbortSignal.timeout(7000),
+    headers: {
+      "Content-Type": "application/json",
+      Authorization: `Bearer ${env.MAIL_API_KEY}`,
+      "Idempotency-Key": idempotencyKey,
+    },
     body: JSON.stringify({ from, to: [to], subject, text, html }),
   });
 }
@@ -210,16 +187,20 @@ export default {
       return jsonResp(500, { error: "relay_misconfigured" });
     }
 
+    const invoiceId = typeof payload.invoice_id === "string" ? payload.invoice_id.trim() : "";
+    if (!STRICT_INVOICE_RE.test(invoiceId)) {
+      return jsonResp(400, { error: "invalid_invoice_id" });
+    }
     const pasetoRaw = typeof payload.paseto_receipt === "string" ? payload.paseto_receipt.trim() : "";
     if (!STRICT_PASETO_RE.test(pasetoRaw)) {
       return jsonResp(400, { error: "invalid_paseto_receipt" });
     }
 
-    const rawIdem = (request.headers.get("X-CryptoPay-Idempotency-Key") || "").trim();
-    const idempotencyKey = STRICT_IDEM_RE.test(rawIdem) ? rawIdem : "";
+    // Derive idempotency key strictly from the HMAC-authenticated invoice_id (never an unsigned header).
+    const idempotencyKey = `receipt:${invoiceId}`;
 
     const email = buildReceiptEmail(payload, pinnedOrigin, pasetoRaw);
-    const upstream = await sendViaProvider(env, { from, to, idempotencyKey, ...email });
+    const upstream = await sendViaResend(env, { from, to, idempotencyKey, ...email });
     if (!upstream.ok) {
       return jsonResp(502, { error: "upstream_mail_error" });
     }

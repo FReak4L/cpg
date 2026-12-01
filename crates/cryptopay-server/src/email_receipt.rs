@@ -37,7 +37,7 @@ use zeroize::Zeroizing;
 use crate::error::ServerError;
 use crate::guards::GcraRateLimiter;
 use crate::i18n::Locale;
-use crate::repo;
+use crate::repo::{self, EmailReceiptClaim};
 use crate::routes::{CheckoutSnapshotDto, ClientIp, build_checkout_snapshot};
 use crate::state::AppState;
 
@@ -408,7 +408,20 @@ pub async fn register_or_send_email_receipt(
         validated_email.to_ascii_lowercase().as_bytes(),
     );
     if matches!(snap.status.as_str(), "confirmed" | "overpaid") {
-        return dispatch_paid_now(&state.pool, cfg, &invoice_id, validated_email, recipient_hash, lang, &snap, now_unix).await;
+        if snap.signed_receipt_paseto.as_deref().is_none_or(str::is_empty) {
+            return Err(ServerError::Conflict("signed receipt token not yet available"));
+        }
+        return dispatch_paid_now(
+            &state.pool,
+            cfg,
+            &invoice_id,
+            validated_email,
+            recipient_hash,
+            lang,
+            &snap,
+            now_unix,
+        )
+        .await;
     }
 
     // Unpaid invoice: arm in RAM only (refusing to overwrite an existing armed recipient).
@@ -433,8 +446,8 @@ pub async fn register_or_send_email_receipt(
         );
     }
 
-    // Close arm-vs-confirm race: if invoice confirmed concurrently while arming, dispatch immediately.
-    if let Some(latest_inv) = repo::get_invoice_by_id(&state.pool, &invoice_id).await?
+    // Close arm-vs-confirm race without failing an already-accepted armed registration if DB hiccups.
+    if let Ok(Some(latest_inv)) = repo::get_invoice_by_id(&state.pool, &invoice_id).await
         && matches!(latest_inv.status.as_str(), "confirmed" | "overpaid")
         && let Ok(latest_snap) = build_checkout_snapshot(&state, latest_inv).await
     {
@@ -468,7 +481,7 @@ async fn dispatch_paid_now(
         check_and_record_recipient_budget(&mut reg.recipient_history, &recipient_hash, now_unix)?;
     }
 
-    let claimed = match repo::try_claim_email_receipt_slot(pool, invoice_id).await {
+    let claim = match repo::try_claim_email_receipt_lease(pool, invoice_id).await {
         Ok(c) => c,
         Err(err) => {
             let mut reg = REGISTRY.lock().await;
@@ -476,16 +489,29 @@ async fn dispatch_paid_now(
             return Err(err);
         }
     };
-    if !claimed {
-        let mut reg = REGISTRY.lock().await;
-        undo_recipient_budget_tick(&mut reg.recipient_history, &recipient_hash, now_unix);
-        return Ok((
-            StatusCode::OK,
-            Json(EmailReceiptResponse {
-                status: "already_sent",
-                masked_email: masked,
-            }),
-        ));
+    match claim {
+        EmailReceiptClaim::Claimed => {}
+        EmailReceiptClaim::AlreadySent => {
+            let mut reg = REGISTRY.lock().await;
+            undo_recipient_budget_tick(&mut reg.recipient_history, &recipient_hash, now_unix);
+            return Ok((
+                StatusCode::OK,
+                Json(EmailReceiptResponse {
+                    status: "already_sent",
+                    masked_email: masked,
+                }),
+            ));
+        }
+        EmailReceiptClaim::InProgress => {
+            let mut reg = REGISTRY.lock().await;
+            undo_recipient_budget_tick(&mut reg.recipient_history, &recipient_hash, now_unix);
+            return Err(ServerError::Conflict("email receipt delivery already in progress"));
+        }
+        EmailReceiptClaim::NotPaid => {
+            let mut reg = REGISTRY.lock().await;
+            undo_recipient_budget_tick(&mut reg.recipient_history, &recipient_hash, now_unix);
+            return Err(ServerError::Conflict("invoice is no longer in a confirmed paid state"));
+        }
     }
 
     {
@@ -495,11 +521,13 @@ async fn dispatch_paid_now(
 
     let email_zero = Zeroizing::new(validated_email);
     if let Err(err) = dispatch_to_cloudflare_worker(cfg, &email_zero, lang, snap).await {
-        let _ = repo::release_email_receipt_slot(pool, invoice_id).await;
+        let _ = repo::release_email_receipt_lease(pool, invoice_id).await;
         let mut reg = REGISTRY.lock().await;
         undo_recipient_budget_tick(&mut reg.recipient_history, &recipient_hash, now_unix);
         return Err(err);
     }
+
+    let _ = repo::mark_email_receipt_sent(pool, invoice_id).await;
 
     Ok((
         StatusCode::OK,
@@ -512,10 +540,13 @@ async fn dispatch_paid_now(
 
 /// Fires automatically when an invoice transitions to `confirmed` or `overpaid`.
 ///
-/// Retains the armed entry on recipient cooldown or transient relay failure and retries with
-/// bounded backoff (up to 3 attempts) using an idempotent delivery key (`receipt:{invoice_id}`).
+/// Retains the armed entry on recipient cooldown or transient DB/relay failure and retries with
+/// bounded backoff (up to 3 attempts); the Cloudflare Worker derives a deterministic idempotency
+/// key strictly from the HMAC-authenticated `invoice_id`.
 pub(crate) fn trigger_armed_receipt_if_present(pool: PgPool, snap: &CheckoutSnapshotDto) {
-    if !matches!(snap.status.as_str(), "confirmed" | "overpaid") {
+    if !matches!(snap.status.as_str(), "confirmed" | "overpaid")
+        || snap.signed_receipt_paseto.as_deref().is_none_or(str::is_empty)
+    {
         return;
     }
     let Some(cfg) = EMAIL_CONFIG.as_ref().cloned() else {
@@ -561,36 +592,42 @@ async fn auto_dispatch_loop(pool: PgPool, cfg: EmailReceiptConfig, snap: Checkou
             (item.email.clone(), rhash, item.lang)
         };
 
-        // Step 2: Atomically claim durable DB slot (prevents cross-replica / restart duplicates).
-        let claimed = match repo::try_claim_email_receipt_slot(&pool, &snap.id).await {
-            Ok(true) => true,
-            Ok(false) => {
+        // Step 2: Acquire recoverable 120s DB lease (separates in-progress lease from finalized sent state).
+        match repo::try_claim_email_receipt_lease(&pool, &snap.id).await {
+            Ok(EmailReceiptClaim::Claimed) => {}
+            Ok(EmailReceiptClaim::AlreadySent | EmailReceiptClaim::NotPaid) => {
                 let mut reg = REGISTRY.lock().await;
                 undo_recipient_budget_tick(&mut reg.recipient_history, &recipient_hash, now_unix);
                 reg.armed.remove(&snap.id);
                 return;
             }
-            Err(_) => false,
-        };
-        if !claimed {
-            let mut reg = REGISTRY.lock().await;
-            undo_recipient_budget_tick(&mut reg.recipient_history, &recipient_hash, now_unix);
-            if let Some(item) = reg.armed.get_mut(&snap.id) {
-                item.dispatch_in_flight = false;
+            Ok(EmailReceiptClaim::InProgress) | Err(_) => {
+                let mut reg = REGISTRY.lock().await;
+                undo_recipient_budget_tick(&mut reg.recipient_history, &recipient_hash, now_unix);
+                if let Some(item) = reg.armed.get_mut(&snap.id) {
+                    item.dispatch_in_flight = false;
+                }
+                drop(reg);
+                transient_failures = transient_failures.saturating_add(1);
+                if transient_failures >= MAX_AUTO_DISPATCH_ATTEMPTS {
+                    return;
+                }
+                tokio::time::sleep(Duration::from_secs(15 * u64::from(transient_failures))).await;
+                continue;
             }
-            return;
         }
 
-        // Step 3: Dispatch to Cloudflare Worker with deterministic idempotency key.
+        // Step 3: Dispatch to Cloudflare Worker (Worker enforces idempotency from HMAC-signed invoice_id).
         if dispatch_to_cloudflare_worker(&cfg, &email_zero, lang, &snap)
             .await
             .is_ok()
         {
+            let _ = repo::mark_email_receipt_sent(&pool, &snap.id).await;
             let mut reg = REGISTRY.lock().await;
             reg.armed.remove(&snap.id);
             return;
         }
-        let _ = repo::release_email_receipt_slot(&pool, &snap.id).await;
+        let _ = repo::release_email_receipt_lease(&pool, &snap.id).await;
         {
             let mut reg = REGISTRY.lock().await;
             undo_recipient_budget_tick(&mut reg.recipient_history, &recipient_hash, now_unix);
@@ -641,7 +678,6 @@ async fn dispatch_to_cloudflare_worker(
     let ts = OffsetDateTime::now_utc().unix_timestamp();
     let signing_input = format!("{ts}.{body}");
     let sig = hmac_sha256_hex(&cfg.hmac_secret, signing_input.as_bytes());
-    let idempotency_key = format!("receipt:{}", snap.id);
 
     let client = build_safe_http_client(Duration::from_secs(8))?;
     let resp = client
@@ -649,7 +685,6 @@ async fn dispatch_to_cloudflare_worker(
         .header("Content-Type", "application/json")
         .header("X-CryptoPay-Timestamp", ts.to_string())
         .header("X-CryptoPay-Signature", format!("v1={sig}"))
-        .header("X-CryptoPay-Idempotency-Key", idempotency_key)
         .body(body)
         .send()
         .await
