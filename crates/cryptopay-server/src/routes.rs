@@ -72,8 +72,9 @@ pub fn build_router(state: Arc<AppState>) -> Router {
         // Operational endpoints
         .route("/healthz", get(healthz))
         .route("/metrics", get(metrics))
-        // Embedded zero-CDN WebUI pages & self-hosted variable Persian font
+        // Embedded zero-CDN WebUI pages, modular i18n packs & self-hosted variable font
         .route("/assets/font.woff2", get(serve_webui_font))
+        .route("/v1/i18n/{lang}", get(serve_i18n_bundle))
         .route("/pay/{id}", get(serve_checkout_html))
         .route("/l/{id}", get(serve_link_html))
         .route("/admin", get(serve_admin_html))
@@ -196,6 +197,18 @@ async fn serve_webui_font() -> Response {
         WEBUI_FONT_WOFF2,
     )
         .into_response()
+}
+
+async fn serve_i18n_bundle(Path(lang): Path<String>) -> Result<Response, ServerError> {
+    let locale = crate::i18n::Locale::from_code(&lang).ok_or(ServerError::NotFound)?;
+    Ok((
+        [
+            (header::CONTENT_TYPE, "application/json; charset=utf-8"),
+            (header::CACHE_CONTROL, "public, max-age=86400, immutable"),
+        ],
+        locale.minified_json(),
+    )
+        .into_response())
 }
 
 async fn serve_checkout_html() -> Response {
