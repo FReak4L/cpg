@@ -49,8 +49,11 @@ pub const V54_MIGRATION_SQL: &str =
 /// Embedded additive Order Context Image URL migration (`migrations/0003_order_context_image.sql`).
 pub const ORDER_IMAGE_MIGRATION_SQL: &str =
     include_str!("../../../migrations/0003_order_context_image.sql");
+/// Embedded additive zero-PII Email Receipt delivery marker (`migrations/0004_email_receipt_sent_marker.sql`).
+pub const EMAIL_RECEIPT_MARKER_MIGRATION_SQL: &str =
+    include_str!("../../../migrations/0004_email_receipt_sent_marker.sql");
 
-/// Applies `0001_init.sql`, `0002_v54_airlock_risk_antiphishing.sql`, and `0003_order_context_image.sql` idempotently via `schema_migrations`.
+/// Applies migrations `0001` through `0004` idempotently via `schema_migrations`.
 pub async fn ensure_schema(pool: &PgPool) -> Result<(), ServerError> {
     let has_invoices: bool = sqlx::query_scalar(
         "SELECT EXISTS (SELECT 1 FROM information_schema.tables WHERE table_schema = 'public' AND table_name = 'invoices')",
@@ -85,6 +88,53 @@ pub async fn ensure_schema(pool: &PgPool) -> Result<(), ServerError> {
     if !img_applied {
         sqlx::raw_sql(ORDER_IMAGE_MIGRATION_SQL).execute(pool).await?;
     }
+    let em_applied: bool = sqlx::query_scalar(
+        "SELECT EXISTS (SELECT 1 FROM schema_migrations WHERE version = '0004_email_receipt_sent_marker')",
+    )
+    .fetch_one(pool)
+    .await?;
+    if !em_applied {
+        sqlx::raw_sql(EMAIL_RECEIPT_MARKER_MIGRATION_SQL)
+            .execute(pool)
+            .await?;
+    }
+    Ok(())
+}
+
+/// Atomically claims the durable once-per-invoice email receipt slot for a paid invoice.
+/// Returns `Ok(true)` if this caller claimed the slot, or `Ok(false)` if already sent or not paid.
+pub async fn try_claim_email_receipt_slot(pool: &PgPool, invoice_id: &str) -> Result<bool, ServerError> {
+    let claimed: Option<String> = sqlx::query_scalar(
+        "UPDATE invoices
+         SET email_receipt_sent_at = NOW()
+         WHERE id = $1
+           AND status IN ('confirmed', 'overpaid')
+           AND email_receipt_sent_at IS NULL
+         RETURNING id",
+    )
+    .bind(invoice_id)
+    .fetch_optional(pool)
+    .await?;
+    Ok(claimed.is_some())
+}
+
+/// Returns `true` if the durable zero-PII email receipt marker is already set on `invoice_id`.
+pub async fn is_email_receipt_sent(pool: &PgPool, invoice_id: &str) -> Result<bool, ServerError> {
+    let sent: Option<bool> = sqlx::query_scalar(
+        "SELECT email_receipt_sent_at IS NOT NULL FROM invoices WHERE id = $1",
+    )
+    .bind(invoice_id)
+    .fetch_optional(pool)
+    .await?;
+    Ok(sent.unwrap_or(false))
+}
+
+/// Releases the durable email receipt slot if outbound relay dispatch failed cleanly.
+pub async fn release_email_receipt_slot(pool: &PgPool, invoice_id: &str) -> Result<(), ServerError> {
+    sqlx::query("UPDATE invoices SET email_receipt_sent_at = NULL WHERE id = $1")
+        .bind(invoice_id)
+        .execute(pool)
+        .await?;
     Ok(())
 }
 

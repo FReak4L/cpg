@@ -1741,7 +1741,7 @@ async fn verify_ton_quorum(
 }
 
 pub(crate) fn broadcast_snapshot(state: &AppState, snap: &CheckoutSnapshotDto, is_terminal: bool) {
-    crate::email_receipt::trigger_armed_receipt_if_present(snap);
+    crate::email_receipt::trigger_armed_receipt_if_present(state.pool.clone(), snap);
     if let Ok(payload_json) = serde_json::to_string(snap) {
         let _ = state.sse_tx.send(InvoiceBroadcast {
             invoice_id: snap.id.clone(),

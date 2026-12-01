@@ -29,13 +29,16 @@ Configure these DNS records on Cloudflare (DNS-only / gray cloud for mail record
 
 ## 3. Cloudflare WAF & Worker Deployment
 
-1. Deploy `deploy/cloudflare-email-worker/` on a dedicated route (e.g. `https://mail-relay.yourdomain.com/receipt`) with `workers_dev = false`.
-2. Set secrets via `wrangler secret put CRYPTOPAY_EMAIL_HMAC_SECRET` and `wrangler secret put MAIL_API_KEY`.
-3. Add a Cloudflare WAF Custom Rule on `mail-relay.yourdomain.com` allowing **only** your CryptoPay server egress IP(s) and blocking all other traffic with `403`.
-4. Add a Cloudflare Rate Limiting Rule on `POST /v1/checkout/*/email-receipt` (`5 requests / 10 min / IP`).
-5. Set on `cryptopay-server`:
+1. Edit `deploy/cloudflare-email-worker/wrangler.toml` **before deploying**:
+   - Set `ALLOWED_CANONICAL_ORIGIN` to your exact checkout origin (e.g. `https://pay.yourdomain.com`) — placeholder values will be rejected with `403 origin_mismatch`.
+   - Set `MAIL_FROM` to your authenticated sender address (e.g. `receipts@yourdomain.com`). The Worker uses `env.MAIL_FROM` exclusively and never trusts any sender field from HTTP payloads.
+2. Deploy `deploy/cloudflare-email-worker/` on a dedicated route (e.g. `https://mail-relay.yourdomain.com/receipt`) with `workers_dev = false`.
+3. Set secrets via `wrangler secret put CRYPTOPAY_EMAIL_HMAC_SECRET` and `wrangler secret put MAIL_API_KEY`.
+4. Add a Cloudflare WAF Custom Rule on `mail-relay.yourdomain.com` allowing **only** your CryptoPay server egress IP(s) and blocking all other traffic with `403`.
+5. Add a Cloudflare Rate Limiting Rule on `POST /v1/checkout/*/email-receipt` (`5 requests / 10 min / IP`).
+6. Set on `cryptopay-server`:
    ```bash
    CRYPTOPAY_EMAIL_WEBHOOK_URL=https://mail-relay.yourdomain.com/receipt
    CRYPTOPAY_EMAIL_HMAC_SECRET=<64-hex-char-random-secret>
-   CRYPTOPAY_EMAIL_FROM=receipts@yourdomain.com
    ```
+   (Each dispatched invoice also sets a durable zero-PII `email_receipt_sent_at` timestamp in PostgreSQL and forwards `X-CryptoPay-Idempotency-Key: receipt:{invoice_id}` for idempotent delivery.)

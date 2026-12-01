@@ -13,6 +13,8 @@
 const MAX_BODY_BYTES = 8192;
 const MAX_SKEW_SECS = 60;
 const STRICT_EMAIL_RE = /^[A-Za-z0-9._+-]{1,64}@[A-Za-z0-9-]+(?:\.[A-Za-z0-9-]+)*\.[A-Za-z]{2,24}$/;
+const STRICT_PASETO_RE = /^v4\.public\.[A-Za-z0-9_-]{40,2048}(?:\.[A-Za-z0-9_-]{1,512})?$/;
+const STRICT_IDEM_RE = /^[A-Za-z0-9:_-]{4,128}$/;
 
 const JSON_HEADERS = {
   "Content-Type": "application/json; charset=utf-8",
@@ -68,14 +70,13 @@ async function verifyHmac(secretHex, timestamp, rawBody, sigHeader) {
   return crypto.subtle.verify("HMAC", key, sigBytes, data);
 }
 
-function buildReceiptEmail(payload, pinnedOrigin) {
+function buildReceiptEmail(payload, pinnedOrigin, paseto) {
   const merchant = sanitizeLine(payload.merchant_name, 80) || "Merchant";
   const invoiceId = sanitizeLine(payload.invoice_id, 64);
   const amount = sanitizeLine(payload.display_amount, 48);
   const chain = sanitizeLine(payload.chain, 32).toUpperCase();
   const asset = sanitizeLine(payload.asset, 16).toUpperCase();
   const confirmedAt = sanitizeLine(payload.confirmed_at, 40);
-  const paseto = sanitizeLine(payload.paseto_receipt, 512);
   const isFa = payload.lang === "fa";
 
   const subject = isFa
@@ -118,7 +119,7 @@ function buildReceiptEmail(payload, pinnedOrigin) {
   return { subject, text, html };
 }
 
-async function sendViaProvider(env, { from, to, subject, text, html }) {
+async function sendViaProvider(env, { from, to, subject, text, html, idempotencyKey }) {
   const provider = (env.MAIL_PROVIDER || "resend").toLowerCase();
   const signal = AbortSignal.timeout(7000);
   if (provider === "postmark") {
@@ -141,13 +142,17 @@ async function sendViaProvider(env, { from, to, subject, text, html }) {
     });
   }
   // Default: Resend transactional API (DKIM/SPF/DMARC verified on Cloudflare DNS)
+  const headers = {
+    "Content-Type": "application/json",
+    Authorization: `Bearer ${env.MAIL_API_KEY}`,
+  };
+  if (idempotencyKey) {
+    headers["Idempotency-Key"] = idempotencyKey;
+  }
   return fetch("https://api.resend.com/emails", {
     method: "POST",
     signal,
-    headers: {
-      "Content-Type": "application/json",
-      Authorization: `Bearer ${env.MAIL_API_KEY}`,
-    },
+    headers,
     body: JSON.stringify({ from, to: [to], subject, text, html }),
   });
 }
@@ -205,8 +210,16 @@ export default {
       return jsonResp(500, { error: "relay_misconfigured" });
     }
 
-    const email = buildReceiptEmail(payload, pinnedOrigin);
-    const upstream = await sendViaProvider(env, { from, to, ...email });
+    const pasetoRaw = typeof payload.paseto_receipt === "string" ? payload.paseto_receipt.trim() : "";
+    if (!STRICT_PASETO_RE.test(pasetoRaw)) {
+      return jsonResp(400, { error: "invalid_paseto_receipt" });
+    }
+
+    const rawIdem = (request.headers.get("X-CryptoPay-Idempotency-Key") || "").trim();
+    const idempotencyKey = STRICT_IDEM_RE.test(rawIdem) ? rawIdem : "";
+
+    const email = buildReceiptEmail(payload, pinnedOrigin, pasetoRaw);
+    const upstream = await sendViaProvider(env, { from, to, idempotencyKey, ...email });
     if (!upstream.ok) {
       return jsonResp(502, { error: "upstream_mail_error" });
     }

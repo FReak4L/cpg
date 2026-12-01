@@ -4,16 +4,19 @@
 //! 1. **Payment-gated dispatch (zero unpaid email bombing):** If the invoice is not yet
 //!    `confirmed`/`overpaid`, the validated address is held ONLY in bounded RAM (`Zeroizing<String>`)
 //!    and NEVER sent until blockchain confirmation occurs. Plaintext emails never touch PostgreSQL or logs.
-//! 2. **Hard per-invoice cap (max 1 send ever):** An invoice can trigger at most one receipt email.
-//! 3. **Blinded per-recipient global cooldown:** Keyed by `HMAC-SHA256(secret, lowercase_email)`
+//! 2. **Durable once-per-invoice cap (`email_receipt_sent_at`):** Atomic PostgreSQL timestamp marker
+//!    (zero PII) enforces at most one receipt email per invoice across restarts, replicas, and >24h.
+//! 3. **No armed-recipient hijacking:** Once armed for an invoice, a second caller cannot overwrite it.
+//! 4. **Blinded per-recipient global cooldown:** Keyed by `HMAC-SHA256(secret, lowercase_email)`
 //!    — max 1 email per 5 minutes and 3 emails per hour across ALL invoices globally.
-//! 4. **Dedicated bounded per-IP GCRA limiter** (isolated from `public_limiter`).
-//! 5. **Mandatory scoped single-use MIT ALTCHA SHA-256 `PoW`** (`scope = email:{invoice_id}`) with
+//! 5. **Dedicated bounded per-IP GCRA limiter** (isolated from `public_limiter`).
+//! 6. **Mandatory scoped single-use MIT ALTCHA SHA-256 `PoW`** (`scope = email:{invoice_id}`) with
 //!    bounded replay cache preventing reuse of solved challenges.
-//! 6. **Strict origin/CSRF lock** (`Sec-Fetch-Site: same-origin` & `Origin == canonical_origin`).
-//! 7. **Fixed server-rendered schema + Post-DNS SSRF blocker + HMAC-SHA256 webhook signature:**
+//! 7. **Strict origin/CSRF lock** (`Sec-Fetch-Site: same-origin` & `Origin == canonical_origin`).
+//! 8. **Fixed server-rendered schema + Post-DNS SSRF blocker + HMAC-SHA256 webhook signature + idempotency key:**
 //!    Client never controls subject, body, links, or sender. Outbound webhook calls are strictly
-//!    `https://`, Post-DNS SSRF validated, and signed with `X-CryptoPay-Timestamp` + `X-CryptoPay-Signature`.
+//!    `https://`, Post-DNS SSRF validated, signed with `X-CryptoPay-Timestamp` + `X-CryptoPay-Signature`,
+//!    and tagged with `X-CryptoPay-Idempotency-Key: receipt:{invoice_id}`.
 
 use std::collections::{HashMap, VecDeque};
 use std::sync::{Arc, LazyLock};
@@ -26,6 +29,7 @@ use cryptopay_chains::ssrf::{build_safe_http_client, validate_public_url};
 use cryptopay_risk::{AltchaSolution, verify_altcha_solution_scoped};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
+use sqlx::PgPool;
 use time::OffsetDateTime;
 use tokio::sync::Mutex;
 use zeroize::Zeroizing;
@@ -38,15 +42,14 @@ use crate::routes::{CheckoutSnapshotDto, ClientIp, build_checkout_snapshot};
 use crate::state::AppState;
 
 const MAX_ARMED_INVOICES: usize = 4_096;
-const MAX_SENT_INVOICES: usize = 16_384;
 const MAX_RECIPIENT_BUCKETS: usize = 8_192;
 const MAX_USED_POW_CHALLENGES: usize = 8_192;
 const ARMED_TTL_SECS: i64 = 3_600;
-const SENT_TTL_SECS: i64 = 86_400;
 const RECIPIENT_MIN_INTERVAL_SECS: i64 = 300;
 const RECIPIENT_WINDOW_SECS: i64 = 3_600;
 const RECIPIENT_MAX_PER_HOUR: usize = 3;
 const POW_REPLAY_TTL_SECS: i64 = 240;
+const MAX_AUTO_DISPATCH_ATTEMPTS: u8 = 3;
 
 const FORBIDDEN_TLDS: &[&str] = &[
     "localhost",
@@ -63,11 +66,13 @@ const FORBIDDEN_TLDS: &[&str] = &[
 ];
 
 /// Runtime configuration for the Cloudflare Worker email receipt relay.
+///
+/// The sender address (`MAIL_FROM`) and pinned checkout origin (`ALLOWED_CANONICAL_ORIGIN`)
+/// are configured strictly on the Cloudflare Worker side so callers cannot alter them.
 #[derive(Debug, Clone)]
 pub struct EmailReceiptConfig {
     pub webhook_url: String,
     pub hmac_secret: Zeroizing<Vec<u8>>,
-    pub from_address: Option<String>,
 }
 
 impl EmailReceiptConfig {
@@ -90,13 +95,9 @@ impl EmailReceiptConfig {
         if secret_bytes.len() < 32 {
             return None;
         }
-        let from_address = std::env::var("CRYPTOPAY_EMAIL_FROM")
-            .ok()
-            .and_then(|raw| validate_strict_email(&raw).ok());
         Some(Self {
             webhook_url: parsed.to_string(),
             hmac_secret: Zeroizing::new(secret_bytes),
-            from_address,
         })
     }
 }
@@ -112,12 +113,12 @@ struct ArmedReceipt {
     recipient_hash: String,
     lang: &'static str,
     expires_at: i64,
+    dispatch_in_flight: bool,
 }
 
 #[derive(Debug, Default)]
 struct EmailReceiptRegistry {
     armed: HashMap<String, ArmedReceipt>,
-    sent_invoices: HashMap<String, i64>,
     recipient_history: HashMap<String, VecDeque<i64>>,
     used_pow: HashMap<String, i64>,
 }
@@ -257,8 +258,6 @@ pub struct EmailReceiptResponse {
 struct CloudflareEmailReceiptPayload<'a> {
     schema_version: u8,
     to: &'a str,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    from: Option<&'a str>,
     lang: &'a str,
     invoice_id: &'a str,
     merchant_name: &'a str,
@@ -312,16 +311,45 @@ fn check_and_record_recipient_budget(
     Ok(())
 }
 
+fn undo_recipient_budget_tick(
+    history: &mut HashMap<String, VecDeque<i64>>,
+    recipient_hash: &str,
+    recorded_ts: i64,
+) {
+    if let Some(q) = history.get_mut(recipient_hash) {
+        if q.back().copied() == Some(recorded_ts) {
+            q.pop_back();
+        }
+        if q.is_empty() {
+            history.remove(recipient_hash);
+        }
+    }
+}
+
 fn prune_registry(reg: &mut EmailReceiptRegistry, now_unix: i64) {
-    reg.armed.retain(|_, v| v.expires_at > now_unix);
-    reg.sent_invoices.retain(|_, ts| now_unix - *ts < SENT_TTL_SECS);
+    reg.armed
+        .retain(|_, v| v.expires_at > now_unix || v.dispatch_in_flight);
     reg.used_pow.retain(|_, exp| *exp > now_unix);
+}
+
+async fn consume_pow_once(challenge: &str, now_unix: i64) -> Result<(), ServerError> {
+    let mut reg = REGISTRY.lock().await;
+    prune_registry(&mut reg, now_unix);
+    if reg.used_pow.contains_key(challenge) {
+        return Err(ServerError::PowRequired);
+    }
+    if reg.used_pow.len() >= MAX_USED_POW_CHALLENGES {
+        return Err(ServerError::RateLimited { retry_after_secs: 30 });
+    }
+    reg.used_pow
+        .insert(challenge.to_owned(), now_unix + POW_REPLAY_TTL_SECS);
+    Ok(())
 }
 
 /// `POST /v1/checkout/{id}/email-receipt` — registers or dispatches a cryptographic payment receipt email.
 ///
 /// - Before confirmation: arms an ephemeral RAM-only target (zero outbound email until on-chain payment confirms!).
-/// - After confirmation (`confirmed`/`overpaid`): dispatches once immediately via signed Cloudflare Worker webhook.
+/// - After confirmation (`confirmed`/`overpaid`): atomically claims the durable DB marker and dispatches once.
 pub async fn register_or_send_email_receipt(
     State(state): State<Arc<AppState>>,
     ClientIp(ip): ClientIp,
@@ -338,8 +366,7 @@ pub async fn register_or_send_email_receipt(
         .as_ref()
         .ok_or(ServerError::Overloaded("email receipt relay is not configured"))?;
 
-    let validated_email =
-        validate_strict_email(&payload.email).map_err(ServerError::BadRequest)?;
+    let validated_email = validate_strict_email(&payload.email).map_err(ServerError::BadRequest)?;
     let lang = payload
         .lang
         .as_deref()
@@ -355,79 +382,122 @@ pub async fn register_or_send_email_receipt(
         Some(&pow_scope),
     )
     .map_err(|_| ServerError::PowRequired)?;
+    consume_pow_once(&payload.pow.challenge, now_unix).await?;
 
     let inv = repo::get_invoice_by_id(&state.pool, &invoice_id)
         .await?
         .ok_or(ServerError::NotFound)?;
     let snap = build_checkout_snapshot(&state, inv).await?;
-
     if matches!(snap.status.as_str(), "expired" | "quarantined_aml_hold") {
         return Err(ServerError::Conflict("invoice cannot issue an email receipt in this state"));
+    }
+
+    let masked = mask_email(&validated_email);
+    if repo::is_email_receipt_sent(&state.pool, &invoice_id).await? {
+        return Ok((
+            StatusCode::OK,
+            Json(EmailReceiptResponse {
+                status: "already_sent",
+                masked_email: masked,
+            }),
+        ));
     }
 
     let recipient_hash = hmac_sha256_hex(
         state.risk_config.pow_hmac_secret.as_slice(),
         validated_email.to_ascii_lowercase().as_bytes(),
     );
-    let masked = mask_email(&validated_email);
-    let is_paid = matches!(snap.status.as_str(), "confirmed" | "overpaid");
+    if matches!(snap.status.as_str(), "confirmed" | "overpaid") {
+        return dispatch_paid_now(&state.pool, cfg, &invoice_id, validated_email, recipient_hash, lang, &snap, now_unix).await;
+    }
 
+    // Unpaid invoice: arm in RAM only (refusing to overwrite an existing armed recipient).
     {
         let mut reg = REGISTRY.lock().await;
         prune_registry(&mut reg, now_unix);
-
-        if reg.used_pow.contains_key(&payload.pow.challenge) {
-            return Err(ServerError::PowRequired);
+        if reg.armed.contains_key(&invoice_id) {
+            return Err(ServerError::Conflict("email receipt already armed for this invoice"));
         }
-        if reg.used_pow.len() >= MAX_USED_POW_CHALLENGES {
-            return Err(ServerError::RateLimited { retry_after_secs: 30 });
+        if reg.armed.len() >= MAX_ARMED_INVOICES {
+            return Err(ServerError::Overloaded("email receipt queue at capacity"));
         }
-        reg.used_pow
-            .insert(payload.pow.challenge.clone(), now_unix + POW_REPLAY_TTL_SECS);
-
-        if reg.sent_invoices.contains_key(&invoice_id) {
-            return Ok((
-                StatusCode::OK,
-                Json(EmailReceiptResponse {
-                    status: "already_sent",
-                    masked_email: masked,
-                }),
-            ));
-        }
-
-        if is_paid {
-            check_and_record_recipient_budget(&mut reg.recipient_history, &recipient_hash, now_unix)?;
-            if reg.sent_invoices.len() < MAX_SENT_INVOICES {
-                reg.sent_invoices.insert(invoice_id.clone(), now_unix);
-            }
-            reg.armed.remove(&invoice_id);
-        } else {
-            if !reg.armed.contains_key(&invoice_id) && reg.armed.len() >= MAX_ARMED_INVOICES {
-                return Err(ServerError::Overloaded("email receipt queue at capacity"));
-            }
-            reg.armed.insert(
-                invoice_id.clone(),
-                ArmedReceipt {
-                    email: Zeroizing::new(validated_email),
-                    recipient_hash,
-                    lang,
-                    expires_at: now_unix + ARMED_TTL_SECS,
-                },
-            );
-            return Ok((
-                StatusCode::ACCEPTED,
-                Json(EmailReceiptResponse {
-                    status: "armed",
-                    masked_email: masked,
-                }),
-            ));
-        }
+        reg.armed.insert(
+            invoice_id.clone(),
+            ArmedReceipt {
+                email: Zeroizing::new(validated_email),
+                recipient_hash,
+                lang,
+                expires_at: now_unix + ARMED_TTL_SECS,
+                dispatch_in_flight: false,
+            },
+        );
     }
 
-    // Paid invoice: dispatch immediately and wipe plaintext email upon drop.
+    // Close arm-vs-confirm race: if invoice confirmed concurrently while arming, dispatch immediately.
+    if let Some(latest_inv) = repo::get_invoice_by_id(&state.pool, &invoice_id).await?
+        && matches!(latest_inv.status.as_str(), "confirmed" | "overpaid")
+        && let Ok(latest_snap) = build_checkout_snapshot(&state, latest_inv).await
+    {
+        trigger_armed_receipt_if_present(state.pool.clone(), &latest_snap);
+    }
+
+    Ok((
+        StatusCode::ACCEPTED,
+        Json(EmailReceiptResponse {
+            status: "armed",
+            masked_email: masked,
+        }),
+    ))
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn dispatch_paid_now(
+    pool: &PgPool,
+    cfg: &EmailReceiptConfig,
+    invoice_id: &str,
+    validated_email: String,
+    recipient_hash: String,
+    lang: &'static str,
+    snap: &CheckoutSnapshotDto,
+    now_unix: i64,
+) -> Result<(StatusCode, Json<EmailReceiptResponse>), ServerError> {
+    let masked = mask_email(&validated_email);
+    {
+        let mut reg = REGISTRY.lock().await;
+        prune_registry(&mut reg, now_unix);
+        check_and_record_recipient_budget(&mut reg.recipient_history, &recipient_hash, now_unix)?;
+    }
+
+    let claimed = match repo::try_claim_email_receipt_slot(pool, invoice_id).await {
+        Ok(c) => c,
+        Err(err) => {
+            let mut reg = REGISTRY.lock().await;
+            undo_recipient_budget_tick(&mut reg.recipient_history, &recipient_hash, now_unix);
+            return Err(err);
+        }
+    };
+    if !claimed {
+        let mut reg = REGISTRY.lock().await;
+        undo_recipient_budget_tick(&mut reg.recipient_history, &recipient_hash, now_unix);
+        return Ok((
+            StatusCode::OK,
+            Json(EmailReceiptResponse {
+                status: "already_sent",
+                masked_email: masked,
+            }),
+        ));
+    }
+
+    {
+        let mut reg = REGISTRY.lock().await;
+        reg.armed.remove(invoice_id);
+    }
+
     let email_zero = Zeroizing::new(validated_email);
-    if let Err(err) = dispatch_to_cloudflare_worker(cfg, &email_zero, lang, &snap).await {
-        rollback_failed_send(&invoice_id, &recipient_hash, now_unix).await;
+    if let Err(err) = dispatch_to_cloudflare_worker(cfg, &email_zero, lang, snap).await {
+        let _ = repo::release_email_receipt_slot(pool, invoice_id).await;
+        let mut reg = REGISTRY.lock().await;
+        undo_recipient_budget_tick(&mut reg.recipient_history, &recipient_hash, now_unix);
         return Err(err);
     }
 
@@ -440,23 +510,11 @@ pub async fn register_or_send_email_receipt(
     ))
 }
 
-async fn rollback_failed_send(invoice_id: &str, recipient_hash: &str, now_unix: i64) {
-    let mut reg = REGISTRY.lock().await;
-    reg.sent_invoices.remove(invoice_id);
-    if let Some(q) = reg.recipient_history.get_mut(recipient_hash) {
-        if q.back().copied() == Some(now_unix) {
-            q.pop_back();
-        }
-        if q.is_empty() {
-            reg.recipient_history.remove(recipient_hash);
-        }
-    }
-}
-
 /// Fires automatically when an invoice transitions to `confirmed` or `overpaid`.
 ///
-/// Atomically removes any armed RAM-only recipient for `snap.id` and dispatches in a bounded task.
-pub(crate) fn trigger_armed_receipt_if_present(snap: &CheckoutSnapshotDto) {
+/// Retains the armed entry on recipient cooldown or transient relay failure and retries with
+/// bounded backoff (up to 3 attempts) using an idempotent delivery key (`receipt:{invoice_id}`).
+pub(crate) fn trigger_armed_receipt_if_present(pool: PgPool, snap: &CheckoutSnapshotDto) {
     if !matches!(snap.status.as_str(), "confirmed" | "overpaid") {
         return;
     }
@@ -465,32 +523,92 @@ pub(crate) fn trigger_armed_receipt_if_present(snap: &CheckoutSnapshotDto) {
     };
     let snap_owned = snap.clone();
     tokio::spawn(async move {
+        auto_dispatch_loop(pool, cfg, snap_owned).await;
+    });
+}
+
+async fn auto_dispatch_loop(pool: PgPool, cfg: EmailReceiptConfig, snap: CheckoutSnapshotDto) {
+    let mut transient_failures: u8 = 0;
+
+    loop {
         let now_unix = OffsetDateTime::now_utc().unix_timestamp();
-        let armed = {
-            let mut reg = REGISTRY.lock().await;
-            prune_registry(&mut reg, now_unix);
-            if reg.sent_invoices.contains_key(&snap_owned.id) {
-                return;
-            }
-            let Some(item) = reg.armed.remove(&snap_owned.id) else {
+
+        // Step 1: Atomically inspect armed entry & check recipient cooldown WITHOUT discarding on cooldown.
+        let (email_zero, recipient_hash, lang) = {
+            let mut guard = REGISTRY.lock().await;
+            prune_registry(&mut guard, now_unix);
+            let reg = &mut *guard;
+            let Some(item) = reg.armed.get_mut(&snap.id) else {
                 return;
             };
-            if check_and_record_recipient_budget(
-                &mut reg.recipient_history,
-                &item.recipient_hash,
-                now_unix,
-            )
-            .is_err()
-            {
+            if item.dispatch_in_flight {
                 return;
             }
-            if reg.sent_invoices.len() < MAX_SENT_INVOICES {
-                reg.sent_invoices.insert(snap_owned.id.clone(), now_unix);
+            let rhash = item.recipient_hash.clone();
+            if let Err(ServerError::RateLimited { retry_after_secs }) =
+                check_and_record_recipient_budget(&mut reg.recipient_history, &rhash, now_unix)
+            {
+                let delay = retry_after_secs.clamp(5, 3600);
+                let expires_at = item.expires_at;
+                drop(guard);
+                if now_unix + i64::try_from(delay).unwrap_or(300) >= expires_at {
+                    return;
+                }
+                tokio::time::sleep(Duration::from_secs(delay)).await;
+                continue;
             }
-            item
+            item.dispatch_in_flight = true;
+            (item.email.clone(), rhash, item.lang)
         };
-        let _ = dispatch_to_cloudflare_worker(&cfg, &armed.email, armed.lang, &snap_owned).await;
-    });
+
+        // Step 2: Atomically claim durable DB slot (prevents cross-replica / restart duplicates).
+        let claimed = match repo::try_claim_email_receipt_slot(&pool, &snap.id).await {
+            Ok(true) => true,
+            Ok(false) => {
+                let mut reg = REGISTRY.lock().await;
+                undo_recipient_budget_tick(&mut reg.recipient_history, &recipient_hash, now_unix);
+                reg.armed.remove(&snap.id);
+                return;
+            }
+            Err(_) => false,
+        };
+        if !claimed {
+            let mut reg = REGISTRY.lock().await;
+            undo_recipient_budget_tick(&mut reg.recipient_history, &recipient_hash, now_unix);
+            if let Some(item) = reg.armed.get_mut(&snap.id) {
+                item.dispatch_in_flight = false;
+            }
+            return;
+        }
+
+        // Step 3: Dispatch to Cloudflare Worker with deterministic idempotency key.
+        if dispatch_to_cloudflare_worker(&cfg, &email_zero, lang, &snap)
+            .await
+            .is_ok()
+        {
+            let mut reg = REGISTRY.lock().await;
+            reg.armed.remove(&snap.id);
+            return;
+        }
+        let _ = repo::release_email_receipt_slot(&pool, &snap.id).await;
+        {
+            let mut reg = REGISTRY.lock().await;
+            undo_recipient_budget_tick(&mut reg.recipient_history, &recipient_hash, now_unix);
+            if let Some(item) = reg.armed.get_mut(&snap.id) {
+                item.dispatch_in_flight = false;
+            }
+        }
+        transient_failures = transient_failures.saturating_add(1);
+        if transient_failures >= MAX_AUTO_DISPATCH_ATTEMPTS {
+            return;
+        }
+        let backoff_secs = match transient_failures {
+            1 => 15,
+            2 => 60,
+            _ => 180,
+        };
+        tokio::time::sleep(Duration::from_secs(backoff_secs)).await;
+    }
 }
 
 async fn dispatch_to_cloudflare_worker(
@@ -506,7 +624,6 @@ async fn dispatch_to_cloudflare_worker(
     let payload = CloudflareEmailReceiptPayload {
         schema_version: 1,
         to: to_email.as_str(),
-        from: cfg.from_address.as_deref(),
         lang,
         invoice_id: &snap.id,
         merchant_name: &snap.merchant.display_name,
@@ -524,6 +641,7 @@ async fn dispatch_to_cloudflare_worker(
     let ts = OffsetDateTime::now_utc().unix_timestamp();
     let signing_input = format!("{ts}.{body}");
     let sig = hmac_sha256_hex(&cfg.hmac_secret, signing_input.as_bytes());
+    let idempotency_key = format!("receipt:{}", snap.id);
 
     let client = build_safe_http_client(Duration::from_secs(8))?;
     let resp = client
@@ -531,6 +649,7 @@ async fn dispatch_to_cloudflare_worker(
         .header("Content-Type", "application/json")
         .header("X-CryptoPay-Timestamp", ts.to_string())
         .header("X-CryptoPay-Signature", format!("v1={sig}"))
+        .header("X-CryptoPay-Idempotency-Key", idempotency_key)
         .body(body)
         .send()
         .await
@@ -584,7 +703,6 @@ mod tests {
 
     #[test]
     fn hmac_sha256_matches_rfc4231_test_vector_2() {
-        // RFC 4231 Test Case 2: key = "Jefe", data = "what do ya want for nothing?"
         let mac = hmac_sha256_hex(b"Jefe", b"what do ya want for nothing?");
         assert_eq!(
             mac,
@@ -597,15 +715,10 @@ mod tests {
         let mut hist = HashMap::new();
         let h = hmac_sha256_hex(b"secret-key", b"victim@proton.me");
         assert!(check_and_record_recipient_budget(&mut hist, &h, 1_000).is_ok());
-        // Within 5 minutes -> blocked!
         assert!(check_and_record_recipient_budget(&mut hist, &h, 1_100).is_err());
-        // After 5 min -> 2nd ok
         assert!(check_and_record_recipient_budget(&mut hist, &h, 1_301).is_ok());
-        // After another 5 min -> 3rd ok
         assert!(check_and_record_recipient_budget(&mut hist, &h, 1_602).is_ok());
-        // 4th within 1 hour -> blocked!
         assert!(check_and_record_recipient_budget(&mut hist, &h, 2_000).is_err());
-        // After 1 hour window expires -> allowed again
         assert!(check_and_record_recipient_budget(&mut hist, &h, 4_601).is_ok());
     }
 
