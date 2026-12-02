@@ -81,18 +81,6 @@ pub(crate) async fn compute_quoted_network_fee(
     rail: PaymentRail,
     now_unix: u64,
 ) -> QuotedNetworkFee {
-    let fresh_tron = rail.chain == Chain::Tron && wallets.airlock_hd_xpub(Chain::Tron).is_some();
-    compute_quoted_network_fee_with_tron_mode(state, rail, now_unix, fresh_tron).await
-}
-
-/// Variant allowing renewals that reuse an existing TRON deposit address to retain the
-/// existing-recipient energy tier instead of double-charging for a fresh HD address.
-pub(crate) async fn compute_quoted_network_fee_with_tron_mode(
-    state: &AppState,
-    rail: PaymentRail,
-    now_unix: u64,
-    fresh_tron_recipient: bool,
-) -> QuotedNetworkFee {
     let Ok(spec) = rail.spec() else {
         return QuotedNetworkFee::default();
     };
@@ -105,6 +93,7 @@ pub(crate) async fn compute_quoted_network_fee_with_tron_mode(
             .and_then(|cb| cb.best_healthy_latency_ms(now_unix))
             .unwrap_or(500)
     };
+    let fresh_tron_recipient = rail.chain == Chain::Tron && wallets.airlock_hd_xpub(Chain::Tron).is_some();
     let est = estimate_rail_fee_for_recipient(
         spec,
         &fee_snap,

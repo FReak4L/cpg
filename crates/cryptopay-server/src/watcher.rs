@@ -308,28 +308,30 @@ async fn settle_discovered_candidate(
         ) {
             continue;
         }
-        for &idx in &matching_indices {
+        let eligible_invs: Vec<usize> = matching_indices
+            .iter()
+            .copied()
+            .filter(|&idx| {
+                let inv = &items[idx].2;
+                if inv
+                    .parsed_state()
+                    .is_ok_and(|s| s.is_settled() || s == cryptopay_types::InvoiceState::QuarantinedAmlHold)
+                {
+                    return false;
+                }
+                if t.block_timestamp.unix_timestamp() < inv.created_at.unix_timestamp().saturating_sub(skew_i64) {
+                    return false;
+                }
+                inv.airlock_mode == "hd_per_invoice"
+                    || matches_shared_pool_invoice(inv, chain, asset, t.amount_atomic.raw(), ton_memo_opt.as_deref())
+            })
+            .collect();
+        // If multiple shared-pool invoices overlap the same transfer, refuse blind first-match settlement.
+        if eligible_invs.len() > 1 && eligible_invs.iter().all(|&i| items[i].2.airlock_mode != "hd_per_invoice") {
+            continue;
+        }
+        for idx in eligible_invs {
             let inv = &items[idx].2;
-            if inv
-                .parsed_state()
-                .is_ok_and(|s| s.is_settled() || s == cryptopay_types::InvoiceState::QuarantinedAmlHold)
-            {
-                continue;
-            }
-            if t.block_timestamp.unix_timestamp() < inv.created_at.unix_timestamp().saturating_sub(skew_i64) {
-                continue;
-            }
-            if inv.airlock_mode != "hd_per_invoice"
-                && !matches_shared_pool_invoice(
-                    inv,
-                    chain,
-                    asset,
-                    t.amount_atomic.raw(),
-                    ton_memo_opt.as_deref(),
-                )
-            {
-                continue;
-            }
             // Enforce per-invoice finality tier if this invoice is in a higher USD band than min_usd_cents,
             // and settle using the transfer returned by that higher-tier verification.
             let inv_usd_cents = u64::try_from(inv.quoted_usd_cents.max(0)).unwrap_or(0);
@@ -655,14 +657,15 @@ async fn discover_ton_tx_hashes(
         if let Ok(spec) = (PaymentRail { chain: Chain::Ton, asset: Asset::Usdt }).spec()
             && let Some(master) = spec.contract.map(|c| c.address)
         {
-            let url = format!(
-                "{base}/jetton/transfers?owner_address={uq}&jetton_master={master}&direction=in&limit=50{start_lt_q}"
-            );
-            if let Ok(resp) = state.http_client.get(&url).send().await
-                && let Ok(ok) = resp.error_for_status()
-                && let Ok(val) = read_bounded_json(ok, &tc.name, MAX_RPC_RESPONSE_BYTES).await
-                && let Some(arr) = val.get("jetton_transfers").and_then(serde_json::Value::as_array)
-            {
+            for page in 0..4_usize {
+                let offset = page * 50;
+                let url = format!(
+                    "{base}/jetton/transfers?owner_address={uq}&jetton_master={master}&direction=in&limit=50&offset={offset}{start_lt_q}"
+                );
+                let Ok(resp) = state.http_client.get(&url).send().await else { break };
+                let Ok(ok) = resp.error_for_status() else { break };
+                let Ok(val) = read_bounded_json(ok, &tc.name, MAX_RPC_RESPONSE_BYTES).await else { break };
+                let Some(arr) = val.get("jetton_transfers").and_then(serde_json::Value::as_array) else { break };
                 for item in arr {
                     if let Some(lt) = item
                         .get("transaction_lt")
@@ -676,7 +679,10 @@ async fn discover_ton_tx_hashes(
                         seen.insert((Asset::Usdt, ch));
                     }
                 }
-                usdt_ok = arr.len() < 50;
+                if arr.len() < 50 {
+                    usdt_ok = true;
+                    break;
+                }
             }
         }
         if !usdt_ok {
@@ -686,12 +692,13 @@ async fn discover_ton_tx_hashes(
 
     if active_assets.contains(&Asset::Ton) {
         let mut ton_ok = false;
-        let url = format!("{base}/transactions?account={uq}&limit=50{start_lt_q}");
-        if let Ok(resp) = state.http_client.get(&url).send().await
-            && let Ok(ok) = resp.error_for_status()
-            && let Ok(val) = read_bounded_json(ok, &tc.name, MAX_RPC_RESPONSE_BYTES).await
-            && let Some(arr) = val.get("transactions").and_then(serde_json::Value::as_array)
-        {
+        for page in 0..4_usize {
+            let offset = page * 50;
+            let url = format!("{base}/transactions?account={uq}&limit=50&offset={offset}{start_lt_q}");
+            let Ok(resp) = state.http_client.get(&url).send().await else { break };
+            let Ok(ok) = resp.error_for_status() else { break };
+            let Ok(val) = read_bounded_json(ok, &tc.name, MAX_RPC_RESPONSE_BYTES).await else { break };
+            let Some(arr) = val.get("transactions").and_then(serde_json::Value::as_array) else { break };
             for item in arr {
                 if let Some(lt) = item
                     .get("lt")
@@ -711,7 +718,10 @@ async fn discover_ton_tx_hashes(
                     seen.insert((Asset::Ton, ch));
                 }
             }
-            ton_ok = arr.len() < 50;
+            if arr.len() < 50 {
+                ton_ok = true;
+                break;
+            }
         }
         if !ton_ok {
             all_ok = false;

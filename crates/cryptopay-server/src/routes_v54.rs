@@ -159,17 +159,8 @@ pub async fn renew_checkout_invoice(
         let pm = state
             .oracle
             .get_fresh_price(asset, now_unix, crate::routes::oracle_max_age_secs(asset))?;
-        let reusing_hd_addr = inv.airlock_mode == "hd_per_invoice" && inv.deposit_address.is_some();
-        let fresh_tron = chain == Chain::Tron
-            && !reusing_hd_addr
-            && wallets.airlock_hd_xpub(Chain::Tron).is_some();
-        let nf = crate::routes::compute_quoted_network_fee_with_tron_mode(
-            &state,
-            rail,
-            now_unix,
-            fresh_tron,
-        )
-        .await;
+        // Unpaid expired HD TRON addresses remain unactivated on-chain, so price with the same fresh-recipient check.
+        let nf = crate::routes::compute_quoted_network_fee(&state, &wallets, rail, now_unix).await;
         (Some(pm), nf)
     } else {
         (None, repo::QuotedNetworkFee::default())
