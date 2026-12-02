@@ -142,6 +142,7 @@ pub async fn run_demand_poller_once(state: &AppState) -> Result<usize, ServerErr
 
     for ((_, deposit_addr), mut items) in groups {
         let Some(&(chain, _, _)) = items.first() else { continue };
+        let seen_ids: Vec<String> = items.iter().map(|(_, _, inv)| inv.id.clone()).collect();
         let active_assets: HashSet<Asset> = items.iter().map(|(_, a, _)| *a).collect();
         let cursor = repo::get_chain_scan_cursor(&state.pool, chain, &deposit_addr)
             .await
@@ -151,9 +152,9 @@ pub async fn run_demand_poller_once(state: &AppState) -> Result<usize, ServerErr
         let (candidates, next_cursor) =
             discover_address_candidates(state, chain, &deposit_addr, &active_assets, cursor.as_ref()).await;
 
-        // Track whether every candidate either already settled or verified cleanly.
-        // If any candidate is still unfinalized (FinalityNotReached) or hit a transient RPC error,
-        // hold the cursor back so the next tick re-checks it instead of stranding the deposit.
+        // Track whether every candidate either already settled, was permanently non-matching,
+        // or verified & settled cleanly. Transient verification, finality, or settlement errors
+        // hold the cursor back so the next tick retries instead of stranding the deposit.
         let mut all_candidates_verified = true;
         for (asset, tx_hash) in candidates {
             let (n, ok) =
@@ -167,6 +168,10 @@ pub async fn run_demand_poller_once(state: &AppState) -> Result<usize, ServerErr
         if !truncated
             && all_candidates_verified
             && let Some(new_cur) = next_cursor
+            && matches!(
+                repo::has_unseen_active_invoices_for_address(&state.pool, chain, &deposit_addr, &seen_ids).await,
+                Ok(false)
+            )
         {
             let _ = repo::advance_chain_scan_cursor(&state.pool, chain, &deposit_addr, new_cur).await;
         }
@@ -174,7 +179,55 @@ pub async fn run_demand_poller_once(state: &AppState) -> Result<usize, ServerErr
     Ok(settled_count)
 }
 
-/// Returns `(settled_count, verification_succeeded_or_already_known)`.
+/// Returns `true` for permanent transfer rejections that will never succeed on retry
+/// (e.g. historical pre-invoice transactions or reverted/scam contracts), so they never
+/// pin the address scan cursor forever.
+fn is_terminal_verify_error(err: &ServerError) -> bool {
+    matches!(
+        err,
+        ServerError::Chain(
+            cryptopay_chains::ChainError::PreInvoiceTx
+                | cryptopay_chains::ChainError::FakeContract
+                | cryptopay_chains::ChainError::TxReverted(_)
+                | cryptopay_chains::ChainError::WrongRecipient
+                | cryptopay_chains::ChainError::InvalidAbiData(_)
+        )
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn verify_higher_tier_evm_transfer(
+    state: &AppState,
+    chain: Chain,
+    asset: Asset,
+    deposit_addr: &str,
+    tx_hash: &str,
+    inv_usd_cents: u64,
+    min_created_unix: u64,
+    base_transfer: &IncomingSettlement,
+) -> Result<IncomingSettlement, bool> {
+    match verify_discovered_tx(
+        state,
+        chain,
+        asset,
+        deposit_addr,
+        tx_hash,
+        inv_usd_cents,
+        min_created_unix,
+    )
+    .await
+    {
+        Ok(high_list) => high_list
+            .into_iter()
+            .map(|(ht, _)| ht)
+            .find(|ht| ht.log_index == base_transfer.log_index && ht.amount_atomic == base_transfer.amount_atomic)
+            .ok_or(false),
+        Err(err) => Err(is_terminal_verify_error(&err)),
+    }
+}
+
+/// Returns `(settled_count, safe_to_advance_cursor)`.
+#[allow(clippy::too_many_lines)]
 async fn settle_discovered_candidate(
     state: &AppState,
     chain: Chain,
@@ -183,11 +236,6 @@ async fn settle_discovered_candidate(
     tx_hash: &str,
     items: &mut AddressWatchGroup,
 ) -> (usize, bool) {
-    // Short-circuit before running 2-of-N RPC quorum and KYT on already-settled transactions.
-    if matches!(repo::chain_tx_hash_exists(&state.pool, chain, tx_hash).await, Ok(true)) {
-        return (0, true);
-    }
-
     let matching_indices: Vec<usize> = items
         .iter()
         .enumerate()
@@ -218,7 +266,7 @@ async fn settle_discovered_candidate(
         .min()
         .unwrap_or(0);
 
-    let Ok(transfers) = verify_discovered_tx(
+    let transfers = match verify_discovered_tx(
         state,
         chain,
         asset,
@@ -228,14 +276,30 @@ async fn settle_discovered_candidate(
         min_created_unix,
     )
     .await
-    else {
-        return (0, false);
+    {
+        Ok(list) => list,
+        Err(err) => return (0, is_terminal_verify_error(&err)),
     };
 
     let mut settled = 0_usize;
     let mut all_ok = true;
     let skew_i64 = i64::try_from(CLOCK_SKEW_GRACE_SECS).unwrap_or(30);
     for (t, ton_memo_opt) in &transfers {
+        // Per-transfer dedup preserves CEX batch sibling logs while skipping already-settled logs before KYT.
+        if matches!(
+            repo::chain_tx_transfer_exists(
+                &state.pool,
+                chain,
+                &t.tx_hash,
+                t.log_index,
+                t.ton_lt,
+                t.ton_msg_hash.as_deref(),
+            )
+            .await,
+            Ok(true)
+        ) {
+            continue;
+        }
         for &idx in &matching_indices {
             let inv = &items[idx].2;
             if inv
@@ -258,11 +322,11 @@ async fn settle_discovered_candidate(
             {
                 continue;
             }
-            // Enforce per-invoice finality tier if this invoice is in a higher USD band than min_usd_cents.
+            // Enforce per-invoice finality tier if this invoice is in a higher USD band than min_usd_cents,
+            // and settle using the transfer returned by that higher-tier verification.
             let inv_usd_cents = u64::try_from(inv.quoted_usd_cents.max(0)).unwrap_or(0);
-            if chain.is_evm()
-                && inv_usd_cents > min_usd_cents
-                && verify_discovered_tx(
+            let verified_high: Option<IncomingSettlement> = if chain.is_evm() && inv_usd_cents > min_usd_cents {
+                match verify_higher_tier_evm_transfer(
                     state,
                     chain,
                     asset,
@@ -270,20 +334,34 @@ async fn settle_discovered_candidate(
                     tx_hash,
                     inv_usd_cents,
                     min_created_unix,
+                    t,
                 )
                 .await
-                .is_err()
-            {
-                all_ok = false;
-                continue;
-            }
+                {
+                    Ok(ht) => Some(ht),
+                    Err(is_terminal) => {
+                        if !is_terminal {
+                            all_ok = false;
+                        }
+                        continue;
+                    }
+                }
+            } else {
+                None
+            };
+            let settle_transfer = verified_high.as_ref().unwrap_or(t);
 
-            if let Ok(outcome) = screen_and_settle_transfer(state, inv, t, None).await {
-                items[idx].2 = outcome.invoice.clone();
-                if !outcome.duplicate_tx_ignored {
-                    settled += 1;
-                    broadcast_poller_settlement(state, outcome.invoice).await;
-                    break;
+            match screen_and_settle_transfer(state, inv, settle_transfer, None).await {
+                Ok(outcome) => {
+                    items[idx].2 = outcome.invoice.clone();
+                    if !outcome.duplicate_tx_ignored {
+                        settled += 1;
+                        broadcast_poller_settlement(state, outcome.invoice).await;
+                        break;
+                    }
+                }
+                Err(_) => {
+                    all_ok = false;
                 }
             }
         }
@@ -555,7 +633,7 @@ async fn discover_ton_tx_hashes(
     let uq = recipient.to_non_bounceable_uq();
     let base = tc.url.trim_end_matches('/');
     let start_lt_q = if prev_lt > 0 {
-        format!("&start_lt={}", prev_lt.saturating_add(1))
+        format!("&start_lt={prev_lt}")
     } else {
         String::new()
     };

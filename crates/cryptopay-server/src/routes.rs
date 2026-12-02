@@ -81,6 +81,18 @@ pub(crate) async fn compute_quoted_network_fee(
     rail: PaymentRail,
     now_unix: u64,
 ) -> QuotedNetworkFee {
+    let fresh_tron = rail.chain == Chain::Tron && wallets.airlock_hd_xpub(Chain::Tron).is_some();
+    compute_quoted_network_fee_with_tron_mode(state, rail, now_unix, fresh_tron).await
+}
+
+/// Variant allowing renewals that reuse an existing TRON deposit address to retain the
+/// existing-recipient energy tier instead of double-charging for a fresh HD address.
+pub(crate) async fn compute_quoted_network_fee_with_tron_mode(
+    state: &AppState,
+    rail: PaymentRail,
+    now_unix: u64,
+    fresh_tron_recipient: bool,
+) -> QuotedNetworkFee {
     let Ok(spec) = rail.spec() else {
         return QuotedNetworkFee::default();
     };
@@ -93,7 +105,6 @@ pub(crate) async fn compute_quoted_network_fee(
             .and_then(|cb| cb.best_healthy_latency_ms(now_unix))
             .unwrap_or(500)
     };
-    let fresh_tron_recipient = rail.chain == Chain::Tron && wallets.active_tron_xpub.is_some();
     let est = estimate_rail_fee_for_recipient(
         spec,
         &fee_snap,
@@ -788,7 +799,8 @@ async fn filter_transfers_for_invoice(
         return Err(ServerError::Conflict("TON memo belongs to a different invoice"));
     }
 
-    // 2. If a CEX batch tx carries logs for multiple invoices, pick only the log(s) matching this invoice.
+    // 2. If a CEX batch tx carries logs for multiple invoices, pick only the log(s) matching this invoice,
+    //    still guarding against overlap with another active/underpaid/grace invoice on the shared pool.
     let exact_matches: Vec<IncomingSettlement> = memo_ok
         .iter()
         .filter(|(t, memo)| {
@@ -803,7 +815,32 @@ async fn filter_transfers_for_invoice(
         .map(|(t, _)| t.clone())
         .collect();
     if !exact_matches.is_empty() {
-        return Ok(exact_matches);
+        let mut safe_exact = Vec::with_capacity(exact_matches.len());
+        let mut saw_competing_claim = false;
+        for transfer in exact_matches {
+            if repo::is_tx_amount_claimed_by_other_active_invoice(
+                &state.pool,
+                &inv.id,
+                chain,
+                asset,
+                deposit_addr,
+                transfer.amount_atomic.raw(),
+            )
+            .await?
+            {
+                saw_competing_claim = true;
+                continue;
+            }
+            safe_exact.push(transfer);
+        }
+        if safe_exact.is_empty() && saw_competing_claim {
+            return Err(ServerError::Conflict(
+                "transaction amount matches another active invoice on this shared address",
+            ));
+        }
+        if !safe_exact.is_empty() {
+            return Ok(safe_exact);
+        }
     }
 
     // 3. No exact slot match: allow only legitimate unclaimed underpayments (blocks front-running and
@@ -886,6 +923,9 @@ async fn stream_invoice_sse(
                 }
                 Ok(_) => {}
                 Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => {
+                    // Resubscribe BEFORE reloading from PostgreSQL so stale pre-reload events
+                    // still sitting in the old receiver cannot overwrite the fresh snapshot.
+                    st.rx = st.state.sse_tx.subscribe();
                     if let Ok(Some(fresh)) = repo::get_invoice_by_id(&st.state.pool, &st.invoice_id).await
                         && let Ok(snap) = build_checkout_snapshot(&st.state, fresh).await
                         && let Ok(json) = serde_json::to_string(&snap)
@@ -1619,10 +1659,12 @@ pub(crate) async fn build_checkout_snapshot(
 
     let network_fee_display = if inv.chain.is_some() {
         let cents_u64 = u64::try_from(inv.network_fee_usd_cents.max(0)).unwrap_or(0);
-        if cents_u64 == 0 {
+        if cents_u64 > 0 {
+            Some(format_fee_usd_micros(cents_u64.saturating_mul(10_000)))
+        } else if inv.fee_source.is_some() {
             Some("<$0.01".to_owned())
         } else {
-            Some(format_fee_usd_micros(cents_u64.saturating_mul(10_000)))
+            None
         }
     } else {
         None

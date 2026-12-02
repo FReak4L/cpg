@@ -1078,14 +1078,19 @@ async fn test_6_v014_100_concurrent_payers_anti_frontrun_audit_chain_and_renew_c
     let pool = connect_test_pool().await;
     // Pre-register Victim B's exact `$5.0002` BSC USDT transfer (`5.0002 * 10^18` wei),
     // an unmatched `$50.00` BSC transfer (shared-pool overpay theft vector),
-    // and a `$22.0701` BSC transfer for the congested live-fee settlement check ($17 order + $5.07 live fee + $0.0001 slot).
+    // a `$22.0701` BSC transfer for the congested live-fee settlement check ($17 order + $5.07 live fee + $0.0001 slot),
+    // and a `$20.00` partial + `$3.0701` delta top-up pair for parent fee-reserve settlement ($18 order + $5.07 fee + $0.0001).
     let victim_tx_hash = format!("0x{}", "d4".repeat(32));
     let unmatched_big_tx = format!("0x{}", "d5".repeat(32));
     let fee_order_tx = format!("0x{}", "d6".repeat(32));
+    let fee_partial_tx = format!("0x{}", "d7".repeat(32));
+    let fee_delta_tx = format!("0x{}", "d8".repeat(32));
     let mut bsc_txs = HashMap::new();
     bsc_txs.insert(victim_tx_hash.clone(), (MERCHANT_EVM_1.to_owned(), 5_000_200_000_000_000_000_u128));
     bsc_txs.insert(unmatched_big_tx.clone(), (MERCHANT_EVM_1.to_owned(), 50_000_000_000_000_000_000_u128));
     bsc_txs.insert(fee_order_tx.clone(), (MERCHANT_EVM_1.to_owned(), 22_070_100_000_000_000_000_u128));
+    bsc_txs.insert(fee_partial_tx.clone(), (MERCHANT_EVM_1.to_owned(), 20_000_000_000_000_000_000_u128));
+    bsc_txs.insert(fee_delta_tx.clone(), (MERCHANT_EVM_1.to_owned(), 3_070_100_000_000_000_000_u128));
 
     let h = setup_harness(pool.clone(), bsc_txs, HashMap::new()).await;
     let client = reqwest::Client::new();
@@ -1440,4 +1445,54 @@ async fn test_6_v014_100_concurrent_payers_anti_frontrun_audit_chain_and_renew_c
     .await
     .expect("fee balance check");
     assert_eq!(unbalanced_fee_groups, 0, "network_fee_reserve double-entry ledger must balance to zero");
+
+    // 6c) P0-1 Delta Top-Up parent fee reserve: underpaying a fee-bearing $18+$5.07=$23.0701 invoice by $3.0701
+    //     and paying the spawned Delta Top-Up child MUST book parent's `network_fee_reserve` atomically!
+    let (r_p_fee, _) = signed_bridge_post(
+        &client,
+        &h.base_url,
+        "/v1/invoices",
+        &h.bridge_sk,
+        &json!({
+            "external_order_id": format!("fee_delta_parent_{}", generate_opaque_id("x").unwrap()),
+            "usd_cents": 1800,
+            "chain": "bsc",
+            "asset": "USDT"
+        }),
+    )
+    .await;
+    assert_eq!(r_p_fee.status(), reqwest::StatusCode::CREATED);
+    let inv_p_fee = r_p_fee.json::<Value>().await.unwrap()["id"].as_str().unwrap().to_owned();
+
+    let r_part = client
+        .post(format!("{}/v1/checkout/{inv_p_fee}/txid", h.base_url))
+        .header("X-Forwarded-For", "203.0.113.17")
+        .json(&json!({ "tx_hash": fee_partial_tx }))
+        .send()
+        .await
+        .expect("partial fee txid");
+    assert_eq!(r_part.status(), reqwest::StatusCode::OK);
+    let part_snap: Value = r_part.json().await.unwrap();
+    assert_eq!(part_snap["status"], json!("underpaid"));
+    let child_fee_id = part_snap["delta_topup_invoice_id"].as_str().expect("delta child id").to_owned();
+
+    let r_child_done = client
+        .post(format!("{}/v1/checkout/{child_fee_id}/txid", h.base_url))
+        .header("X-Forwarded-For", "203.0.113.17")
+        .json(&json!({ "tx_hash": fee_delta_tx }))
+        .send()
+        .await
+        .expect("child delta txid");
+    assert_eq!(r_child_done.status(), reqwest::StatusCode::OK);
+    let parent_fee_rows: i64 = sqlx::query_scalar(
+        "SELECT COUNT(*) FROM ledger_entries WHERE invoice_id = $1 AND account = 'network_fee_reserve' AND direction = 'credit'",
+    )
+    .bind(&inv_p_fee)
+    .fetch_one(&pool)
+    .await
+    .expect("parent delta fee reserve count");
+    assert_eq!(
+        parent_fee_rows, 1,
+        "settling a fee-bearing parent via Delta Top-Up MUST credit parent's network_fee_reserve"
+    );
 }

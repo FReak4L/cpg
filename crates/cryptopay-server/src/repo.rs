@@ -921,7 +921,11 @@ pub async fn settle_transfer_with_risk_tx(
     )?;
     let eval = evaluate_atomic_payment(AtomicAmount(eff_expected_atomic), AtomicAmount(new_total), tol_atomic);
 
-    let prev_overpaid = prev_received.saturating_sub(eff_expected_atomic);
+    let prev_overpaid = if prev_received > eff_expected_atomic.saturating_add(tol_atomic.raw()) {
+        prev_received.saturating_sub(eff_expected_atomic)
+    } else {
+        0_u128
+    };
     let (target_state, event_type, incremental_overpaid) = match eval {
         AtomicPaymentMatch::Exact | AtomicPaymentMatch::WithinTolerance { .. } => {
             (InvoiceState::Confirmed, "invoice.confirmed", 0_u128)
@@ -946,7 +950,7 @@ pub async fn settle_transfer_with_risk_tx(
         .and_then(|v| v.as_str().map(str::to_owned))
         .unwrap_or_else(|| "confirmed".to_owned());
 
-    // Both Green (0..=29) and Yellow (30..=59) cleared AML (< 60) -> eligible for Clean Sweep (score recorded on row)!
+    // Scores below 60 clear AML screening and are eligible for sweep.
     let next_airlock_status = if next_state.is_settled() {
         "clean_ready_to_sweep"
     } else {
@@ -971,7 +975,7 @@ pub async fn settle_transfer_with_risk_tx(
     .execute(&mut *tx)
     .await?;
 
-    // Increment payment_links.paid_uses ONLY when this linked invoice actually settles!
+    // Increment payment_links.paid_uses once on initial settlement.
     if next_state.is_settled()
         && !cur_state.is_settled()
         && let Some(ref link_id) = inv.payment_link_id
@@ -1002,7 +1006,7 @@ pub async fn settle_transfer_with_risk_tx(
     )
     .await?;
     let delta_id = if let AtomicPaymentMatch::Underpaid { shortfall_atomic } = eval {
-        Some(spawn_delta_topup_tx(&mut tx, &inv, transfer, shortfall_atomic, eff_price, rail_spec.decimals).await?)
+        spawn_delta_topup_tx(&mut tx, &inv, transfer, shortfall_atomic, eff_price, rail_spec.decimals).await?
     } else {
         None
     };
@@ -1011,12 +1015,12 @@ pub async fn settle_transfer_with_risk_tx(
         enqueue_settlement_webhook_tx(&mut tx, &inv, transfer, event_type, &next_status_str, new_total, delta_id.as_deref(), target_url).await?;
     }
 
-    // --- DEADLOCK-FREE DELTA TOP-UP PARENT AUTO-SETTLEMENT ---
+    // Settle parent invoice atomically when a delta top-up child completes it.
     if next_state.is_settled()
         && let Some(parent) = parent_opt
         && parent.parsed_state()? == InvoiceState::Underpaid
     {
-        auto_settle_delta_parent_tx(&mut tx, keys, &parent, transfer, verdict, new_total, eff_price, rail_spec.decimals).await?;
+        auto_settle_delta_parent_tx(&mut tx, keys, &parent, chain_tx_id, transfer, verdict, new_total, eff_price, rail_spec.decimals).await?;
     }
 
     append_audit_log_tx(
@@ -1045,6 +1049,7 @@ async fn auto_settle_delta_parent_tx(
     tx: &mut Transaction<'_, Postgres>,
     keys: &RuntimeKeys,
     parent: &InvoiceRow,
+    child_chain_tx_id: i64,
     child_transfer: &IncomingSettlement,
     verdict: &RiskVerdict,
     child_received: u128,
@@ -1062,11 +1067,11 @@ async fn auto_settle_delta_parent_tx(
         eff_price,
     )?;
     let p_eval = evaluate_atomic_payment(AtomicAmount(parent_expected), AtomicAmount(combined), tol_atomic);
-    let (p_state, p_event) = match p_eval {
+    let (p_state, p_event, parent_overpaid) = match p_eval {
         AtomicPaymentMatch::Exact | AtomicPaymentMatch::WithinTolerance { .. } => {
-            (InvoiceState::Confirmed, "invoice.confirmed")
+            (InvoiceState::Confirmed, "invoice.confirmed", 0_u128)
         }
-        AtomicPaymentMatch::Overpaid { .. } => (InvoiceState::Overpaid, "invoice.overpaid"),
+        AtomicPaymentMatch::Overpaid { excess_atomic } => (InvoiceState::Overpaid, "invoice.overpaid", excess_atomic),
         AtomicPaymentMatch::Underpaid { .. } => return Ok(()),
     };
     let p_status_str = if p_state == InvoiceState::Overpaid { "overpaid" } else { "confirmed" };
@@ -1090,6 +1095,20 @@ async fn auto_settle_delta_parent_tx(
     .bind(&p_receipt)
     .bind(i16::from(verdict.score))
     .execute(&mut **tx)
+    .await?;
+
+    // Parent transitions from `underpaid` to settled for the first time here: allocate its quoted
+    // live network fee reserve (and any combined overpay excess) in the same transaction.
+    let parent_fee = parent.network_fee_atomic.parse::<u128>().unwrap_or(0);
+    let parent_fee_alloc = parent_fee.min(combined.saturating_sub(parent_overpaid));
+    book_settlement_subaccounts_tx(
+        tx,
+        &parent.id,
+        child_chain_tx_id,
+        child_transfer.asset.as_str(),
+        parent_overpaid,
+        parent_fee_alloc,
+    )
     .await?;
 
     if let Some(ref link_id) = parent.payment_link_id {
@@ -1171,6 +1190,29 @@ fn maybe_issue_receipt(
     Ok(Some(issue_signed_receipt(&keys.server_ed25519_seed, &keys.server_ed25519_pubkey, &claims)?))
 }
 
+pub(crate) async fn book_settlement_subaccounts_tx(
+    tx: &mut Transaction<'_, Postgres>,
+    invoice_id: &str,
+    chain_tx_id: i64,
+    asset: &str,
+    overpaid_excess: u128,
+    network_fee_reserve: u128,
+) -> Result<(), ServerError> {
+    if overpaid_excess > 0 {
+        let ex_group = Uuid::new_v4();
+        let ex_str = overpaid_excess.to_string();
+        insert_ledger_row(tx, ex_group, invoice_id, chain_tx_id, "merchant_cold_treasury", "debit", asset, &ex_str, "overpaid excess allocation").await?;
+        insert_ledger_row(tx, ex_group, invoice_id, chain_tx_id, "overpaid_credit_due", "credit", asset, &ex_str, "customer overpay credit due").await?;
+    }
+    if network_fee_reserve > 0 {
+        let fee_group = Uuid::new_v4();
+        let fee_str = network_fee_reserve.to_string();
+        insert_ledger_row(tx, fee_group, invoice_id, chain_tx_id, "merchant_cold_treasury", "debit", asset, &fee_str, "network fee reserve allocation").await?;
+        insert_ledger_row(tx, fee_group, invoice_id, chain_tx_id, "network_fee_reserve", "credit", asset, &fee_str, "live network fee reserve").await?;
+    }
+    Ok(())
+}
+
 async fn record_double_entry_ledger(
     tx: &mut Transaction<'_, Postgres>,
     invoice_id: &str,
@@ -1183,19 +1225,7 @@ async fn record_double_entry_ledger(
     let amt_str = transfer.amount_atomic.raw().to_string();
     insert_ledger_row(tx, group_id, invoice_id, chain_tx_id, "customer_receivable", "debit", transfer.asset.as_str(), &amt_str, "on-chain deposit").await?;
     insert_ledger_row(tx, group_id, invoice_id, chain_tx_id, "merchant_cold_treasury", "credit", transfer.asset.as_str(), &amt_str, "cold treasury settlement").await?;
-    if overpaid_excess > 0 {
-        let ex_group = Uuid::new_v4();
-        let ex_str = overpaid_excess.to_string();
-        insert_ledger_row(tx, ex_group, invoice_id, chain_tx_id, "merchant_cold_treasury", "debit", transfer.asset.as_str(), &ex_str, "overpaid excess allocation").await?;
-        insert_ledger_row(tx, ex_group, invoice_id, chain_tx_id, "overpaid_credit_due", "credit", transfer.asset.as_str(), &ex_str, "customer overpay credit due").await?;
-    }
-    if network_fee_reserve > 0 {
-        let fee_group = Uuid::new_v4();
-        let fee_str = network_fee_reserve.to_string();
-        insert_ledger_row(tx, fee_group, invoice_id, chain_tx_id, "merchant_cold_treasury", "debit", transfer.asset.as_str(), &fee_str, "network fee reserve allocation").await?;
-        insert_ledger_row(tx, fee_group, invoice_id, chain_tx_id, "network_fee_reserve", "credit", transfer.asset.as_str(), &fee_str, "live network fee reserve").await?;
-    }
-    Ok(())
+    book_settlement_subaccounts_tx(tx, invoice_id, chain_tx_id, transfer.asset.as_str(), overpaid_excess, network_fee_reserve).await
 }
 
 async fn spawn_delta_topup_tx(
@@ -1205,7 +1235,7 @@ async fn spawn_delta_topup_tx(
     shortfall_atomic: u128,
     eff_price: u128,
     decimals: u8,
-) -> Result<String, ServerError> {
+) -> Result<Option<String>, ServerError> {
     let sub_id = generate_opaque_id("inv")?;
     let scale = 10_u128.pow(u32::from(decimals));
     let is_hd = inv.airlock_mode == "hd_per_invoice";
@@ -1241,14 +1271,20 @@ async fn spawn_delta_topup_tx(
     } else {
         cryptopay_types::quantize_atomic_ceil(AtomicAmount(shortfall_atomic.max(1)), decimals, display_dec)?.raw()
     };
+    let mut found_free = false;
     for _ in 0..200_u16 {
         let collides = active_bands.iter().any(|&(existing, existing_tol)| {
             existing.abs_diff(candidate_atomic) <= existing_tol.saturating_add(child_tol)
         });
         if !collides {
+            found_free = true;
             break;
         }
         candidate_atomic = candidate_atomic.saturating_add(bump_step);
+    }
+    if !found_free {
+        // Preserve the verified partial payment without inserting an ambiguous colliding child slot.
+        return Ok(None);
     }
 
     let shortfall_cents = candidate_atomic.saturating_mul(eff_price).div_ceil(scale.saturating_mul(10_000)).max(1);
@@ -1280,7 +1316,7 @@ async fn spawn_delta_topup_tx(
     .bind(grace_at)
     .execute(&mut **tx)
     .await?;
-    Ok(sub_id)
+    Ok(Some(sub_id))
 }
 
 pub(crate) async fn enqueue_generic_webhook_tx(
@@ -1688,7 +1724,8 @@ async fn load_active_slot_bands_tx(
         FROM invoices
         WHERE chain = $1 AND asset = $2 AND deposit_address = $3
           AND expected_atomic IS NOT NULL
-          AND status IN ('awaiting_payment', 'detected_unconfirmed', 'confirming')
+          AND (status IN ('awaiting_payment', 'detected_unconfirmed', 'confirming', 'underpaid')
+               OR (status = 'expired' AND late_grace_until > NOW()))
           AND ($4::text IS NULL OR id <> $4)
         ",
     )
@@ -1776,17 +1813,58 @@ async fn allocate_deposit_slot_tx(
     Err(ServerError::Types(cryptopay_types::TypesError::SlotExhausted))
 }
 
-/// Fast existence check so the background watcher skips already-recorded TX hashes before RPC quorum & KYT.
-pub async fn chain_tx_hash_exists(
+/// Exact transfer-level existence check so CEX batch sibling logs (`log_index = 1`) are never
+/// skipped when `log_index = 0` is already settled, while already-settled logs skip KYT cleanly.
+pub async fn chain_tx_transfer_exists(
     pool: &PgPool,
     chain: Chain,
     tx_hash: &str,
+    log_index: u32,
+    ton_lt: Option<i64>,
+    ton_msg_hash: Option<&str>,
+) -> Result<bool, ServerError> {
+    let exists: bool = if chain == Chain::Ton {
+        sqlx::query_scalar(
+            "SELECT EXISTS (SELECT 1 FROM chain_txs \
+             WHERE chain = $1 AND tx_hash = $2 AND ton_lt = $3 AND ton_msg_hash = $4)",
+        )
+        .bind(chain.as_str())
+        .bind(tx_hash)
+        .bind(ton_lt)
+        .bind(ton_msg_hash)
+        .fetch_one(pool)
+        .await?
+    } else {
+        sqlx::query_scalar(
+            "SELECT EXISTS (SELECT 1 FROM chain_txs \
+             WHERE chain = $1 AND tx_hash = $2 AND log_index = $3)",
+        )
+        .bind(chain.as_str())
+        .bind(tx_hash)
+        .bind(i32::try_from(log_index).unwrap_or(0))
+        .fetch_one(pool)
+        .await?
+    };
+    Ok(exists)
+}
+
+/// Returns `true` if any active/underpaid/grace invoice exists on `(chain, deposit_addr)`
+/// that was NOT present in the watcher tick's initial `seen_ids` snapshot (mid-tick creation guard).
+pub async fn has_unseen_active_invoices_for_address(
+    pool: &PgPool,
+    chain: Chain,
+    deposit_addr: &str,
+    seen_ids: &[String],
 ) -> Result<bool, ServerError> {
     let exists: bool = sqlx::query_scalar(
-        "SELECT EXISTS (SELECT 1 FROM chain_txs WHERE chain = $1 AND tx_hash = $2)",
+        "SELECT EXISTS (SELECT 1 FROM invoices \
+         WHERE chain = $1 AND deposit_address = $2 AND NOT (id = ANY($3)) \
+           AND (status IN ('awaiting_payment','detected_unconfirmed','confirming','underpaid') \
+                OR (status = 'expired' AND late_grace_until > NOW())))",
     )
     .bind(chain.as_str())
-    .bind(tx_hash)
+    .bind(deposit_addr)
+    .bind(seen_ids)
     .fetch_one(pool)
     .await?;
     Ok(exists)

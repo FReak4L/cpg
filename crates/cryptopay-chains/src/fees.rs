@@ -299,13 +299,24 @@ pub fn format_fee_usd_micros(micros: u64) -> String {
     format!("${}.{:02}", cents / 100, cents % 100)
 }
 
-fn oracle_price_or_fallback(oracle_snap: &OracleSnapshot, asset: Asset, fallback: u128) -> u128 {
-    oracle_snap
-        .quotes
-        .get(&asset)
-        .map(|q| q.price_usd_micros)
-        .filter(|&p| p > 0)
-        .unwrap_or(fallback)
+/// Maximum acceptable age (seconds) for gas-coin oracle prices used in live fee USD conversion.
+const MAX_GAS_ORACLE_AGE_SECS: u64 = 600;
+
+fn oracle_price_or_fallback(
+    oracle_snap: &OracleSnapshot,
+    asset: Asset,
+    fallback: u128,
+    now_unix: u64,
+) -> (u128, bool) {
+    match oracle_snap.quotes.get(&asset) {
+        Some(q)
+            if q.price_usd_micros > 0
+                && now_unix.saturating_sub(q.updated_at_unix) <= MAX_GAS_ORACLE_AGE_SECS =>
+        {
+            (q.price_usd_micros, true)
+        }
+        _ => (fallback, false),
+    }
 }
 
 const fn fallback_evm_gas_price_wei(chain: Chain) -> u128 {
@@ -415,14 +426,19 @@ pub fn estimate_rail_fee_for_recipient(
         .filter(|s| now_unix.saturating_sub(s.updated_at_unix) <= max_fee_age_secs);
 
     let (fee_micros_u128, chain_cong, fee_source, updated_at) = if spec.rail.chain.is_evm() {
-        let (gas_wei, src, ts) = match live_sample.and_then(|s| s.gas_price_wei.map(|w| (w, s.source, s.updated_at_unix))) {
+        let (gas_wei, rpc_src, ts) = match live_sample.and_then(|s| s.gas_price_wei.map(|w| (w, s.source, s.updated_at_unix))) {
             Some(v) => v,
             None => (fallback_evm_gas_price_wei(spec.rail.chain), FeeSource::FallbackEstimate, 0),
         };
-        let gas_coin_price = match spec.rail.chain {
-            Chain::Bsc => oracle_price_or_fallback(oracle_snap, Asset::Bnb, FALLBACK_BNB_USD_MICROS),
-            Chain::Polygon => FALLBACK_POL_USD_MICROS,
-            _ => oracle_price_or_fallback(oracle_snap, Asset::Eth, FALLBACK_ETH_USD_MICROS),
+        let (gas_coin_price, price_is_live) = match spec.rail.chain {
+            Chain::Bsc => oracle_price_or_fallback(oracle_snap, Asset::Bnb, FALLBACK_BNB_USD_MICROS, now_unix),
+            Chain::Polygon => (FALLBACK_POL_USD_MICROS, false),
+            _ => oracle_price_or_fallback(oracle_snap, Asset::Eth, FALLBACK_ETH_USD_MICROS, now_unix),
+        };
+        let src = if rpc_src == FeeSource::LiveRpc && price_is_live {
+            FeeSource::LiveRpc
+        } else {
+            FeeSource::FallbackEstimate
         };
         let gas_units = evm_transfer_gas_units(spec);
         let fee_micros = gas_wei
@@ -431,14 +447,20 @@ pub fn estimate_rail_fee_for_recipient(
             .div_ceil(WEI_PER_ETH);
         (fee_micros, classify_evm_congestion(spec.rail.chain, gas_wei), src, ts)
     } else if spec.rail.chain == Chain::Tron {
-        let (energy_sun, tx_sun, src, ts) = match live_sample.and_then(|s| {
+        let (energy_sun, tx_sun, rpc_src, ts) = match live_sample.and_then(|s| {
             s.tron_energy_fee_sun.map(|ef| (ef, s.tron_tx_fee_sun.unwrap_or(1_000), s.source, s.updated_at_unix))
         }) {
             Some(v) => v,
             // TRON Governance Proposal #104 (active since Aug 2025 / 2026 mainnet): 100 sun/energy.
             None => (100, 1_000, FeeSource::FallbackEstimate, 0),
         };
-        let trx_price = oracle_price_or_fallback(oracle_snap, Asset::Trx, FALLBACK_TRX_USD_MICROS);
+        let (trx_price, price_is_live) =
+            oracle_price_or_fallback(oracle_snap, Asset::Trx, FALLBACK_TRX_USD_MICROS, now_unix);
+        let src = if rpc_src == FeeSource::LiveRpc && price_is_live {
+            FeeSource::LiveRpc
+        } else {
+            FeeSource::FallbackEstimate
+        };
         let fee_sun: u128 = if spec.contract.is_some() {
             let energy_units: u128 = if fresh_tron_recipient { 130_000 } else { 65_000 };
             u128::from(energy_sun)
@@ -458,11 +480,17 @@ pub fn estimate_rail_fee_for_recipient(
         (fee_micros, cong, src, ts)
     } else {
         // TON protocol-governed nanoton transfer fee * live Dual-DEX TON/USD oracle price.
-        let (src, ts) = match live_sample {
+        let (rpc_src, ts) = match live_sample {
             Some(s) => (s.source, s.updated_at_unix),
             None => (FeeSource::FallbackEstimate, 0),
         };
-        let ton_price = oracle_price_or_fallback(oracle_snap, Asset::Ton, FALLBACK_TON_USD_MICROS);
+        let (ton_price, price_is_live) =
+            oracle_price_or_fallback(oracle_snap, Asset::Ton, FALLBACK_TON_USD_MICROS, now_unix);
+        let src = if rpc_src == FeeSource::LiveRpc && price_is_live {
+            FeeSource::LiveRpc
+        } else {
+            FeeSource::FallbackEstimate
+        };
         let nanotons: u128 = if spec.contract.is_some() {
             35_000_000 // ~0.035 TON net Jetton transfer gas
         } else {

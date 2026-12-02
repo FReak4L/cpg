@@ -484,22 +484,21 @@ pub async fn decide_quarantined_invoice_tx(
                 let amt_s = received.to_string();
                 insert_ledger_row(&mut tx, grp, invoice_id, chain_tx_id, "aml_quarantine_escrow", "debit", &asset_s, &amt_s, "admin aml clearance").await?;
                 insert_ledger_row(&mut tx, grp, invoice_id, chain_tx_id, "merchant_cold_treasury", "credit", &asset_s, &amt_s, "cleared to clean treasury").await?;
-                if overpaid_excess > 0 {
-                    let ex_grp = Uuid::new_v4();
-                    let ex_s = overpaid_excess.to_string();
-                    insert_ledger_row(&mut tx, ex_grp, invoice_id, chain_tx_id, "merchant_cold_treasury", "debit", &asset_s, &ex_s, "overpaid excess allocation").await?;
-                    insert_ledger_row(&mut tx, ex_grp, invoice_id, chain_tx_id, "overpaid_credit_due", "credit", &asset_s, &ex_s, "customer overpay credit due").await?;
-                }
-                if is_settled {
+                let fee_alloc = if is_settled {
                     let inv_fee = inv.network_fee_atomic.parse::<u128>().unwrap_or(0);
-                    let fee_alloc = inv_fee.min(received.saturating_sub(overpaid_excess));
-                    if fee_alloc > 0 {
-                        let fg = Uuid::new_v4();
-                        let fs = fee_alloc.to_string();
-                        insert_ledger_row(&mut tx, fg, invoice_id, chain_tx_id, "merchant_cold_treasury", "debit", &asset_s, &fs, "network fee reserve allocation").await?;
-                        insert_ledger_row(&mut tx, fg, invoice_id, chain_tx_id, "network_fee_reserve", "credit", &asset_s, &fs, "live network fee reserve").await?;
-                    }
-                }
+                    inv_fee.min(received.saturating_sub(overpaid_excess))
+                } else {
+                    0_u128
+                };
+                crate::repo::book_settlement_subaccounts_tx(
+                    &mut tx,
+                    invoice_id,
+                    chain_tx_id,
+                    &asset_s,
+                    overpaid_excess,
+                    fee_alloc,
+                )
+                .await?;
             }
 
             if is_settled
