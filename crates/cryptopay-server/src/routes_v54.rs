@@ -159,9 +159,9 @@ pub async fn renew_checkout_invoice(
         let pm = state
             .oracle
             .get_fresh_price(asset, now_unix, crate::routes::oracle_max_age_secs(asset))?;
-        let reusing_existing_addr = inv.deposit_address.is_some();
+        let reusing_hd_addr = inv.airlock_mode == "hd_per_invoice" && inv.deposit_address.is_some();
         let fresh_tron = chain == Chain::Tron
-            && !reusing_existing_addr
+            && !reusing_hd_addr
             && wallets.airlock_hd_xpub(Chain::Tron).is_some();
         let nf = crate::routes::compute_quoted_network_fee_with_tron_mode(
             &state,

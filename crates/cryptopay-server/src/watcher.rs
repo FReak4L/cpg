@@ -110,6 +110,7 @@ pub async fn run_threat_feed_sync_once(state: &AppState) -> Result<usize, Server
 type AddressWatchGroup = Vec<(Chain, Asset, InvoiceRow)>;
 
 pub async fn run_demand_poller_once(state: &AppState) -> Result<usize, ServerError> {
+    let tick_started_at = OffsetDateTime::now_utc();
     let mut active = repo::list_active_watch_invoices(&state.pool).await?;
     if active.is_empty() {
         return Ok(0);
@@ -169,7 +170,14 @@ pub async fn run_demand_poller_once(state: &AppState) -> Result<usize, ServerErr
             && all_candidates_verified
             && let Some(new_cur) = next_cursor
             && matches!(
-                repo::has_unseen_active_invoices_for_address(&state.pool, chain, &deposit_addr, &seen_ids).await,
+                repo::has_unseen_active_invoices_for_address(
+                    &state.pool,
+                    chain,
+                    &deposit_addr,
+                    &seen_ids,
+                    tick_started_at,
+                )
+                .await,
                 Ok(false)
             )
         {

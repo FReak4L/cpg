@@ -1020,7 +1020,19 @@ pub async fn settle_transfer_with_risk_tx(
         && let Some(parent) = parent_opt
         && parent.parsed_state()? == InvoiceState::Underpaid
     {
-        auto_settle_delta_parent_tx(&mut tx, keys, &parent, chain_tx_id, transfer, verdict, new_total, eff_price, rail_spec.decimals).await?;
+        auto_settle_delta_parent_tx(
+            &mut tx,
+            keys,
+            &parent,
+            chain_tx_id,
+            transfer,
+            verdict,
+            new_total,
+            incremental_overpaid,
+            eff_price,
+            rail_spec.decimals,
+        )
+        .await?;
     }
 
     append_audit_log_tx(
@@ -1053,6 +1065,7 @@ async fn auto_settle_delta_parent_tx(
     child_transfer: &IncomingSettlement,
     verdict: &RiskVerdict,
     child_received: u128,
+    child_overpaid_already_booked: u128,
     eff_price: u128,
     decimals: u8,
 ) -> Result<(), ServerError> {
@@ -1098,7 +1111,8 @@ async fn auto_settle_delta_parent_tx(
     .await?;
 
     // Parent transitions from `underpaid` to settled for the first time here: allocate its quoted
-    // live network fee reserve (and any combined overpay excess) in the same transaction.
+    // live network fee reserve and only the incremental overpay excess not already booked on child.
+    let parent_overpaid_delta = parent_overpaid.saturating_sub(child_overpaid_already_booked);
     let parent_fee = parent.network_fee_atomic.parse::<u128>().unwrap_or(0);
     let parent_fee_alloc = parent_fee.min(combined.saturating_sub(parent_overpaid));
     book_settlement_subaccounts_tx(
@@ -1106,7 +1120,7 @@ async fn auto_settle_delta_parent_tx(
         &parent.id,
         child_chain_tx_id,
         child_transfer.asset.as_str(),
-        parent_overpaid,
+        parent_overpaid_delta,
         parent_fee_alloc,
     )
     .await?;
@@ -1848,23 +1862,26 @@ pub async fn chain_tx_transfer_exists(
     Ok(exists)
 }
 
-/// Returns `true` if any active/underpaid/grace invoice exists on `(chain, deposit_addr)`
-/// that was NOT present in the watcher tick's initial `seen_ids` snapshot (mid-tick creation guard).
+/// Returns `true` if any active/underpaid/grace invoice on `(chain, deposit_addr)` was either
+/// created or renewed (`updated_at >= tick_started_at`) after the watcher tick's initial snapshot.
 pub async fn has_unseen_active_invoices_for_address(
     pool: &PgPool,
     chain: Chain,
     deposit_addr: &str,
     seen_ids: &[String],
+    tick_started_at: OffsetDateTime,
 ) -> Result<bool, ServerError> {
     let exists: bool = sqlx::query_scalar(
         "SELECT EXISTS (SELECT 1 FROM invoices \
-         WHERE chain = $1 AND deposit_address = $2 AND NOT (id = ANY($3)) \
+         WHERE chain = $1 AND deposit_address = $2 \
+           AND (NOT (id = ANY($3)) OR updated_at >= $4) \
            AND (status IN ('awaiting_payment','detected_unconfirmed','confirming','underpaid') \
                 OR (status = 'expired' AND late_grace_until > NOW())))",
     )
     .bind(chain.as_str())
     .bind(deposit_addr)
     .bind(seen_ids)
+    .bind(tick_started_at)
     .fetch_one(pool)
     .await?;
     Ok(exists)
@@ -1912,9 +1929,9 @@ fn parse_canonical_addr_for_chain(
     }
 }
 
-/// Anti-TXID-Front-Running Guard for shared static/airlock pools:
-/// Returns `true` if `received_atomic` matches ANOTHER active/grace invoice's expected amount slot
-/// on the same `(chain, asset, deposit_address)` within that other invoice's tolerance window!
+/// Returns `true` if `received_atomic` matches another active/grace invoice's expected slot
+/// on the same `(chain, asset, deposit_address)`. When `ton_memo` is present on TON, excludes
+/// invoices whose explicit `ton_memo` differs.
 pub async fn is_tx_amount_claimed_by_other_active_invoice(
     pool: &PgPool,
     current_invoice_id: &str,
@@ -1922,10 +1939,11 @@ pub async fn is_tx_amount_claimed_by_other_active_invoice(
     asset: Asset,
     deposit_address: &str,
     received_atomic: u128,
+    ton_memo: Option<&str>,
 ) -> Result<bool, ServerError> {
     let spec = (PaymentRail { chain, asset }).spec()?;
     let rows = sqlx::query(
-        "SELECT expected_atomic::text AS expected_atomic, tolerance_cents, oracle_price_usd_micros \
+        "SELECT expected_atomic::text AS expected_atomic, tolerance_cents, oracle_price_usd_micros, ton_memo \
          FROM invoices \
          WHERE id <> $1 AND chain = $2 AND asset = $3 AND deposit_address = $4 \
            AND expected_atomic IS NOT NULL \
@@ -1939,7 +1957,16 @@ pub async fn is_tx_amount_claimed_by_other_active_invoice(
     .fetch_all(pool)
     .await?;
 
+    let clean_memo = ton_memo.map(str::trim).filter(|m| !m.is_empty());
     for r in rows {
+        if chain == Chain::Ton
+            && let Some(actual_m) = clean_memo
+            && let Some(other_m) = r.get::<Option<String>, _>("ton_memo")
+            && !other_m.trim().is_empty()
+            && !other_m.trim().eq_ignore_ascii_case(actual_m)
+        {
+            continue;
+        }
         let exp_s: String = r.get("expected_atomic");
         let Ok(exp) = exp_s.parse::<u128>() else { continue };
         let tol_c = u64::try_from(r.get::<i64, _>("tolerance_cents").max(0)).unwrap_or(0);

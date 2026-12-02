@@ -169,6 +169,9 @@ where
     let mut buckets: Vec<(T, Vec<String>)> = Vec::new();
     let mut error_count = 0_usize;
     let mut not_found_count = 0_usize;
+    let mut pre_invoice_count = 0_usize;
+    let mut reverted_count = 0_usize;
+    let mut fake_contract_count = 0_usize;
 
     while let Some(joined) = set.join_next().await {
         let Ok((provider_name, outcome)) = joined else {
@@ -200,6 +203,18 @@ where
                 error_count += 1;
                 not_found_count += 1;
             }
+            Err(ChainError::PreInvoiceTx) => {
+                error_count += 1;
+                pre_invoice_count += 1;
+            }
+            Err(ChainError::TxReverted(_)) => {
+                error_count += 1;
+                reverted_count += 1;
+            }
+            Err(ChainError::FakeContract) => {
+                error_count += 1;
+                fake_contract_count += 1;
+            }
             Err(_) => {
                 error_count += 1;
             }
@@ -209,8 +224,19 @@ where
     if buckets.len() >= 2 {
         return Err(ChainError::QuorumDisagreement);
     }
-    if buckets.is_empty() && not_found_count >= 2 {
-        return Err(ChainError::TxNotFound);
+    if buckets.is_empty() {
+        if not_found_count >= 2 {
+            return Err(ChainError::TxNotFound);
+        }
+        if pre_invoice_count >= 2 {
+            return Err(ChainError::PreInvoiceTx);
+        }
+        if reverted_count >= 2 {
+            return Err(ChainError::TxReverted("quorum confirmed reverted transaction".to_owned()));
+        }
+        if fake_contract_count >= 2 {
+            return Err(ChainError::FakeContract);
+        }
     }
     let max_agreed = buckets.iter().map(|(_, n)| n.len()).max().unwrap_or(0);
     Err(ChainError::QuorumNotReached { agreed: max_agreed, errors: error_count })

@@ -139,6 +139,7 @@ pub fn parse_evm_hex_u128(raw: &str) -> Result<u128, ChainError> {
 }
 
 /// Extracts `(getEnergyFee, getTransactionFee)` from TRON `/wallet/getchainparameters` JSON.
+/// Fails closed if either parameter is missing so fallback bandwidth prices are never reported as live.
 pub fn parse_tron_chain_parameters(body: &Value) -> Result<(u64, u64), ChainError> {
     let params = body
         .get("chainParameter")
@@ -156,7 +157,8 @@ pub fn parse_tron_chain_parameters(body: &Value) -> Result<(u64, u64), ChainErro
         }
     }
     let ef = energy_fee.ok_or(ChainError::InvalidAbiData("missing TRON getEnergyFee"))?;
-    Ok((ef, tx_fee.unwrap_or(1_000)))
+    let tf = tx_fee.ok_or(ChainError::InvalidAbiData("missing TRON getTransactionFee"))?;
+    Ok((ef, tf))
 }
 
 /// Queries `eth_gasPrice` across independent EVM providers and returns the median wei value.
@@ -448,7 +450,9 @@ pub fn estimate_rail_fee_for_recipient(
         (fee_micros, classify_evm_congestion(spec.rail.chain, gas_wei), src, ts)
     } else if spec.rail.chain == Chain::Tron {
         let (energy_sun, tx_sun, rpc_src, ts) = match live_sample.and_then(|s| {
-            s.tron_energy_fee_sun.map(|ef| (ef, s.tron_tx_fee_sun.unwrap_or(1_000), s.source, s.updated_at_unix))
+            s.tron_energy_fee_sun
+                .zip(s.tron_tx_fee_sun)
+                .map(|(ef, tf)| (ef, tf, s.source, s.updated_at_unix))
         }) {
             Some(v) => v,
             // TRON Governance Proposal #104 (active since Aug 2025 / 2026 mainnet): 100 sun/energy.

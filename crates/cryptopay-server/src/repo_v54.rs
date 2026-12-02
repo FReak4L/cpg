@@ -704,6 +704,7 @@ pub async fn list_recent_high_value_confirmed_for_reorg(
 /// Atomically transitions a reorged invoice to `reorged_hold`, flags `chain_txs.reorged = TRUE`,
 /// writes balanced double-entry reversal (`merchant_cold_treasury debit` -> `reorg_suspense credit`),
 /// and enqueues `invoice.reorged_hold` webhook!
+#[allow(clippy::too_many_lines)]
 pub async fn mark_invoice_reorged_tx(
     pool: &PgPool,
     keys: &RuntimeKeys,
@@ -730,31 +731,62 @@ pub async fn mark_invoice_reorged_tx(
     .execute(&mut *tx)
     .await?;
 
-    // Reverse any overpaid_credit_due or network_fee_reserve allocations booked for this tx
-    let sub_credits: Vec<(String, String)> = sqlx::query_as(
-        "SELECT account, SUM(amount_atomic)::text FROM ledger_entries \
+    // Reverse overpaid_credit_due / network_fee_reserve credits booked for this tx under each
+    // owning invoice_id, capping total reorg_suspense at the orphaned transfer amount so earlier
+    // settled installments return to merchant_cold_treasury rather than inflating suspense.
+    let sub_credits: Vec<(String, String, String)> = sqlx::query_as(
+        "SELECT invoice_id, account, SUM(amount_atomic)::text FROM ledger_entries \
          WHERE chain_tx_id = $1 AND direction = 'credit' \
            AND account IN ('overpaid_credit_due', 'network_fee_reserve') \
-         GROUP BY account",
+         GROUP BY invoice_id, account",
     )
     .bind(target.chain_tx_id)
     .fetch_all(&mut *tx)
     .await?;
     let total_amt = target.amount_atomic.parse::<u128>().unwrap_or(0);
-    let mut sub_reversed = 0_u128;
-    for (acct, amt_s) in sub_credits {
+    let mut suspense_remaining = total_amt;
+    let mut held_other_invoices: std::collections::HashSet<String> = std::collections::HashSet::new();
+    for (entry_inv_id, acct, amt_s) in sub_credits {
         let amt = amt_s.parse::<u128>().unwrap_or(0);
-        if amt > 0 {
-            sub_reversed = sub_reversed.saturating_add(amt);
-            let sg = Uuid::new_v4();
-            insert_ledger_row(&mut tx, sg, &target.invoice_id, target.chain_tx_id, &acct, "debit", &target.asset, &amt_s, "reorg sub-account reversal").await?;
-            insert_ledger_row(&mut tx, sg, &target.invoice_id, target.chain_tx_id, "reorg_suspense", "credit", &target.asset, &amt_s, "reorg suspense hold").await?;
+        if amt == 0 {
+            continue;
+        }
+        if entry_inv_id == target.invoice_id {
+            let to_suspense = amt.min(suspense_remaining);
+            let to_treasury = amt.saturating_sub(to_suspense);
+            if to_suspense > 0 {
+                suspense_remaining = suspense_remaining.saturating_sub(to_suspense);
+                let sg = Uuid::new_v4();
+                let s_str = to_suspense.to_string();
+                insert_ledger_row(&mut tx, sg, &entry_inv_id, target.chain_tx_id, &acct, "debit", &target.asset, &s_str, "reorg sub-account reversal").await?;
+                insert_ledger_row(&mut tx, sg, &entry_inv_id, target.chain_tx_id, "reorg_suspense", "credit", &target.asset, &s_str, "reorg suspense hold").await?;
+            }
+            if to_treasury > 0 {
+                let tg = Uuid::new_v4();
+                let t_str = to_treasury.to_string();
+                insert_ledger_row(&mut tx, tg, &entry_inv_id, target.chain_tx_id, &acct, "debit", &target.asset, &t_str, "reorg reserve return to treasury").await?;
+                insert_ledger_row(&mut tx, tg, &entry_inv_id, target.chain_tx_id, "merchant_cold_treasury", "credit", &target.asset, &t_str, "reorg reserve return to treasury").await?;
+            }
+        } else {
+            // Reserve belonged to a delta-topup parent invoice: unwind under the parent invoice ID
+            // and place the parent in `reorged_hold` so it does not remain falsely settled.
+            let pg = Uuid::new_v4();
+            insert_ledger_row(&mut tx, pg, &entry_inv_id, target.chain_tx_id, &acct, "debit", &target.asset, &amt_s, "parent reorg reserve reversal").await?;
+            insert_ledger_row(&mut tx, pg, &entry_inv_id, target.chain_tx_id, "merchant_cold_treasury", "credit", &target.asset, &amt_s, "parent reorg reserve return").await?;
+            if held_other_invoices.insert(entry_inv_id.clone()) {
+                sqlx::query(
+                    "UPDATE invoices SET status = 'reorged_hold', airlock_status = 'pending_screening', updated_at = NOW() \
+                     WHERE id = $1 AND status IN ('confirmed', 'overpaid')",
+                )
+                .bind(&entry_inv_id)
+                .execute(&mut *tx)
+                .await?;
+            }
         }
     }
-    let treasury_rev = total_amt.saturating_sub(sub_reversed);
-    if treasury_rev > 0 {
+    if suspense_remaining > 0 {
         let grp = Uuid::new_v4();
-        let rev_s = treasury_rev.to_string();
+        let rev_s = suspense_remaining.to_string();
         insert_ledger_row(&mut tx, grp, &target.invoice_id, target.chain_tx_id, "merchant_cold_treasury", "debit", &target.asset, &rev_s, "confirmed block reorg reversal").await?;
         insert_ledger_row(&mut tx, grp, &target.invoice_id, target.chain_tx_id, "reorg_suspense", "credit", &target.asset, &rev_s, "reorg suspense hold").await?;
     }

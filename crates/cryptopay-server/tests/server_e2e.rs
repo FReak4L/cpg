@@ -1484,15 +1484,29 @@ async fn test_6_v014_100_concurrent_payers_anti_frontrun_audit_chain_and_renew_c
         .await
         .expect("child delta txid");
     assert_eq!(r_child_done.status(), reqwest::StatusCode::OK);
-    let parent_fee_rows: i64 = sqlx::query_scalar(
-        "SELECT COUNT(*) FROM ledger_entries WHERE invoice_id = $1 AND account = 'network_fee_reserve' AND direction = 'credit'",
+    let parent_fee_rows: Vec<(String, i64)> = sqlx::query_as(
+        "SELECT amount_atomic::text, chain_tx_id FROM ledger_entries \
+         WHERE invoice_id = $1 AND account = 'network_fee_reserve' AND direction = 'credit'",
+    )
+    .bind(&inv_p_fee)
+    .fetch_all(&pool)
+    .await
+    .expect("parent delta fee reserve rows");
+    let expected_parent_fee: String = sqlx::query_scalar(
+        "SELECT network_fee_atomic::text FROM invoices WHERE id = $1",
     )
     .bind(&inv_p_fee)
     .fetch_one(&pool)
     .await
-    .expect("parent delta fee reserve count");
-    assert_eq!(
-        parent_fee_rows, 1,
-        "settling a fee-bearing parent via Delta Top-Up MUST credit parent's network_fee_reserve"
-    );
+    .expect("parent network_fee_atomic");
+    let child_chain_tx_id: i64 = sqlx::query_scalar(
+        "SELECT id FROM chain_txs WHERE invoice_id = $1",
+    )
+    .bind(&child_fee_id)
+    .fetch_one(&pool)
+    .await
+    .expect("child chain_tx_id");
+    assert_eq!(parent_fee_rows.len(), 1, "parent must receive strictly 1 network_fee_reserve credit");
+    assert_eq!(parent_fee_rows[0].0, expected_parent_fee, "parent reserve must match stored network_fee_atomic");
+    assert_eq!(parent_fee_rows[0].1, child_chain_tx_id, "parent reserve must reference completing child chain_tx_id");
 }

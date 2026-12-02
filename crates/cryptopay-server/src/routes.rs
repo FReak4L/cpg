@@ -801,7 +801,7 @@ async fn filter_transfers_for_invoice(
 
     // 2. If a CEX batch tx carries logs for multiple invoices, pick only the log(s) matching this invoice,
     //    still guarding against overlap with another active/underpaid/grace invoice on the shared pool.
-    let exact_matches: Vec<IncomingSettlement> = memo_ok
+    let exact_matches: Vec<(IncomingSettlement, Option<String>)> = memo_ok
         .iter()
         .filter(|(t, memo)| {
             crate::watcher::matches_shared_pool_invoice(
@@ -812,12 +812,12 @@ async fn filter_transfers_for_invoice(
                 memo.as_deref(),
             )
         })
-        .map(|(t, _)| t.clone())
+        .cloned()
         .collect();
     if !exact_matches.is_empty() {
         let mut safe_exact = Vec::with_capacity(exact_matches.len());
         let mut saw_competing_claim = false;
-        for transfer in exact_matches {
+        for (transfer, memo_opt) in exact_matches {
             if repo::is_tx_amount_claimed_by_other_active_invoice(
                 &state.pool,
                 &inv.id,
@@ -825,6 +825,7 @@ async fn filter_transfers_for_invoice(
                 asset,
                 deposit_addr,
                 transfer.amount_atomic.raw(),
+                memo_opt.as_deref(),
             )
             .await?
             {
@@ -851,7 +852,7 @@ async fn filter_transfers_for_invoice(
         .and_then(|s| s.parse::<u128>().ok())
         .unwrap_or(0);
     let mut underpay_ok = Vec::new();
-    for (transfer, _) in memo_ok {
+    for (transfer, memo_opt) in memo_ok {
         if repo::is_tx_amount_claimed_by_other_active_invoice(
             &state.pool,
             &inv.id,
@@ -859,6 +860,7 @@ async fn filter_transfers_for_invoice(
             asset,
             deposit_addr,
             transfer.amount_atomic.raw(),
+            memo_opt.as_deref(),
         )
         .await?
         {
@@ -925,6 +927,7 @@ async fn stream_invoice_sse(
                 Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => {
                     // Resubscribe BEFORE reloading from PostgreSQL so stale pre-reload events
                     // still sitting in the old receiver cannot overwrite the fresh snapshot.
+                    // If reload fails, close the stream so EventSource reconnects cleanly.
                     st.rx = st.state.sse_tx.subscribe();
                     if let Ok(Some(fresh)) = repo::get_invoice_by_id(&st.state.pool, &st.invoice_id).await
                         && let Ok(snap) = build_checkout_snapshot(&st.state, fresh).await
@@ -936,6 +939,7 @@ async fn stream_invoice_sse(
                         );
                         return Some((Ok(Event::default().data(json)), st));
                     }
+                    return None;
                 }
                 Err(tokio::sync::broadcast::error::RecvError::Closed) => return None,
             }
