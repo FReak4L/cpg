@@ -722,14 +722,15 @@ async fn test_3_full_quorum_settlement_sse_e2e_metadata_ledger_paseto_webhook_an
     assert_eq!(r_junk.status(), reqwest::StatusCode::UNPROCESSABLE_ENTITY);
     assert_eq!(h.honest_rpc_hits.load(Ordering::Relaxed), hits_before_junk, "junk TXID must make 0 RPC calls");
 
-    // 6. Unfound valid TXID hits RPC once, then 2nd repeat hits 60s Negative TXID Cache (0 extra RPC hits!)
+    // 6. Unfound valid TXID hits RPC once (2-of-3 honest nodes agree TxNotFound -> 422),
+    //    then 2nd repeat hits 60s Negative TXID Cache (422 with 0 extra RPC hits!)
     let r_miss1 = client
         .post(format!("{}/v1/checkout/{inv_id}/txid", h.base_url))
         .json(&json!({ "tx_hash": missing_hash }))
         .send()
         .await
         .expect("miss1");
-    assert_eq!(r_miss1.status(), reqwest::StatusCode::SERVICE_UNAVAILABLE);
+    assert_eq!(r_miss1.status(), reqwest::StatusCode::UNPROCESSABLE_ENTITY);
     let hits_after_miss1 = h.honest_rpc_hits.load(Ordering::Relaxed);
     let r_miss2 = client
         .post(format!("{}/v1/checkout/{inv_id}/txid", h.base_url))
@@ -1075,10 +1076,16 @@ async fn test_5_admin_argon2id_totp_2fa_replay_defense_csv_and_link_max_uses() {
 #[ignore = "requires live PostgreSQL 16 DATABASE_URL"]
 async fn test_6_v014_100_concurrent_payers_anti_frontrun_audit_chain_and_renew_cap() {
     let pool = connect_test_pool().await;
-    // Pre-register Victim B's exact `$5.0002` BSC USDT transfer (`5.0002 * 10^18` wei)
+    // Pre-register Victim B's exact `$5.0002` BSC USDT transfer (`5.0002 * 10^18` wei),
+    // an unmatched `$50.00` BSC transfer (shared-pool overpay theft vector),
+    // and a `$22.0701` BSC transfer for the congested live-fee settlement check ($17 order + $5.07 live fee + $0.0001 slot).
     let victim_tx_hash = format!("0x{}", "d4".repeat(32));
+    let unmatched_big_tx = format!("0x{}", "d5".repeat(32));
+    let fee_order_tx = format!("0x{}", "d6".repeat(32));
     let mut bsc_txs = HashMap::new();
     bsc_txs.insert(victim_tx_hash.clone(), (MERCHANT_EVM_1.to_owned(), 5_000_200_000_000_000_000_u128));
+    bsc_txs.insert(unmatched_big_tx.clone(), (MERCHANT_EVM_1.to_owned(), 50_000_000_000_000_000_000_u128));
+    bsc_txs.insert(fee_order_tx.clone(), (MERCHANT_EVM_1.to_owned(), 22_070_100_000_000_000_000_u128));
 
     let h = setup_harness(pool.clone(), bsc_txs, HashMap::new()).await;
     let client = reqwest::Client::new();
@@ -1134,14 +1141,23 @@ async fn test_6_v014_100_concurrent_payers_anti_frontrun_audit_chain_and_renew_c
     }
     assert_eq!(unique_amounts.len(), 100);
 
-    // 2. Concurrent `audit_log` hash-chain MUST be strictly linear with ZERO forked `prev_hash_hex`!
+    // 2. Concurrent `audit_log` hash-chain MUST be strictly linear with ZERO forked `prev_hash_hex`,
+    //    and all 100 newly created invoices must have recorded creation entries!
+    let new_audit_count: i64 = sqlx::query_scalar(
+        "SELECT COUNT(*) FROM audit_log WHERE target = ANY($1) AND action = 'invoice.created'",
+    )
+    .bind(&inv_ids)
+    .fetch_one(&pool)
+    .await
+    .expect("count new invoice audit rows");
+    assert_eq!(new_audit_count, 100, "all 100 concurrent invoices must have audit_log entries");
+
     let audit_rows: Vec<(i64, String, String)> = sqlx::query_as(
         "SELECT id, prev_hash_hex, entry_hash_hex FROM audit_log ORDER BY id ASC",
     )
     .fetch_all(&pool)
     .await
     .expect("read audit_log");
-    assert!(audit_rows.len() >= 100, "expected >= 100 audit_log rows, got {}", audit_rows.len());
     for pair in audit_rows.windows(2) {
         assert_eq!(
             pair[1].1, pair[0].2,
@@ -1150,7 +1166,8 @@ async fn test_6_v014_100_concurrent_payers_anti_frontrun_audit_chain_and_renew_c
         );
     }
 
-    // 3. TXID Front-Running Theft Blocked: Attacker A ($5.0001) cannot hijack Victim B ($5.0002)'s TXID!
+    // 3. TXID Front-Running & Unmatched Overpay Theft Blocked:
+    //    Attacker A ($5.0001) cannot hijack Victim B ($5.0002)'s TXID OR an unmatched $50 transfer!
     let (ra, _) = signed_bridge_post(
         &client,
         &h.base_url,
@@ -1186,7 +1203,7 @@ async fn test_6_v014_100_concurrent_payers_anti_frontrun_audit_chain_and_renew_c
     // Attacker A submits Victim B's $5.0002 TXID -> MUST fail 409 Conflict!
     let steal_resp = client
         .post(format!("{}/v1/checkout/{inv_a}/txid", h.base_url))
-        .header("CF-Connecting-IP", "203.0.113.10")
+        .header("X-Forwarded-For", "203.0.113.10")
         .json(&json!({ "tx_hash": victim_tx_hash }))
         .send()
         .await
@@ -1195,6 +1212,20 @@ async fn test_6_v014_100_concurrent_payers_anti_frontrun_audit_chain_and_renew_c
         steal_resp.status(),
         reqwest::StatusCode::CONFLICT,
         "Attacker submitting Victim's TXID on shared pool MUST be rejected 409 Conflict"
+    );
+
+    // Attacker A submits an unmatched $50.00 BSC TXID on the shared pool -> MUST also fail 409 Conflict!
+    let overpay_steal_resp = client
+        .post(format!("{}/v1/checkout/{inv_a}/txid", h.base_url))
+        .header("X-Forwarded-For", "203.0.113.10")
+        .json(&json!({ "tx_hash": unmatched_big_tx }))
+        .send()
+        .await
+        .expect("attacker overpay txid");
+    assert_eq!(
+        overpay_steal_resp.status(),
+        reqwest::StatusCode::CONFLICT,
+        "Attacker claiming unmatched larger transfer on shared pool MUST be rejected 409 Conflict"
     );
 
     // Invoice A MUST remain awaiting_payment (not hijacked)
@@ -1208,7 +1239,7 @@ async fn test_6_v014_100_concurrent_payers_anti_frontrun_audit_chain_and_renew_c
     // Victim B submits their own $5.0002 TXID -> MUST succeed 200 OK and settle to confirmed!
     let victim_resp = client
         .post(format!("{}/v1/checkout/{inv_b}/txid", h.base_url))
-        .header("CF-Connecting-IP", "203.0.113.11")
+        .header("X-Forwarded-For", "203.0.113.11")
         .json(&json!({ "tx_hash": victim_tx_hash }))
         .send()
         .await
@@ -1217,6 +1248,26 @@ async fn test_6_v014_100_concurrent_payers_anti_frontrun_audit_chain_and_renew_c
     let victim_snap: Value = victim_resp.json().await.unwrap();
     assert_eq!(victim_snap["status"], json!("confirmed"));
     assert_eq!(victim_snap["display_amount"], json!("5.0002"));
+
+    // 3b. P0-1 FSM Guard: re-selecting the SAME rail on an already confirmed invoice MUST fail 400 Bad Request!
+    let fsm_bypass_resp = client
+        .post(format!("{}/v1/checkout/{inv_b}/select-rail", h.base_url))
+        .header("X-Forwarded-For", "203.0.113.11")
+        .json(&json!({ "chain": "bsc", "asset": "USDT" }))
+        .send()
+        .await
+        .expect("fsm bypass select-rail");
+    assert_eq!(
+        fsm_bypass_resp.status(),
+        reqwest::StatusCode::BAD_REQUEST,
+        "same-rail select-rail on a confirmed invoice MUST NEVER reset status"
+    );
+    let st_b_after: String = sqlx::query_scalar("SELECT status FROM invoices WHERE id = $1")
+        .bind(&inv_b)
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+    assert_eq!(st_b_after, "confirmed");
 
     // 4. Unpaid Renew Cap (`MAX_INVOICE_RENEWS = 3`): 3 renews OK, 4th renew rejected 409 Conflict!
     for round in 1..=3_u8 {
@@ -1227,7 +1278,7 @@ async fn test_6_v014_100_concurrent_payers_anti_frontrun_audit_chain_and_renew_c
             .unwrap();
         let r_ren = client
             .post(format!("{}/v1/checkout/{inv_a}/renew", h.base_url))
-            .header("CF-Connecting-IP", "203.0.113.12")
+            .header("X-Forwarded-For", "203.0.113.12")
             .send()
             .await
             .expect("renew");
@@ -1240,7 +1291,7 @@ async fn test_6_v014_100_concurrent_payers_anti_frontrun_audit_chain_and_renew_c
         .unwrap();
     let r_ren4 = client
         .post(format!("{}/v1/checkout/{inv_a}/renew", h.base_url))
-        .header("CF-Connecting-IP", "203.0.113.12")
+        .header("X-Forwarded-For", "203.0.113.12")
         .send()
         .await
         .expect("renew 4");
@@ -1250,21 +1301,143 @@ async fn test_6_v014_100_concurrent_payers_anti_frontrun_audit_chain_and_renew_c
         "4th unpaid renewal MUST be rejected 409 Conflict"
     );
 
-    // 5. Trusted Proxy `ClientIp`: 6 simultaneous SSE streams from distinct CF-Connecting-IPs behind 127.0.0.1 ALL succeed!
+    // 5. Trusted Proxy `ClientIp`: 6 simultaneous SSE streams from distinct X-Forwarded-For IPs behind 127.0.0.1 ALL succeed!
     let mut sse_streams = Vec::new();
     for i in 1..=6_u8 {
         let r_sse = client
             .get(format!("{}/v1/sse/{inv_a}", h.base_url))
-            .header("CF-Connecting-IP", format!("203.0.113.{}", 100 + i))
+            .header("X-Forwarded-For", format!("203.0.113.{}", 100 + i))
             .send()
             .await
             .expect("sse");
         assert_eq!(
             r_sse.status(),
             reqwest::StatusCode::OK,
-            "distinct Cloudflare client #{i} MUST NOT collide on MAX_SSE_PER_IP=5"
+            "distinct proxied client #{i} MUST NOT collide on MAX_SSE_PER_IP=5"
         );
         sse_streams.push(r_sse);
     }
     drop(sse_streams);
+
+    // 6. Order Amount + Live Network Fee Pricing & Double-Entry `network_fee_reserve` Accounting:
+    //    6a) TRON USDT $10.00 order includes TRON network fee (> $1.50), while switching to quiet BSC drops fee to 0.
+    let (r_tron, _) = signed_bridge_post(
+        &client,
+        &h.base_url,
+        "/v1/invoices",
+        &h.bridge_sk,
+        &json!({
+            "external_order_id": format!("fee_tron_{}", generate_opaque_id("x").unwrap()),
+            "usd_cents": 1000,
+            "chain": "tron",
+            "asset": "USDT"
+        }),
+    )
+    .await;
+    assert_eq!(r_tron.status(), reqwest::StatusCode::CREATED);
+    let tron_create: Value = r_tron.json().await.unwrap();
+    let inv_fee = tron_create["id"].as_str().unwrap().to_owned();
+    assert_eq!(tron_create["base_usd_cents"], json!(1000));
+    let tron_quoted = tron_create["quoted_usd_cents"].as_i64().unwrap();
+    assert!(
+        tron_quoted > 1100,
+        "TRON USDT $10.00 quote must include TRON network fee, got quoted_usd_cents={tron_quoted}"
+    );
+    let tron_snap: Value = client
+        .get(format!("{}/v1/checkout/{inv_fee}", h.base_url))
+        .send()
+        .await
+        .expect("tron snap")
+        .json()
+        .await
+        .unwrap();
+    let tron_fee_cents = tron_snap["network_fee_usd_cents"].as_i64().unwrap();
+    assert!(tron_fee_cents > 100, "TRON snapshot must expose positive network_fee_usd_cents");
+    // Shared micro-slot adds +0.0001 which rounds `quoted_usd_cents` up by 1 cent (`div_ceil`).
+    assert_eq!(tron_quoted, 1000 + tron_fee_cents + 1);
+
+    // Switching the same invoice to quiet BSC drops network_fee_usd_cents to 0 and recomputes from base_usd_cents=1000.
+    let bsc_quiet_snap: Value = client
+        .post(format!("{}/v1/checkout/{inv_fee}/select-rail", h.base_url))
+        .header("X-Forwarded-For", "203.0.113.15")
+        .json(&json!({ "chain": "bsc", "asset": "USDT" }))
+        .send()
+        .await
+        .expect("switch to bsc")
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(bsc_quiet_snap["network_fee_usd_cents"], json!(0));
+    assert_eq!(bsc_quiet_snap["base_usd_cents"], json!(1000));
+    assert_eq!(bsc_quiet_snap["quoted_usd_cents"], json!(1001));
+    assert!(
+        bsc_quiet_snap["display_amount"]
+            .as_str()
+            .unwrap_or("")
+            .starts_with("10.00"),
+        "quiet BSC switch must clear TRON fee and allocate a $10.00xx micro-slot, got {}",
+        bsc_quiet_snap["display_amount"]
+    );
+
+    // 6b) Inject a live congested BSC gas spike (120 Gwei -> $5.07 fee on $17.00 order => $22.0701 deposit),
+    //     settle via mock BSC RPC, and verify balanced `network_fee_reserve` double-entry rows!
+    let now_u = u64::try_from(OffsetDateTime::now_utc().unix_timestamp().max(0)).unwrap_or(0);
+    h.state.fees.upsert_sample(cryptopay_chains::ChainFeeSample {
+        chain: Chain::Bsc,
+        gas_price_wei: Some(120_000_000_000),
+        tron_energy_fee_sun: None,
+        tron_tx_fee_sun: None,
+        updated_at_unix: now_u,
+        source: cryptopay_chains::FeeSource::LiveRpc,
+    });
+    let (r_bsc_fee, _) = signed_bridge_post(
+        &client,
+        &h.base_url,
+        "/v1/invoices",
+        &h.bridge_sk,
+        &json!({
+            "external_order_id": format!("fee_bsc_live_{}", generate_opaque_id("x").unwrap()),
+            "usd_cents": 1700,
+            "chain": "bsc",
+            "asset": "USDT"
+        }),
+    )
+    .await;
+    assert_eq!(r_bsc_fee.status(), reqwest::StatusCode::CREATED);
+    let bsc_fee_create: Value = r_bsc_fee.json().await.unwrap();
+    let inv_bsc_fee = bsc_fee_create["id"].as_str().unwrap().to_owned();
+    assert_eq!(bsc_fee_create["base_usd_cents"], json!(1700));
+    assert_eq!(bsc_fee_create["quoted_usd_cents"], json!(2208));
+
+    let r_settle_fee = client
+        .post(format!("{}/v1/checkout/{inv_bsc_fee}/txid", h.base_url))
+        .header("X-Forwarded-For", "203.0.113.16")
+        .json(&json!({ "tx_hash": fee_order_tx }))
+        .send()
+        .await
+        .expect("settle fee order");
+    assert_eq!(r_settle_fee.status(), reqwest::StatusCode::OK);
+    let settled_fee_snap: Value = r_settle_fee.json().await.unwrap();
+    assert_eq!(settled_fee_snap["status"], json!("confirmed"));
+    assert_eq!(settled_fee_snap["network_fee_usd_cents"], json!(507));
+
+    let fee_reserve_rows: i64 = sqlx::query_scalar(
+        "SELECT COUNT(*) FROM ledger_entries WHERE invoice_id = $1 AND account = 'network_fee_reserve' AND direction = 'credit'",
+    )
+    .bind(&inv_bsc_fee)
+    .fetch_one(&pool)
+    .await
+    .expect("fee reserve count");
+    assert_eq!(fee_reserve_rows, 1, "settling a fee-bearing invoice must credit network_fee_reserve");
+
+    let unbalanced_fee_groups: i64 = sqlx::query_scalar(
+        "SELECT COUNT(*) FROM (SELECT tx_group_id FROM ledger_entries WHERE invoice_id = $1 \
+         GROUP BY tx_group_id HAVING SUM(CASE WHEN direction='debit' THEN amount_atomic ELSE 0 END) \
+         <> SUM(CASE WHEN direction='credit' THEN amount_atomic ELSE 0 END)) t",
+    )
+    .bind(&inv_bsc_fee)
+    .fetch_one(&pool)
+    .await
+    .expect("fee balance check");
+    assert_eq!(unbalanced_fee_groups, 0, "network_fee_reserve double-entry ledger must balance to zero");
 }

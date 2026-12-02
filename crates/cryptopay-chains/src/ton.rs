@@ -603,7 +603,7 @@ async fn fetch_toncenter_jetton_event(
         .ok_or(ChainError::InvalidAbiData("missing TON USDT master"))?
         .address;
     let url = format!(
-        "{base}/jetton/transfers?address={}&jetton_master={master}&direction=in&limit=50",
+        "{base}/jetton/transfers?owner_address={}&jetton_master={master}&direction=in&limit=50",
         recipient.to_non_bounceable_uq()
     );
     let mut raw = client

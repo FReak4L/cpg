@@ -265,19 +265,29 @@ pub async fn poll_chain_fee_sample(
             source: FeeSource::LiveRpc,
         })
     } else {
-        // TON transfer gas is protocol-governed in nanotons; mark live when TON RPC pool is configured.
+        // TON transfer gas is protocol-governed in nanotons; no live RPC fee query is made here.
         Some(ChainFeeSample {
             chain,
             gas_price_wei: None,
             tron_energy_fee_sun: None,
             tron_tx_fee_sun: None,
             updated_at_unix: now_unix,
-            source: FeeSource::LiveRpc,
+            source: FeeSource::FallbackEstimate,
         })
     }
 }
 
-/// Formats USD micros (`$1.00 = 1_000_000`) into a concise, honest, zero-float display string.
+/// Converts a USD-micros network fee estimate into billable USD cents.
+/// Sub-cent fees (`<$0.01`) are waived to `0` cents so displayed `<$0.01` matches billed total.
+pub const fn fee_usd_micros_to_billable_cents(micros: u64) -> u64 {
+    if micros < 10_000 {
+        0
+    } else {
+        micros.div_ceil(10_000)
+    }
+}
+
+/// Formats USD micros (`$1.00 = 1_000_000`) into a concise, zero-float display string.
 pub fn format_fee_usd_micros(micros: u64) -> String {
     if micros == 0 {
         return "$0.00".to_owned();
@@ -300,11 +310,10 @@ fn oracle_price_or_fallback(oracle_snap: &OracleSnapshot, asset: Asset, fallback
 
 const fn fallback_evm_gas_price_wei(chain: Chain) -> u128 {
     match chain {
-        Chain::Bsc => GWEI,               // 1 Gwei baseline
-        Chain::Arbitrum => 50_000_000,    // 0.05 Gwei baseline
+        Chain::Bsc | Chain::Arbitrum => 50_000_000, // 0.05 Gwei baseline (2026 BSC Maxwell/Fermi & Arbitrum)
         Chain::Base => 20_000_000,        // 0.02 Gwei baseline
-        Chain::Polygon => 50 * GWEI,      // 50 Gwei baseline
-        Chain::Ethereum => 10 * GWEI,     // 10 Gwei baseline
+        Chain::Polygon => 50 * GWEI,      // 50 Gwei baseline (Polygon Bhilai/Rio)
+        Chain::Ethereum => 2 * GWEI,      // 2 Gwei baseline (post-Pectra/Fusaka L1)
         Chain::Tron | Chain::Ton => 0,
     }
 }
@@ -367,8 +376,8 @@ fn scale_eta_for_congestion(base_eta_secs: u16, congestion: CongestionLevel) -> 
     u16::try_from(scaled).unwrap_or(u16::MAX)
 }
 
-/// Computes exact checked-integer USD network fee, congestion tier, and congestion-adjusted ETA
-/// for a candidate rail using live `FeeSnapshot` + live `OracleSnapshot` + live RPC latency.
+/// Computes checked-integer USD network fee, congestion tier, and congestion-adjusted ETA
+/// for a candidate rail using `FeeSnapshot`, `OracleSnapshot`, and RPC latency.
 pub fn estimate_rail_fee(
     spec: &RailSpec,
     fee_snap: &FeeSnapshot,
@@ -376,6 +385,29 @@ pub fn estimate_rail_fee(
     best_rpc_latency_ms: u64,
     now_unix: u64,
     max_fee_age_secs: u64,
+) -> RailFeeEstimate {
+    estimate_rail_fee_for_recipient(
+        spec,
+        fee_snap,
+        oracle_snap,
+        best_rpc_latency_ms,
+        now_unix,
+        max_fee_age_secs,
+        false,
+    )
+}
+
+/// Variant of `estimate_rail_fee` that accounts for higher TRON TRC-20 energy (`130,000`)
+/// when transferring to a fresh unactivated HD recipient address vs `65,000` for an activated pool.
+#[allow(clippy::too_many_arguments)]
+pub fn estimate_rail_fee_for_recipient(
+    spec: &RailSpec,
+    fee_snap: &FeeSnapshot,
+    oracle_snap: &OracleSnapshot,
+    best_rpc_latency_ms: u64,
+    now_unix: u64,
+    max_fee_age_secs: u64,
+    fresh_tron_recipient: bool,
 ) -> RailFeeEstimate {
     let live_sample = fee_snap
         .samples
@@ -403,22 +435,22 @@ pub fn estimate_rail_fee(
             s.tron_energy_fee_sun.map(|ef| (ef, s.tron_tx_fee_sun.unwrap_or(1_000), s.source, s.updated_at_unix))
         }) {
             Some(v) => v,
-            None => (210, 1_000, FeeSource::FallbackEstimate, 0),
+            // TRON Governance Proposal #104 (active since Aug 2025 / 2026 mainnet): 100 sun/energy.
+            None => (100, 1_000, FeeSource::FallbackEstimate, 0),
         };
         let trx_price = oracle_price_or_fallback(oracle_snap, Asset::Trx, FALLBACK_TRX_USD_MICROS);
         let fee_sun: u128 = if spec.contract.is_some() {
-            // Standard TRC-20 USDT transfer (65,000 energy + 345 bandwidth bytes).
+            let energy_units: u128 = if fresh_tron_recipient { 130_000 } else { 65_000 };
             u128::from(energy_sun)
-                .saturating_mul(65_000)
+                .saturating_mul(energy_units)
                 .saturating_add(u128::from(tx_sun).saturating_mul(345))
         } else {
-            // Native TRX transfer (270 bytes + 1 TRX fresh account activation floor).
             u128::from(tx_sun).saturating_mul(270).saturating_add(SUN_PER_TRX)
         };
         let fee_micros = fee_sun.saturating_mul(trx_price).div_ceil(SUN_PER_TRX);
-        let cong = if energy_sun >= 450 {
+        let cong = if energy_sun >= 250 {
             CongestionLevel::High
-        } else if energy_sun >= 280 {
+        } else if energy_sun >= 150 {
             CongestionLevel::Medium
         } else {
             CongestionLevel::Low

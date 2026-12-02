@@ -70,7 +70,7 @@
     "mv1": "Beripikado",
     "mv0": "Hindi beripikado",
     "ms": "Miyembro mula ",
-    "gwd": "Direktang non-custodial gateway · PASETO v4",
+    "gwd": "Direktang non-custodial gateway",
     "ft": "Gabay sa Exchange at Seguridad ▾",
     "f1": "• Exchange: idagdag ang withdrawal fee sa eksaktong halaga.",
     "f2": "• Naisara? Ipagpatuloy nang ligtas mula sa Aking mga Order.",
@@ -96,6 +96,7 @@
     "ems": "Naipadala ang resibo ✓",
     "eme": "Maling email o lagpas sa limit",
     "tc3": "Hindi ligtas · Suriin",
-    "cx": "Kanselahin"
+    "cx": "Kanselahin",
+    "exm": "Nag-expire na. I-renew para sa bagong rate."
   }
 }

@@ -1,12 +1,11 @@
-//! End-to-End Checkout Quote Builder & Smart Rail Ranking (bridges Phase 1 `cryptopay-types`
-//! + Phase 2 `cryptopay-chains` for BOTH standalone `/l/{id}` checkout AND Accsell `IPaymentGateway`).
+//! Checkout quote builder and live fee-based rail ranking.
 
 use std::collections::HashMap;
 
 use cryptopay_types::{
     Asset, AtomicAmount, CanonicalAddress, Chain, DEFAULT_TOLERANCE_CENTS, PaymentRail, RailSpec,
-    UsdCents, allocate_unique_micro_slot, allocate_unique_slot, format_atomic, micro_step_atomic,
-    quantize_atomic_ceil, usd_cents_to_atomic, usd_cents_to_tolerance_atomic,
+    UsdCents, allocate_unique_slot, format_atomic, micro_step_atomic, quantize_atomic_ceil,
+    usd_cents_to_atomic, usd_cents_to_tolerance_atomic,
 };
 use serde::{Deserialize, Serialize};
 
@@ -115,16 +114,14 @@ pub fn build_checkout_quote(
     })
 }
 
-/// Builds a high-concurrency **sub-cent micro-slot** `CheckoutQuote` (`0.0001` step for 4-dec
-/// stablecoins/TRX/TON, `0.000001` for ETH/BNB) supporting up to **999 concurrent invoices per
-/// shared address** (`100` concurrent `$1.00` users land in `1.0001 .. 1.0100`, max `$0.01` extra!).
-/// Uses strict zero-overlap micro-tolerance (`step / 3` -> strictly `< 0.00004`) so adjacent
-/// concurrent deposits NEVER collide on shared static/airlock pools.
+/// Builds a sub-cent micro-slot `CheckoutQuote` against active `(expected_atomic, tolerance_atomic)`
+/// bands on a shared deposit address. Supports up to 999 concurrent invoices per address with
+/// non-overlapping `step / 3` micro-tolerance.
 #[allow(clippy::too_many_arguments)]
 pub fn build_checkout_quote_micro(
     rail: PaymentRail,
-    base_usd_cents: UsdCents,
-    active_atomic: &[u128],
+    subtotal_usd_cents: UsdCents,
+    active_bands: &[(u128, u128)],
     price_usd_micros: u128,
     deposit_address: CanonicalAddress,
     memo: Option<&str>,
@@ -148,9 +145,9 @@ pub fn build_checkout_quote_micro(
         price_usd_micros
     };
 
-    let expected_atomic = allocate_unique_micro_slot(
-        base_usd_cents,
-        active_atomic,
+    let expected_atomic = cryptopay_types::allocate_unique_micro_slot_with_bands(
+        subtotal_usd_cents,
+        active_bands,
         effective_price,
         spec.decimals,
         display_decimals,
@@ -167,21 +164,20 @@ pub fn build_checkout_quote_micro(
     let token_contract_tail_6 = spec.contract.map(|c| c.tail_6().to_owned());
     let wallet_deep_link = build_safe_wallet_deep_link(rail, deposit_address, expected_atomic, memo)?;
 
-    // Compute ceiling USD cents for reporting/accounting (guaranteed >= base_usd_cents)
     let scale = 10_u128.pow(u32::from(spec.decimals));
     let usd_cents_u128 = expected_atomic
         .raw()
         .saturating_mul(effective_price)
         .div_ceil(scale.saturating_mul(10_000));
     let quoted_raw = u64::try_from(usd_cents_u128)
-        .unwrap_or(base_usd_cents.raw())
-        .max(base_usd_cents.raw());
+        .unwrap_or(subtotal_usd_cents.raw())
+        .max(subtotal_usd_cents.raw());
     let quoted_usd_cents = UsdCents::new(quoted_raw)?;
 
     Ok(CheckoutQuote {
         chain: rail.chain,
         asset: rail.asset,
-        base_usd_cents,
+        base_usd_cents: subtotal_usd_cents,
         quoted_usd_cents,
         oracle_price_usd_micros: price_usd_micros,
         expected_atomic,

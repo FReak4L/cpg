@@ -25,7 +25,8 @@ pub use evm::{
 };
 pub use fees::{
     ChainFeeSample, CongestionLevel, FeeSnapshot, FeeSource, FeeStore, MAX_FEE_SAMPLE_AGE_SECS,
-    RailFeeEstimate, estimate_rail_fee, fetch_evm_gas_price_wei, fetch_tron_chain_parameters,
+    RailFeeEstimate, estimate_rail_fee, estimate_rail_fee_for_recipient,
+    fee_usd_micros_to_billable_cents, fetch_evm_gas_price_wei, fetch_tron_chain_parameters,
     format_fee_usd_micros, parse_evm_hex_u128, parse_tron_chain_parameters, poll_chain_fee_sample,
 };
 pub use oracle::{

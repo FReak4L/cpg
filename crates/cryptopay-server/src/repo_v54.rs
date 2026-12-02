@@ -317,16 +317,11 @@ pub struct QuarantinedInvoiceItem {
 }
 
 pub async fn list_quarantined_invoices(pool: &PgPool) -> Result<Vec<QuarantinedInvoiceItem>, ServerError> {
-    let rows = sqlx::query(
-        "SELECT id, merchant_id, external_order_id, payment_link_id, parent_invoice_id, \
-         status, base_usd_cents, quoted_usd_cents, tolerance_cents, chain, asset, deposit_address, \
-         ton_memo, hd_derivation_index, expected_atomic::text AS expected_atomic, \
-         received_atomic::text AS received_atomic, oracle_price_usd_micros, rail_switch_count, \
-         signed_receipt_paseto, return_url, airlock_mode, airlock_status, risk_score, \
-         order_context_title, order_context_image_url, masked_buyer_hint, creator_ip_hash, sweep_tx_hash, \
-         expires_at, late_grace_until, confirmed_at, created_at \
-         FROM invoices WHERE status = 'quarantined_aml_hold' ORDER BY created_at DESC LIMIT 100",
-    )
+    let rows = sqlx::query(concat!(
+        "SELECT ",
+        crate::repo::invoice_cols!(),
+        " FROM invoices WHERE status = 'quarantined_aml_hold' ORDER BY created_at DESC LIMIT 100"
+    ))
     .fetch_all(pool)
     .await?;
 
@@ -393,6 +388,48 @@ pub async fn decide_quarantined_invoice_tx(
                 ));
             }
             let received: u128 = inv.received_atomic.parse().unwrap_or(0);
+            let expected: u128 = inv
+                .expected_atomic
+                .as_deref()
+                .and_then(|s| s.parse().ok())
+                .unwrap_or(0);
+            let (target_status, target_event, overpaid_excess) = if let (Some(cs), Some(as_s)) =
+                (inv.chain.as_deref(), inv.asset.as_deref())
+                && let (Ok(chain), Ok(asset)) = (
+                    serde_json::from_str::<Chain>(&format!("\"{cs}\"")),
+                    serde_json::from_str::<cryptopay_types::Asset>(&format!("\"{as_s}\"")),
+                )
+                && let Ok(spec) = (cryptopay_types::PaymentRail { chain, asset }).spec()
+            {
+                let eff_price = if asset.is_stablecoin() {
+                    1_000_000_u128
+                } else {
+                    u128::try_from(inv.oracle_price_usd_micros.unwrap_or(1_000_000).max(1))
+                        .unwrap_or(1_000_000)
+                };
+                let tol_c = u64::try_from(inv.tolerance_cents.max(0)).unwrap_or(0);
+                let tol = crate::repo::compute_invoice_tolerance_atomic(asset, spec.decimals, tol_c, eff_price)?;
+                match cryptopay_types::evaluate_atomic_payment(
+                    cryptopay_types::AtomicAmount(expected),
+                    cryptopay_types::AtomicAmount(received),
+                    tol,
+                ) {
+                    cryptopay_types::AtomicPaymentMatch::Exact
+                    | cryptopay_types::AtomicPaymentMatch::WithinTolerance { .. } => {
+                        ("confirmed", "invoice.confirmed", 0_u128)
+                    }
+                    cryptopay_types::AtomicPaymentMatch::Overpaid { excess_atomic } => {
+                        ("overpaid", "invoice.overpaid", excess_atomic)
+                    }
+                    cryptopay_types::AtomicPaymentMatch::Underpaid { .. } => {
+                        ("underpaid", "invoice.underpaid", 0_u128)
+                    }
+                }
+            } else {
+                ("confirmed", "invoice.confirmed", 0_u128)
+            };
+            let is_settled = matches!(target_status, "confirmed" | "overpaid");
+
             let tx_row = sqlx::query(
                 "SELECT id, tx_hash, log_index, chain, asset, to_address FROM chain_txs WHERE invoice_id = $1 ORDER BY id DESC LIMIT 1",
             )
@@ -400,7 +437,9 @@ pub async fn decide_quarantined_invoice_tx(
             .fetch_optional(&mut *tx)
             .await?;
 
-            let receipt_token = if let Some(ref tr) = tx_row {
+            let receipt_token = if is_settled
+                && let Some(ref tr) = tx_row
+            {
                 let claims = cryptopay_crypto::PaymentReceiptClaims {
                     invoice_id: invoice_id.to_owned(),
                     chain: tr.get("chain"),
@@ -420,16 +459,19 @@ pub async fn decide_quarantined_invoice_tx(
                 None
             };
 
-            // Reset effective risk_score to 0 after manual Admin clearance of a soft hold so the
-            // air-gapped sweep-manifest verifier accepts it (original score remains permanently in risk_assessments!).
+            let next_airlock = if is_settled { "clean_ready_to_sweep" } else { "pending_screening" };
             sqlx::query(
-                "UPDATE invoices SET status = 'confirmed', airlock_status = 'clean_ready_to_sweep', \
+                "UPDATE invoices SET status = $2, airlock_status = $3, \
                  risk_score = 0, \
-                 signed_receipt_paseto = COALESCE($2, signed_receipt_paseto), \
-                 confirmed_at = COALESCE(confirmed_at, NOW()), updated_at = NOW() WHERE id = $1",
+                 signed_receipt_paseto = COALESCE($4, signed_receipt_paseto), \
+                 confirmed_at = CASE WHEN $5 AND confirmed_at IS NULL THEN NOW() ELSE confirmed_at END, \
+                 updated_at = NOW() WHERE id = $1",
             )
             .bind(invoice_id)
+            .bind(target_status)
+            .bind(next_airlock)
             .bind(&receipt_token)
+            .bind(is_settled)
             .execute(&mut *tx)
             .await?;
 
@@ -442,9 +484,27 @@ pub async fn decide_quarantined_invoice_tx(
                 let amt_s = received.to_string();
                 insert_ledger_row(&mut tx, grp, invoice_id, chain_tx_id, "aml_quarantine_escrow", "debit", &asset_s, &amt_s, "admin aml clearance").await?;
                 insert_ledger_row(&mut tx, grp, invoice_id, chain_tx_id, "merchant_cold_treasury", "credit", &asset_s, &amt_s, "cleared to clean treasury").await?;
+                if overpaid_excess > 0 {
+                    let ex_grp = Uuid::new_v4();
+                    let ex_s = overpaid_excess.to_string();
+                    insert_ledger_row(&mut tx, ex_grp, invoice_id, chain_tx_id, "merchant_cold_treasury", "debit", &asset_s, &ex_s, "overpaid excess allocation").await?;
+                    insert_ledger_row(&mut tx, ex_grp, invoice_id, chain_tx_id, "overpaid_credit_due", "credit", &asset_s, &ex_s, "customer overpay credit due").await?;
+                }
+                if is_settled {
+                    let inv_fee = inv.network_fee_atomic.parse::<u128>().unwrap_or(0);
+                    let fee_alloc = inv_fee.min(received.saturating_sub(overpaid_excess));
+                    if fee_alloc > 0 {
+                        let fg = Uuid::new_v4();
+                        let fs = fee_alloc.to_string();
+                        insert_ledger_row(&mut tx, fg, invoice_id, chain_tx_id, "merchant_cold_treasury", "debit", &asset_s, &fs, "network fee reserve allocation").await?;
+                        insert_ledger_row(&mut tx, fg, invoice_id, chain_tx_id, "network_fee_reserve", "credit", &asset_s, &fs, "live network fee reserve").await?;
+                    }
+                }
             }
 
-            if let Some(link_id) = &inv.payment_link_id {
+            if is_settled
+                && let Some(link_id) = &inv.payment_link_id
+            {
                 sqlx::query(
                     "UPDATE payment_links SET paid_uses = paid_uses + 1, updated_at = NOW() \
                      WHERE id = $1 AND (max_uses IS NULL OR paid_uses < max_uses)",
@@ -457,12 +517,12 @@ pub async fn decide_quarantined_invoice_tx(
                 enqueue_generic_webhook_tx(
                     &mut tx,
                     invoice_id,
-                    "invoice.confirmed",
+                    target_event,
                     target_url,
                     serde_json::json!({
                         "invoice_id": invoice_id,
                         "external_order_id": inv.external_order_id,
-                        "status": "confirmed",
+                        "status": target_status,
                         "cleared_by": actor,
                     }),
                 )
@@ -671,9 +731,34 @@ pub async fn mark_invoice_reorged_tx(
     .execute(&mut *tx)
     .await?;
 
-    let grp = Uuid::new_v4();
-    insert_ledger_row(&mut tx, grp, &target.invoice_id, target.chain_tx_id, "merchant_cold_treasury", "debit", &target.asset, &target.amount_atomic, "confirmed block reorg reversal").await?;
-    insert_ledger_row(&mut tx, grp, &target.invoice_id, target.chain_tx_id, "reorg_suspense", "credit", &target.asset, &target.amount_atomic, "reorg suspense hold").await?;
+    // Reverse any overpaid_credit_due or network_fee_reserve allocations booked for this tx
+    let sub_credits: Vec<(String, String)> = sqlx::query_as(
+        "SELECT account, SUM(amount_atomic)::text FROM ledger_entries \
+         WHERE chain_tx_id = $1 AND direction = 'credit' \
+           AND account IN ('overpaid_credit_due', 'network_fee_reserve') \
+         GROUP BY account",
+    )
+    .bind(target.chain_tx_id)
+    .fetch_all(&mut *tx)
+    .await?;
+    let total_amt = target.amount_atomic.parse::<u128>().unwrap_or(0);
+    let mut sub_reversed = 0_u128;
+    for (acct, amt_s) in sub_credits {
+        let amt = amt_s.parse::<u128>().unwrap_or(0);
+        if amt > 0 {
+            sub_reversed = sub_reversed.saturating_add(amt);
+            let sg = Uuid::new_v4();
+            insert_ledger_row(&mut tx, sg, &target.invoice_id, target.chain_tx_id, &acct, "debit", &target.asset, &amt_s, "reorg sub-account reversal").await?;
+            insert_ledger_row(&mut tx, sg, &target.invoice_id, target.chain_tx_id, "reorg_suspense", "credit", &target.asset, &amt_s, "reorg suspense hold").await?;
+        }
+    }
+    let treasury_rev = total_amt.saturating_sub(sub_reversed);
+    if treasury_rev > 0 {
+        let grp = Uuid::new_v4();
+        let rev_s = treasury_rev.to_string();
+        insert_ledger_row(&mut tx, grp, &target.invoice_id, target.chain_tx_id, "merchant_cold_treasury", "debit", &target.asset, &rev_s, "confirmed block reorg reversal").await?;
+        insert_ledger_row(&mut tx, grp, &target.invoice_id, target.chain_tx_id, "reorg_suspense", "credit", &target.asset, &rev_s, "reorg suspense hold").await?;
+    }
 
     if let Some(url) = &keys.webhook_target_url {
         enqueue_generic_webhook_tx(
@@ -792,22 +877,18 @@ pub async fn rebuild_bloom_from_pg(pool: &PgPool) -> Result<ThreatBloom, ServerE
     Ok(bloom)
 }
 
-/// Lists active unpaid/underpaid/grace invoices that have a deposit address (Demand-Only Watcher input!).
+/// Lists active unpaid, underpaid, or late-grace invoices with an assigned deposit address.
+/// Queries up to `1001` rows so the watcher can detect truncation and avoid advancing cursors past omitted rows.
 pub async fn list_active_watch_invoices(pool: &PgPool) -> Result<Vec<InvoiceRow>, ServerError> {
-    let rows = sqlx::query(
-        "SELECT id, merchant_id, external_order_id, payment_link_id, parent_invoice_id, \
-         status, base_usd_cents, quoted_usd_cents, tolerance_cents, chain, asset, deposit_address, \
-         ton_memo, hd_derivation_index, expected_atomic::text AS expected_atomic, \
-         received_atomic::text AS received_atomic, oracle_price_usd_micros, rail_switch_count, \
-         signed_receipt_paseto, return_url, airlock_mode, airlock_status, risk_score, \
-         order_context_title, order_context_image_url, masked_buyer_hint, creator_ip_hash, sweep_tx_hash, \
-         expires_at, late_grace_until, confirmed_at, created_at \
-         FROM invoices \
+    let rows = sqlx::query(concat!(
+        "SELECT ",
+        crate::repo::invoice_cols!(),
+        " FROM invoices \
          WHERE deposit_address IS NOT NULL AND chain IS NOT NULL AND asset IS NOT NULL \
            AND (status IN ('awaiting_payment','detected_unconfirmed','confirming','underpaid') \
                 OR (status = 'expired' AND late_grace_until > NOW())) \
-         ORDER BY created_at DESC LIMIT 1000",
-    )
+         ORDER BY created_at ASC LIMIT 1001"
+    ))
     .fetch_all(pool)
     .await?;
     Ok(rows.iter().map(map_invoice_row).collect())

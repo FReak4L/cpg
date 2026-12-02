@@ -101,9 +101,11 @@ pub fn micro_step_atomic(decimals: u8, display_decimals: u8) -> Result<u128, Typ
 /// Allocates a collision-free sub-cent micro-amount (`0.0001` step for 4-decimal stablecoins/TRX/TON,
 /// `0.000001` step for 6-decimal ETH/BNB) supporting up to **999 concurrent invoices per shared address**
 /// (`100` concurrent `$1.00` payers land in `1.0001 .. 1.0100`, max `$0.01` overhead, zero slot overlap!).
-pub fn allocate_unique_micro_slot(
+/// Allocates a sub-cent unique micro-slot against active `(expected_atomic, tolerance_atomic)`
+/// bands on a shared deposit address, ensuring zero tolerance overlap even with legacy invoices.
+pub fn allocate_unique_micro_slot_with_bands(
     base_usd_cents: UsdCents,
-    active_atomic: &[u128],
+    active_bands: &[(u128, u128)],
     price_usd_micros: u128,
     decimals: u8,
     display_decimals: u8,
@@ -111,18 +113,39 @@ pub fn allocate_unique_micro_slot(
     let raw_base = usd_cents_to_atomic(base_usd_cents, price_usd_micros, decimals)?;
     let quantized_base = quantize_atomic_ceil(raw_base, decimals, display_decimals)?.raw();
     let step = micro_step_atomic(decimals, display_decimals)?;
+    let my_tol = step / 3;
 
     for k in 1_u128..=u128::from(MAX_MICRO_SLOTS_PER_ADDRESS) {
         let delta = k.checked_mul(step).ok_or(TypesError::ArithmeticOverflow)?;
         let candidate = quantized_base.checked_add(delta).ok_or(TypesError::ArithmeticOverflow)?;
-        let collides = active_atomic
-            .iter()
-            .any(|&existing| existing.abs_diff(candidate) < step);
+        let collides = active_bands.iter().any(|&(existing, existing_tol)| {
+            existing.abs_diff(candidate) <= existing_tol.saturating_add(my_tol)
+        });
         if !collides {
             return Ok(AtomicAmount(candidate));
         }
     }
     Err(TypesError::SlotExhausted)
+}
+
+/// Allocates a sub-cent unique micro-slot assuming active slots share the same micro-step band.
+pub fn allocate_unique_micro_slot(
+    base_usd_cents: UsdCents,
+    active_atomic: &[u128],
+    price_usd_micros: u128,
+    decimals: u8,
+    display_decimals: u8,
+) -> Result<AtomicAmount, TypesError> {
+    let step = micro_step_atomic(decimals, display_decimals)?;
+    let my_tol = step / 3;
+    let bands: Vec<(u128, u128)> = active_atomic.iter().map(|&a| (a, my_tol)).collect();
+    allocate_unique_micro_slot_with_bands(
+        base_usd_cents,
+        &bands,
+        price_usd_micros,
+        decimals,
+        display_decimals,
+    )
 }
 
 /// Outcome of evaluating a received payment against an invoice's expected amount & tolerance.

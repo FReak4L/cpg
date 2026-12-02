@@ -70,7 +70,7 @@
     "mv1": "Đã xác minh",
     "mv0": "Chưa xác minh",
     "ms": "Tham gia từ ",
-    "gwd": "Cổng trực tiếp không lưu ký · PASETO v4",
+    "gwd": "Cổng trực tiếp không lưu ký",
     "ft": "Hướng dẫn sàn & bảo mật ▾",
     "f1": "• Rút từ sàn: cộng thêm phí rút vào số tiền.",
     "f2": "• Lỡ đóng trang? Tiếp tục an toàn từ Đơn hàng.",
@@ -96,6 +96,7 @@
     "ems": "Đã gửi biên lai ký số ✓",
     "eme": "Email không hợp lệ hoặc quá giới hạn",
     "tc3": "Không an toàn · Kiểm tra",
-    "cx": "Hủy"
+    "cx": "Hủy",
+    "exm": "Hết hạn. Gia hạn để nhận tỷ giá mới."
   }
 }

@@ -70,7 +70,7 @@
     "mv1": "Verificado",
     "mv0": "Sin verificar",
     "ms": "Miembro desde ",
-    "gwd": "Pasarela directa sin custodia · PASETO v4",
+    "gwd": "Pasarela directa sin custodia",
     "ft": "Guía de exchange y seguridad ▾",
     "f1": "• Exchange: añade la comisión de retiro al monto exacto.",
     "f2": "• ¿Cerraste la pestaña? Retoma desde Mis pedidos.",
@@ -96,6 +96,7 @@
     "ems": "Recibo firmado enviado ✓",
     "eme": "Correo inválido o límite alcanzado",
     "tc3": "No seguro · Verificar",
-    "cx": "Cancelar"
+    "cx": "Cancelar",
+    "exm": "La cotización venció. Renuévala para obtener una nueva tasa."
   }
 }

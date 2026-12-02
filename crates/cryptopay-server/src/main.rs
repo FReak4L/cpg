@@ -116,6 +116,7 @@ async fn async_main() -> Result<(), Box<dyn std::error::Error>> {
         sse_tx,
     });
 
+    refresh_live_network_fees(&state).await;
     spawn_background_loops(state.clone());
 
     let app = build_router(state);

@@ -168,6 +168,7 @@ where
 
     let mut buckets: Vec<(T, Vec<String>)> = Vec::new();
     let mut error_count = 0_usize;
+    let mut not_found_count = 0_usize;
 
     while let Some(joined) = set.join_next().await {
         let Ok((provider_name, outcome)) = joined else {
@@ -195,6 +196,10 @@ where
                     buckets.push((val, vec![provider_name]));
                 }
             }
+            Err(ChainError::TxNotFound) => {
+                error_count += 1;
+                not_found_count += 1;
+            }
             Err(_) => {
                 error_count += 1;
             }
@@ -203,6 +208,9 @@ where
 
     if buckets.len() >= 2 {
         return Err(ChainError::QuorumDisagreement);
+    }
+    if buckets.is_empty() && not_found_count >= 2 {
+        return Err(ChainError::TxNotFound);
     }
     let max_agreed = buckets.iter().map(|(_, n)| n.len()).max().unwrap_or(0);
     Err(ChainError::QuorumNotReached { agreed: max_agreed, errors: error_count })
