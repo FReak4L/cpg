@@ -13,6 +13,8 @@ pub const DEFAULT_TOLERANCE_CENTS: u64 = 2;
 pub const DEFAULT_SLOT_STEP_CENTS: u64 = 5;
 /// 20 concurrent slots per exact base price on a single cold address (`+0.01 .. +0.96`).
 pub const MAX_SLOTS_PER_ADDRESS: u8 = 20;
+/// 999 concurrent sub-cent micro-slots per shared address (`+0.0001 .. +0.0999` — 100 users fit in <= $0.01!).
+pub const MAX_MICRO_SLOTS_PER_ADDRESS: u16 = 999;
 
 /// USD value in integer cents (zero floating-point anywhere).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
@@ -85,6 +87,65 @@ pub fn allocate_unique_slot(
         }
     }
     Err(TypesError::SlotExhausted)
+}
+
+/// Returns the atomic step size for 1 unit at `display_decimals` (e.g. `0.0001` -> `10^(decimals - 4)`).
+pub fn micro_step_atomic(decimals: u8, display_decimals: u8) -> Result<u128, TypesError> {
+    if display_decimals > decimals || decimals > 18 {
+        return Err(TypesError::ArithmeticOverflow);
+    }
+    let shift = u32::from(decimals - display_decimals);
+    10_u128.checked_pow(shift).ok_or(TypesError::ArithmeticOverflow)
+}
+
+/// Allocates a collision-free sub-cent micro-amount (`0.0001` step for 4-decimal stablecoins/TRX/TON,
+/// `0.000001` step for 6-decimal ETH/BNB) supporting up to **999 concurrent invoices per shared address**
+/// (`100` concurrent `$1.00` payers land in `1.0001 .. 1.0100`, max `$0.01` overhead, zero slot overlap!).
+/// Allocates a sub-cent unique micro-slot against active `(expected_atomic, tolerance_atomic)`
+/// bands on a shared deposit address, ensuring zero tolerance overlap even with legacy invoices.
+pub fn allocate_unique_micro_slot_with_bands(
+    base_usd_cents: UsdCents,
+    active_bands: &[(u128, u128)],
+    price_usd_micros: u128,
+    decimals: u8,
+    display_decimals: u8,
+) -> Result<AtomicAmount, TypesError> {
+    let raw_base = usd_cents_to_atomic(base_usd_cents, price_usd_micros, decimals)?;
+    let quantized_base = quantize_atomic_ceil(raw_base, decimals, display_decimals)?.raw();
+    let step = micro_step_atomic(decimals, display_decimals)?;
+    let my_tol = step / 3;
+
+    for k in 1_u128..=u128::from(MAX_MICRO_SLOTS_PER_ADDRESS) {
+        let delta = k.checked_mul(step).ok_or(TypesError::ArithmeticOverflow)?;
+        let candidate = quantized_base.checked_add(delta).ok_or(TypesError::ArithmeticOverflow)?;
+        let collides = active_bands.iter().any(|&(existing, existing_tol)| {
+            existing.abs_diff(candidate) <= existing_tol.saturating_add(my_tol)
+        });
+        if !collides {
+            return Ok(AtomicAmount(candidate));
+        }
+    }
+    Err(TypesError::SlotExhausted)
+}
+
+/// Allocates a sub-cent unique micro-slot assuming active slots share the same micro-step band.
+pub fn allocate_unique_micro_slot(
+    base_usd_cents: UsdCents,
+    active_atomic: &[u128],
+    price_usd_micros: u128,
+    decimals: u8,
+    display_decimals: u8,
+) -> Result<AtomicAmount, TypesError> {
+    let step = micro_step_atomic(decimals, display_decimals)?;
+    let my_tol = step / 3;
+    let bands: Vec<(u128, u128)> = active_atomic.iter().map(|&a| (a, my_tol)).collect();
+    allocate_unique_micro_slot_with_bands(
+        base_usd_cents,
+        &bands,
+        price_usd_micros,
+        decimals,
+        display_decimals,
+    )
 }
 
 /// Outcome of evaluating a received payment against an invoice's expected amount & tolerance.
@@ -324,6 +385,40 @@ mod tests {
         }
         assert!(matches!(
             allocate_unique_slot(base, &active, DEFAULT_TOLERANCE_CENTS),
+            Err(TypesError::SlotExhausted)
+        ));
+    }
+
+    #[test]
+    fn allocate_100_and_999_concurrent_micro_slots_zero_overlap_then_exhaust() {
+        let base = UsdCents::new(100).unwrap(); // $1.00
+        let decimals = 18_u8;
+        let display_dec = 4_u8;
+        let step = micro_step_atomic(decimals, display_dec).unwrap();
+        let tol = step / 3;
+        let mut active: Vec<u128> = Vec::with_capacity(usize::from(MAX_MICRO_SLOTS_PER_ADDRESS));
+
+        // 100 concurrent $1.00 payers -> 1.0001 ..= 1.0100 (max +$0.01 overhead!)
+        for i in 1..=100_u128 {
+            let slot = allocate_unique_micro_slot(base, &active, 1_000_000, decimals, display_dec).unwrap();
+            assert_eq!(slot.raw(), 1_000_000_000_000_000_000_u128 + i * step);
+            for &prev in &active {
+                assert!(prev.abs_diff(slot.raw()) > tol * 2, "micro-slot tolerance overlap!");
+            }
+            active.push(slot.raw());
+        }
+        assert_eq!(format_atomic(AtomicAmount(active[0]), decimals, display_dec), "1.0001");
+        assert_eq!(format_atomic(AtomicAmount(active[99]), decimals, display_dec), "1.01");
+
+        // Scale up to full 999 concurrent slots on 1 shared address
+        for _ in 100..usize::from(MAX_MICRO_SLOTS_PER_ADDRESS) {
+            let slot = allocate_unique_micro_slot(base, &active, 1_000_000, decimals, display_dec).unwrap();
+            active.push(slot.raw());
+        }
+        assert_eq!(active.len(), usize::from(MAX_MICRO_SLOTS_PER_ADDRESS));
+        // 1000th concurrent slot cleanly fails closed with SlotExhausted
+        assert!(matches!(
+            allocate_unique_micro_slot(base, &active, 1_000_000, decimals, display_dec),
             Err(TypesError::SlotExhausted)
         ));
     }

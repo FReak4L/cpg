@@ -7,8 +7,8 @@ use std::time::Duration;
 
 use arc_swap::ArcSwap;
 use cryptopay_chains::{
-    CHAINLINK_FEEDS, ChainCircuitBreaker, FeeStore, OracleQuote, OracleSnapshot, OracleStore,
-    TonDualDexTwap, build_safe_http_client, default_mainnet_pools,
+    CHAINLINK_FEEDS, ChainCircuitBreaker, FALLBACK_STABLECOIN_FEEDS, FeeStore, OracleQuote,
+    OracleSnapshot, OracleStore, TonDualDexTwap, build_safe_http_client, default_mainnet_pools,
     fetch_chainlink_price_usd_micros, fetch_ton_dual_dex_price_usd_micros, poll_chain_fee_sample,
     validate_public_url,
 };
@@ -66,7 +66,7 @@ async fn async_main() -> Result<(), Box<dyn std::error::Error>> {
     )?;
 
     let pool = PgPoolOptions::new()
-        .max_connections(8)
+        .max_connections(16)
         .min_connections(1)
         .acquire_timeout(Duration::from_secs(5))
         .connect(&database_url)
@@ -116,7 +116,11 @@ async fn async_main() -> Result<(), Box<dyn std::error::Error>> {
         sse_tx,
     });
 
-    spawn_background_loops(state.clone());
+    let fees_primed =
+        tokio::time::timeout(Duration::from_secs(3), refresh_live_network_fees(&state))
+            .await
+            .is_ok();
+    spawn_background_loops(state.clone(), fees_primed);
 
     let app = build_router(state);
     let listener = tokio::net::TcpListener::bind(bind_addr).await?;
@@ -137,7 +141,7 @@ fn load_or_derive_pow_secret(server_seed: &[u8; 32]) -> Zeroizing<[u8; 32]> {
     Zeroizing::new(h.finalize().into())
 }
 
-fn spawn_background_loops(state: Arc<AppState>) {
+fn spawn_background_loops(state: Arc<AppState>, fees_primed: bool) {
     // 1. Decentralized Zero-CEX Oracle Refresh Loop (every 45s)
     let oracle_state = state.clone();
     tokio::spawn(async move {
@@ -203,6 +207,9 @@ fn spawn_background_loops(state: Arc<AppState>) {
     // 7. Live On-Chain Network Fee & Congestion Poller (every 30s — lock-free ArcSwap updates!)
     let gas_state = state;
     tokio::spawn(async move {
+        if fees_primed {
+            tokio::time::sleep(Duration::from_secs(30)).await;
+        }
         loop {
             refresh_live_network_fees(&gas_state).await;
             tokio::time::sleep(Duration::from_secs(30)).await;
@@ -212,10 +219,14 @@ fn spawn_background_loops(state: Arc<AppState>) {
 
 async fn refresh_live_network_fees(state: &AppState) {
     let now_unix = u64::try_from(OffsetDateTime::now_utc().unix_timestamp().max(0)).unwrap_or(0);
+    let mut set = tokio::task::JoinSet::new();
     for (&chain, pool) in &state.rpc_pools {
-        if let Some(sample) =
-            poll_chain_fee_sample(&state.http_client, chain, &pool.providers, now_unix).await
-        {
+        let client = state.http_client.clone();
+        let providers = pool.providers.clone();
+        set.spawn(async move { poll_chain_fee_sample(&client, chain, &providers, now_unix).await });
+    }
+    while let Some(res) = set.join_next().await {
+        if let Ok(Some(sample)) = res {
             state.fees.upsert_sample(sample);
         }
     }
@@ -225,9 +236,11 @@ async fn refresh_zero_cex_oracles(state: &AppState, ton_twap: &mut TonDualDexTwa
     let now_unix = u64::try_from(OffsetDateTime::now_utc().unix_timestamp().max(0)).unwrap_or(0);
     let mut quotes = state.oracle.snapshot().quotes.clone();
 
+    let mut refreshed_assets = std::collections::HashSet::new();
     for spec in CHAINLINK_FEEDS {
         let Some(pool) = state.rpc_pools.get(&spec.chain) else { continue };
         if let Ok(q) = fetch_chainlink_price_usd_micros(&state.http_client, &pool.providers, spec, now_unix).await {
+            refreshed_assets.insert(spec.asset);
             quotes.insert(
                 spec.asset,
                 OracleQuote {
@@ -235,6 +248,27 @@ async fn refresh_zero_cex_oracles(state: &AppState, ton_twap: &mut TonDualDexTwa
                     price_usd_micros: q.value,
                     updated_at_unix: now_unix,
                     source: format!("chainlink:{}", q.agreed_providers.join("+")),
+                },
+            );
+        }
+    }
+
+    // Multi-chain Chainlink fallback for USDT/USDC (BSC & Arbitrum feeds) so an Ethereum RPC outage
+    // NEVER causes USDT or USDC rails to vanish from the checkout page!
+    for spec in FALLBACK_STABLECOIN_FEEDS {
+        if refreshed_assets.contains(&spec.asset) {
+            continue;
+        }
+        let Some(pool) = state.rpc_pools.get(&spec.chain) else { continue };
+        if let Ok(q) = fetch_chainlink_price_usd_micros(&state.http_client, &pool.providers, spec, now_unix).await {
+            refreshed_assets.insert(spec.asset);
+            quotes.insert(
+                spec.asset,
+                OracleQuote {
+                    asset: spec.asset,
+                    price_usd_micros: q.value,
+                    updated_at_unix: now_unix,
+                    source: format!("chainlink_fb:{}:{}", spec.chain.as_str(), q.agreed_providers.join("+")),
                 },
             );
         }

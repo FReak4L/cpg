@@ -24,7 +24,7 @@ use crate::error::ServerError;
 use crate::repo;
 use crate::risk_gate::{evaluate_deposit_risk, sign_sweep_manifest};
 use crate::routes::{
-    CheckoutSnapshotDto, ClientIp, MAX_ORACLE_AGE_SECS, broadcast_snapshot,
+    CheckoutSnapshotDto, ClientIp, broadcast_snapshot,
     build_checkout_snapshot, now_unix_u64, parse_asset_str, parse_chain_str, require_admin_session,
 };
 use crate::state::AppState;
@@ -149,16 +149,24 @@ pub async fn renew_checkout_invoice(
     let inv = repo::get_invoice_by_id(&state.pool, &invoice_id)
         .await?
         .ok_or(ServerError::NotFound)?;
-    let price_micros = if let (Some(cs), Some(as_s)) = (inv.chain.as_deref(), inv.asset.as_deref()) {
+    let now_unix = now_unix_u64();
+    let wallets = state.wallets.load();
+    let (price_micros, network_fee) = if let (Some(cs), Some(as_s)) = (inv.chain.as_deref(), inv.asset.as_deref()) {
         let chain = parse_chain_str(cs)?;
         let asset = parse_asset_str(as_s)?;
-        let _ = (PaymentRail { chain, asset }).spec()?;
-        Some(state.oracle.get_fresh_price(asset, now_unix_u64(), MAX_ORACLE_AGE_SECS)?)
+        let rail = PaymentRail { chain, asset };
+        let _ = rail.spec()?;
+        let pm = state
+            .oracle
+            .get_fresh_price(asset, now_unix, crate::routes::oracle_max_age_secs(asset))?;
+        // Unpaid expired HD TRON addresses remain unactivated on-chain, so price with the same fresh-recipient check.
+        let nf = crate::routes::compute_quoted_network_fee(&state, &wallets, rail, now_unix).await;
+        (Some(pm), nf)
     } else {
-        None
+        (None, repo::QuotedNetworkFee::default())
     };
-    let wallets = state.wallets.load();
-    let renewed = repo::renew_expired_invoice_tx(&state.pool, &wallets, &invoice_id, price_micros).await?;
+    let renewed =
+        repo::renew_expired_invoice_tx(&state.pool, &wallets, &invoice_id, network_fee, price_micros).await?;
     let snap = build_checkout_snapshot(&state, renewed).await?;
     broadcast_snapshot(&state, &snap, false);
     Ok(Json(snap))

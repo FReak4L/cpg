@@ -70,7 +70,7 @@
     "mv1": "Terverifikasi",
     "mv0": "Belum terverifikasi",
     "ms": "Anggota sejak ",
-    "gwd": "Gateway non-kustodian langsung · PASETO v4",
+    "gwd": "Gateway non-kustodian langsung",
     "ft": "Panduan Exchange & Keamanan ▾",
     "f1": "• Exchange: tambahkan biaya penarikan ke jumlah tepat.",
     "f2": "• Tab tertutup? Lanjutkan aman dari Pesanan Saya.",
@@ -95,6 +95,8 @@
     "ema": "Tersimpan; dikirim saat terkonfirmasi",
     "ems": "Tanda terima terkirim ✓",
     "eme": "Email tidak valid atau dibatasi",
-    "tc3": "Tidak aman · Verifikasi"
+    "tc3": "Tidak aman · Verifikasi",
+    "cx": "Batal",
+    "exm": "Waktu habis. Perbarui untuk tarif baru."
   }
 }
