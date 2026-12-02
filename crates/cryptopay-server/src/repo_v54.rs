@@ -759,7 +759,24 @@ pub async fn mark_invoice_reorged_tx(
     keys: &RuntimeKeys,
     target: &ReorgWatchTarget,
 ) -> Result<(), ServerError> {
+    let parent_hint: Option<String> = sqlx::query_scalar(
+        "SELECT parent_invoice_id FROM invoices WHERE id = $1",
+    )
+    .bind(&target.invoice_id)
+    .fetch_optional(pool)
+    .await?
+    .flatten();
     let mut tx = pool.begin().await?;
+    if let Some(ref parent_id) = parent_hint {
+        // Lock parent and child in ascending ID order (matching settlement) to prevent deadlocks.
+        let _ = sqlx::query(
+            "SELECT id FROM invoices WHERE id IN ($1, $2) ORDER BY id ASC FOR UPDATE",
+        )
+        .bind(&target.invoice_id)
+        .bind(parent_id)
+        .fetch_all(&mut *tx)
+        .await?;
+    }
     let inv = fetch_invoice_for_update(&mut tx, &target.invoice_id)
         .await?
         .ok_or(ServerError::NotFound)?;

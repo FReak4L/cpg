@@ -493,6 +493,7 @@ async fn discover_evm_erc20_tx_hashes(
     if heads.is_empty() {
         return (Vec::new(), None);
     }
+    let provider_heads: std::collections::HashMap<usize, u64> = heads.iter().copied().collect();
     heads.sort_by_key(|a| std::cmp::Reverse(a.1));
     let head_quorum_ok = heads.len() >= required_ok;
     let head_num = if head_quorum_ok {
@@ -510,7 +511,8 @@ async fn discover_evm_erc20_tx_hashes(
     let end_block = head_num.min(start_block.saturating_add(EVM_MAX_BLOCKS_PER_TICK));
 
     // Prefer providers whose reported head covers `end_block` first, falling back to any other
-    // provider in the pool if one of them errors on `eth_getLogs`.
+    // provider in the pool for best-effort discovery (without counting under-head RPCs toward
+    // cursor advancement).
     let mut ordered_indices: Vec<usize> = heads.iter().map(|&(idx, _)| idx).collect();
     for idx in 0..pool.providers.len() {
         if !ordered_indices.contains(&idx) {
@@ -544,6 +546,7 @@ async fn discover_evm_erc20_tx_hashes(
             });
 
             let mut chunk_ok_count = 0usize;
+            let mut any_provider_responded = false;
             for &idx in &ordered_indices {
                 let ep = &pool.providers[idx];
                 let Ok(l_resp) = state.http_client.post(&ep.url).json(&logs_req).send().await else { continue };
@@ -553,20 +556,25 @@ async fn discover_evm_erc20_tx_hashes(
                     continue;
                 }
                 if let Some(arr) = l_val.get("result").and_then(serde_json::Value::as_array) {
+                    any_provider_responded = true;
                     for item in arr {
                         if let Some(txh) = item.get("transactionHash").and_then(serde_json::Value::as_str) {
                             seen.insert((asset, txh.to_ascii_lowercase()));
                         }
                     }
-                    chunk_ok_count += 1;
-                    if chunk_ok_count >= required_ok {
-                        break;
+                    // Count this provider toward cursor advancement ONLY if its reported head
+                    // covers the entire requested chunk `[chunk_from..=chunk_to]`.
+                    if provider_heads.get(&idx).copied().is_some_and(|h| h >= chunk_to) {
+                        chunk_ok_count += 1;
+                        if chunk_ok_count >= required_ok {
+                            break;
+                        }
                     }
                 }
             }
             if chunk_ok_count < required_ok {
                 all_chunks_ok = false;
-                if chunk_ok_count == 0 {
+                if !any_provider_responded {
                     break;
                 }
             }
