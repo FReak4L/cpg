@@ -457,6 +457,7 @@ const fn evm_cold_start_lookback(chain: Chain) -> u64 {
     }
 }
 
+#[allow(clippy::too_many_lines)]
 async fn discover_evm_erc20_tx_hashes(
     state: &AppState,
     chain: Chain,
@@ -466,10 +467,16 @@ async fn discover_evm_erc20_tx_hashes(
 ) -> (Vec<(Asset, String)>, Option<u64>) {
     let Some(pool) = state.rpc_pools.get(&chain) else { return (Vec::new(), None) };
     let Ok(recipient) = EvmAddress::parse(deposit_addr) else { return (Vec::new(), None) };
+    let required_ok = pool.providers.len().min(2);
+    if required_ok == 0 {
+        return (Vec::new(), None);
+    }
 
-    // Resolve current chain head from the first healthy RPC provider.
-    let mut head_opt: Option<u64> = None;
-    for ep in &pool.providers {
+    // Collect heights across the pool so a single lagging/incomplete RPC cannot cause the
+    // scan cursor to skip blocks; pick the `required_ok`-th highest head so at least
+    // `required_ok` providers have indexed up to `head_num`.
+    let mut heads: Vec<(usize, u64)> = Vec::with_capacity(pool.providers.len());
+    for (idx, ep) in pool.providers.iter().enumerate() {
         let head_req = json!({ "jsonrpc": "2.0", "id": 1, "method": "eth_blockNumber", "params": [] });
         let Ok(resp) = state.http_client.post(&ep.url).json(&head_req).send().await else { continue };
         let Ok(resp_ok) = resp.error_for_status() else { continue };
@@ -480,12 +487,18 @@ async fn discover_evm_erc20_tx_hashes(
             .and_then(|h| h.strip_prefix("0x"))
             .and_then(|h| u64::from_str_radix(h, 16).ok())
         {
-            head_opt = Some(head_num);
-            break;
+            heads.push((idx, head_num));
         }
     }
-    let Some(head_num) = head_opt else {
+    if heads.is_empty() {
         return (Vec::new(), None);
+    }
+    heads.sort_by_key(|a| std::cmp::Reverse(a.1));
+    let head_quorum_ok = heads.len() >= required_ok;
+    let head_num = if head_quorum_ok {
+        heads[required_ok - 1].1
+    } else {
+        heads[0].1
     };
 
     let cold_lookback = evm_cold_start_lookback(chain);
@@ -496,11 +509,20 @@ async fn discover_evm_erc20_tx_hashes(
     };
     let end_block = head_num.min(start_block.saturating_add(EVM_MAX_BLOCKS_PER_TICK));
 
+    // Prefer providers whose reported head covers `end_block` first, falling back to any other
+    // provider in the pool if one of them errors on `eth_getLogs`.
+    let mut ordered_indices: Vec<usize> = heads.iter().map(|&(idx, _)| idx).collect();
+    for idx in 0..pool.providers.len() {
+        if !ordered_indices.contains(&idx) {
+            ordered_indices.push(idx);
+        }
+    }
+
     let topic0 = format!("0x{}", hex::encode(ERC20_TRANSFER_TOPIC0));
     let topic2_to = format!("0x{:0>64}", hex::encode(recipient.as_bytes()));
 
     let mut seen: HashSet<(Asset, String)> = HashSet::new();
-    let mut all_chunks_ok = true;
+    let mut all_chunks_ok = head_quorum_ok;
 
     for &asset in assets {
         let Ok(spec) = (PaymentRail { chain, asset }).spec() else { continue };
@@ -521,8 +543,9 @@ async fn discover_evm_erc20_tx_hashes(
                 }]
             });
 
-            let mut chunk_ok = false;
-            for ep in &pool.providers {
+            let mut chunk_ok_count = 0usize;
+            for &idx in &ordered_indices {
+                let ep = &pool.providers[idx];
                 let Ok(l_resp) = state.http_client.post(&ep.url).json(&logs_req).send().await else { continue };
                 let Ok(l_ok) = l_resp.error_for_status() else { continue };
                 let Ok(l_val) = read_bounded_json(l_ok, &ep.name, MAX_RPC_RESPONSE_BYTES).await else { continue };
@@ -535,13 +558,17 @@ async fn discover_evm_erc20_tx_hashes(
                             seen.insert((asset, txh.to_ascii_lowercase()));
                         }
                     }
-                    chunk_ok = true;
-                    break;
+                    chunk_ok_count += 1;
+                    if chunk_ok_count >= required_ok {
+                        break;
+                    }
                 }
             }
-            if !chunk_ok {
+            if chunk_ok_count < required_ok {
                 all_chunks_ok = false;
-                break;
+                if chunk_ok_count == 0 {
+                    break;
+                }
             }
             chunk_from = chunk_to.saturating_add(1);
         }

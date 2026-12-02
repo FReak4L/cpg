@@ -678,7 +678,7 @@ pub async fn list_recent_high_value_confirmed_for_reorg(
          FROM invoices i \
          LEFT JOIN invoices p ON p.id = i.parent_invoice_id \
          JOIN chain_txs t ON t.invoice_id = i.id \
-         WHERE i.status IN ('confirmed', 'overpaid') \
+         WHERE i.status IN ('confirmed', 'overpaid', 'reorged_hold') \
            AND GREATEST(i.quoted_usd_cents, COALESCE(p.quoted_usd_cents, 0)) >= $1 \
            AND i.confirmed_at >= NOW() - INTERVAL '15 minutes' \
            AND t.reorged = FALSE AND t.chain <> 'ton' AND t.block_number > 0 \
@@ -702,6 +702,54 @@ pub async fn list_recent_high_value_confirmed_for_reorg(
         .collect())
 }
 
+async fn hold_related_parent_invoice_tx(
+    tx: &mut Transaction<'_, Postgres>,
+    keys: &RuntimeKeys,
+    parent_invoice_id: &str,
+    target: &ReorgWatchTarget,
+) -> Result<(), ServerError> {
+    let held_parent: Option<(Option<String>,)> = sqlx::query_as(
+        "UPDATE invoices SET status = 'reorged_hold', airlock_status = 'pending_screening', updated_at = NOW() \
+         WHERE id = $1 AND status IN ('confirmed', 'overpaid') \
+         RETURNING external_order_id",
+    )
+    .bind(parent_invoice_id)
+    .fetch_optional(&mut **tx)
+    .await?;
+    if let Some((parent_ext_id,)) = held_parent {
+        if let Some(url) = &keys.webhook_target_url {
+            enqueue_generic_webhook_tx(
+                tx,
+                parent_invoice_id,
+                "invoice.reorged_hold",
+                url,
+                serde_json::json!({
+                    "invoice_id": parent_invoice_id,
+                    "external_order_id": parent_ext_id,
+                    "status": "reorged_hold",
+                    "block_number": target.block_number,
+                    "block_hash": target.block_hash,
+                    "reorged_child_invoice_id": target.invoice_id,
+                }),
+            )
+            .await?;
+        }
+        append_audit_log_tx(
+            tx,
+            "reorg_monitor",
+            "invoice.reorged_hold",
+            parent_invoice_id,
+            &serde_json::json!({
+                "chain_tx_id": target.chain_tx_id,
+                "reorged_child_invoice_id": target.invoice_id,
+                "block_number": target.block_number,
+            }),
+        )
+        .await?;
+    }
+    Ok(())
+}
+
 /// Atomically transitions a reorged invoice to `reorged_hold`, flags `chain_txs.reorged = TRUE`,
 /// writes balanced double-entry reversal (`merchant_cold_treasury debit` -> `reorg_suspense credit`),
 /// and enqueues `invoice.reorged_hold` webhook!
@@ -715,22 +763,37 @@ pub async fn mark_invoice_reorged_tx(
     let inv = fetch_invoice_for_update(&mut tx, &target.invoice_id)
         .await?
         .ok_or(ServerError::NotFound)?;
-    let state = inv.parsed_state()?;
-    if !state.is_settled() {
+    let already_reorged: Option<bool> = sqlx::query_scalar(
+        "SELECT reorged FROM chain_txs WHERE id = $1 AND invoice_id = $2 FOR UPDATE",
+    )
+    .bind(target.chain_tx_id)
+    .bind(&target.invoice_id)
+    .fetch_optional(&mut *tx)
+    .await?;
+    if already_reorged != Some(false) {
         return Ok(());
     }
-    let _ = state.transition_to(InvoiceState::ReorgedHold)?;
+    let state = inv.parsed_state()?;
+    let was_settled = state.is_settled();
+    if !was_settled && state != InvoiceState::ReorgedHold {
+        return Ok(());
+    }
+    if was_settled {
+        let _ = state.transition_to(InvoiceState::ReorgedHold)?;
+    }
 
     sqlx::query("UPDATE chain_txs SET finalized = FALSE, reorged = TRUE WHERE id = $1")
         .bind(target.chain_tx_id)
         .execute(&mut *tx)
         .await?;
-    sqlx::query(
-        "UPDATE invoices SET status = 'reorged_hold', airlock_status = 'pending_screening', updated_at = NOW() WHERE id = $1",
-    )
-    .bind(&target.invoice_id)
-    .execute(&mut *tx)
-    .await?;
+    if was_settled {
+        sqlx::query(
+            "UPDATE invoices SET status = 'reorged_hold', airlock_status = 'pending_screening', updated_at = NOW() WHERE id = $1",
+        )
+        .bind(&target.invoice_id)
+        .execute(&mut *tx)
+        .await?;
+    }
 
     // Unwind net outstanding overpaid_credit_due / network_fee_reserve credits linked to either
     // this reorged transfer OR the invalidated invoice (including reserves posted when a delta
@@ -779,47 +842,16 @@ pub async fn mark_invoice_reorged_tx(
             insert_ledger_row(&mut tx, pg, &entry_inv_id, target.chain_tx_id, &acct, "debit", &target.asset, &amt_s, "parent reorg reserve reversal").await?;
             insert_ledger_row(&mut tx, pg, &entry_inv_id, target.chain_tx_id, "merchant_cold_treasury", "credit", &target.asset, &amt_s, "parent reorg reserve return").await?;
             if held_other_invoices.insert(entry_inv_id.clone()) {
-                let held_parent: Option<(Option<String>,)> = sqlx::query_as(
-                    "UPDATE invoices SET status = 'reorged_hold', airlock_status = 'pending_screening', updated_at = NOW() \
-                     WHERE id = $1 AND status IN ('confirmed', 'overpaid') \
-                     RETURNING external_order_id",
-                )
-                .bind(&entry_inv_id)
-                .fetch_optional(&mut *tx)
-                .await?;
-                if let Some((parent_ext_id,)) = held_parent {
-                    if let Some(url) = &keys.webhook_target_url {
-                        enqueue_generic_webhook_tx(
-                            &mut tx,
-                            &entry_inv_id,
-                            "invoice.reorged_hold",
-                            url,
-                            serde_json::json!({
-                                "invoice_id": entry_inv_id,
-                                "external_order_id": parent_ext_id,
-                                "status": "reorged_hold",
-                                "block_number": target.block_number,
-                                "block_hash": target.block_hash,
-                                "reorged_child_invoice_id": target.invoice_id,
-                            }),
-                        )
-                        .await?;
-                    }
-                    append_audit_log_tx(
-                        &mut tx,
-                        "reorg_monitor",
-                        "invoice.reorged_hold",
-                        &entry_inv_id,
-                        &serde_json::json!({
-                            "chain_tx_id": target.chain_tx_id,
-                            "reorged_child_invoice_id": target.invoice_id,
-                            "block_number": target.block_number,
-                        }),
-                    )
-                    .await?;
-                }
+                hold_related_parent_invoice_tx(&mut tx, keys, &entry_inv_id, target).await?;
             }
         }
+    }
+    // Always propagate `reorged_hold` to a delta-topup parent even when the child carried zero
+    // sub-account reserves (e.g., exact-amount zero-fee delta settlement).
+    if let Some(ref parent_id) = inv.parent_invoice_id
+        && held_other_invoices.insert(parent_id.clone())
+    {
+        hold_related_parent_invoice_tx(&mut tx, keys, parent_id, target).await?;
     }
     if suspense_remaining > 0 {
         let grp = Uuid::new_v4();
@@ -828,7 +860,7 @@ pub async fn mark_invoice_reorged_tx(
         insert_ledger_row(&mut tx, grp, &target.invoice_id, target.chain_tx_id, "reorg_suspense", "credit", &target.asset, &rev_s, "reorg suspense hold").await?;
     }
 
-    if let Some(url) = &keys.webhook_target_url {
+    if was_settled && let Some(url) = &keys.webhook_target_url {
         enqueue_generic_webhook_tx(
             &mut tx,
             &target.invoice_id,
@@ -849,7 +881,11 @@ pub async fn mark_invoice_reorged_tx(
         "reorg_monitor",
         "invoice.reorged_hold",
         &target.invoice_id,
-        &serde_json::json!({ "block_number": target.block_number, "block_hash": target.block_hash }),
+        &serde_json::json!({
+            "chain_tx_id": target.chain_tx_id,
+            "block_number": target.block_number,
+            "block_hash": target.block_hash,
+        }),
     )
     .await?;
     tx.commit().await?;
