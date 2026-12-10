@@ -138,19 +138,84 @@ impl Locale {
     /// Returns static metadata for this locale.
     pub const fn meta(self) -> LocaleMeta {
         match self {
-            Self::En => LocaleMeta { code: "en", native_name: "English", dir: "ltr", flag_id: "#fE" },
-            Self::Zh => LocaleMeta { code: "zh", native_name: "中文", dir: "ltr", flag_id: "#fZ" },
-            Self::Hi => LocaleMeta { code: "hi", native_name: "हिन्दी", dir: "ltr", flag_id: "#fH" },
-            Self::Es => LocaleMeta { code: "es", native_name: "Español", dir: "ltr", flag_id: "#fS" },
-            Self::Bn => LocaleMeta { code: "bn", native_name: "বাংলা", dir: "ltr", flag_id: "#fB" },
-            Self::Ru => LocaleMeta { code: "ru", native_name: "Русский", dir: "ltr", flag_id: "#fR" },
-            Self::Ur => LocaleMeta { code: "ur", native_name: "اردو", dir: "rtl", flag_id: "#fU" },
-            Self::Id => LocaleMeta { code: "id", native_name: "Bahasa Indonesia", dir: "ltr", flag_id: "#fI" },
-            Self::Fa => LocaleMeta { code: "fa", native_name: "فارسی", dir: "rtl", flag_id: "#fF" },
-            Self::Vi => LocaleMeta { code: "vi", native_name: "Tiếng Việt", dir: "ltr", flag_id: "#fV" },
-            Self::Tl => LocaleMeta { code: "tl", native_name: "Filipino", dir: "ltr", flag_id: "#fP" },
-            Self::Th => LocaleMeta { code: "th", native_name: "ไทย", dir: "ltr", flag_id: "#fT" },
-            Self::Bal => LocaleMeta { code: "bal", native_name: "بلوچی", dir: "rtl", flag_id: "#fA" },
+            Self::En => LocaleMeta {
+                code: "en",
+                native_name: "English",
+                dir: "ltr",
+                flag_id: "#fE",
+            },
+            Self::Zh => LocaleMeta {
+                code: "zh",
+                native_name: "中文",
+                dir: "ltr",
+                flag_id: "#fZ",
+            },
+            Self::Hi => LocaleMeta {
+                code: "hi",
+                native_name: "हिन्दी",
+                dir: "ltr",
+                flag_id: "#fH",
+            },
+            Self::Es => LocaleMeta {
+                code: "es",
+                native_name: "Español",
+                dir: "ltr",
+                flag_id: "#fS",
+            },
+            Self::Bn => LocaleMeta {
+                code: "bn",
+                native_name: "বাংলা",
+                dir: "ltr",
+                flag_id: "#fB",
+            },
+            Self::Ru => LocaleMeta {
+                code: "ru",
+                native_name: "Русский",
+                dir: "ltr",
+                flag_id: "#fR",
+            },
+            Self::Ur => LocaleMeta {
+                code: "ur",
+                native_name: "اردو",
+                dir: "rtl",
+                flag_id: "#fU",
+            },
+            Self::Id => LocaleMeta {
+                code: "id",
+                native_name: "Bahasa Indonesia",
+                dir: "ltr",
+                flag_id: "#fI",
+            },
+            Self::Fa => LocaleMeta {
+                code: "fa",
+                native_name: "فارسی",
+                dir: "rtl",
+                flag_id: "#fF",
+            },
+            Self::Vi => LocaleMeta {
+                code: "vi",
+                native_name: "Tiếng Việt",
+                dir: "ltr",
+                flag_id: "#fV",
+            },
+            Self::Tl => LocaleMeta {
+                code: "tl",
+                native_name: "Filipino",
+                dir: "ltr",
+                flag_id: "#fP",
+            },
+            Self::Th => LocaleMeta {
+                code: "th",
+                native_name: "ไทย",
+                dir: "ltr",
+                flag_id: "#fT",
+            },
+            Self::Bal => LocaleMeta {
+                code: "bal",
+                native_name: "بلوچی",
+                dir: "rtl",
+                flag_id: "#fA",
+            },
         }
     }
 
@@ -217,7 +282,8 @@ mod tests {
 
     #[test]
     fn all_locales_have_exact_key_parity_security_hygiene_and_compact_size() {
-        let base: LocaleBundle = serde_json::from_str(Locale::En.raw_json()).expect("valid en.json");
+        let base: LocaleBundle =
+            serde_json::from_str(Locale::En.raw_json()).expect("valid en.json");
         assert!(!base.st.is_empty());
         assert!(!base.t.is_empty());
 
@@ -232,14 +298,26 @@ mod tests {
 
             let status_keys: Vec<&String> = parsed.st.keys().collect();
             let expected_status_keys: Vec<&String> = base.st.keys().collect();
-            assert_eq!(status_keys, expected_status_keys, "status key mismatch in {}", meta.code);
+            assert_eq!(
+                status_keys, expected_status_keys,
+                "status key mismatch in {}",
+                meta.code
+            );
 
             let label_keys: Vec<&String> = parsed.t.keys().collect();
             let expected_label_keys: Vec<&String> = base.t.keys().collect();
-            assert_eq!(label_keys, expected_label_keys, "text key mismatch in {}", meta.code);
+            assert_eq!(
+                label_keys, expected_label_keys,
+                "text key mismatch in {}",
+                meta.code
+            );
 
             for (k, v) in parsed.st.iter().chain(parsed.t.iter()) {
-                assert!(!v.trim().is_empty(), "empty translation {k} in {}", meta.code);
+                assert!(
+                    !v.trim().is_empty(),
+                    "empty translation {k} in {}",
+                    meta.code
+                );
                 let low = v.to_ascii_lowercase();
                 assert!(
                     !v.contains('<')
@@ -283,8 +361,23 @@ mod tests {
         for locale in SUPPORTED_LOCALES {
             assert_eq!(Locale::from_code(locale.meta().code), Some(locale));
         }
-        for bad in ["", "EN", "Fa", "BAL", "de", "fr", "../en", "en.json", "fa/../../etc/passwd", "hi%00"] {
-            assert_eq!(Locale::from_code(bad), None, "must reject invalid locale {bad:?}");
+        for bad in [
+            "",
+            "EN",
+            "Fa",
+            "BAL",
+            "de",
+            "fr",
+            "../en",
+            "en.json",
+            "fa/../../etc/passwd",
+            "hi%00",
+        ] {
+            assert_eq!(
+                Locale::from_code(bad),
+                None,
+                "must reject invalid locale {bad:?}"
+            );
         }
     }
 

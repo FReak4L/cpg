@@ -44,13 +44,18 @@ impl SplitMasterKek {
     /// Derives the active 256-bit KEK strictly from two distinct non-empty shares (`>= 16` bytes each).
     pub fn combine(share_a: &[u8], share_b: &[u8]) -> Result<Self, CryptoError> {
         if share_a.len() < 16 || share_b.len() < 16 {
-            return Err(CryptoError::InvalidKey("each split-KEK share must be >= 16 bytes"));
+            return Err(CryptoError::InvalidKey(
+                "each split-KEK share must be >= 16 bytes",
+            ));
         }
         if ct_bytes_equal(share_a, share_b) {
-            return Err(CryptoError::InvalidKey("split-KEK share_a and share_b must be distinct"));
+            return Err(CryptoError::InvalidKey(
+                "split-KEK share_a and share_b must be distinct",
+            ));
         }
         let mut ikm = Zeroizing::new(Vec::with_capacity(share_a.len() + share_b.len() + 4));
-        let len_a = u32::try_from(share_a.len()).map_err(|_| CryptoError::InvalidKey("share too large"))?;
+        let len_a =
+            u32::try_from(share_a.len()).map_err(|_| CryptoError::InvalidKey("share too large"))?;
         ikm.extend_from_slice(&len_a.to_be_bytes());
         ikm.extend_from_slice(share_a);
         ikm.extend_from_slice(share_b);
@@ -90,7 +95,13 @@ pub fn encrypt_record(
     let nonce = XNonce::from(nonce_bytes);
 
     let ct = cipher
-        .encrypt(&nonce, Payload { msg: plaintext, aad: record_aad })
+        .encrypt(
+            &nonce,
+            Payload {
+                msg: plaintext,
+                aad: record_aad,
+            },
+        )
         .map_err(|_| CryptoError::AeadFailed)?;
     let mut blob = Vec::with_capacity(XCHACHA_NONCE_LEN + ct.len());
     blob.extend_from_slice(&nonce_bytes);
@@ -113,7 +124,13 @@ pub fn decrypt_record(
     nonce_arr.copy_from_slice(&blob[..XCHACHA_NONCE_LEN]);
     let nonce = XNonce::from(nonce_arr);
     let pt = cipher
-        .decrypt(&nonce, Payload { msg: &blob[XCHACHA_NONCE_LEN..], aad: record_aad })
+        .decrypt(
+            &nonce,
+            Payload {
+                msg: &blob[XCHACHA_NONCE_LEN..],
+                aad: record_aad,
+            },
+        )
         .map_err(|_| CryptoError::AeadFailed)?;
     Ok(Zeroizing::new(pt))
 }
@@ -172,16 +189,29 @@ pub fn encrypt_customer_metadata(
     let merchant_pub = X25519PublicKey::from(*merchant_x25519_pubkey);
     let dh = eph_secret.diffie_hellman(&merchant_pub);
     if !dh.was_contributory() {
-        return Err(CryptoError::InvalidKey("non-contributory X25519 merchant public key"));
+        return Err(CryptoError::InvalidKey(
+            "non-contributory X25519 merchant public key",
+        ));
     }
     let shared = Zeroizing::new(dh.to_bytes());
-    let aes_key = derive_e2e_aes_key(&shared, eph_pub.as_bytes(), merchant_pub.as_bytes(), invoice_id)?;
+    let aes_key = derive_e2e_aes_key(
+        &shared,
+        eph_pub.as_bytes(),
+        merchant_pub.as_bytes(),
+        invoice_id,
+    )?;
 
     let mut nonce_bytes = [0_u8; AES_GCM_NONCE_LEN];
     getrandom::fill(&mut nonce_bytes).map_err(|_| CryptoError::RngFailed)?;
     let cipher = Aes256Gcm::new((&*aes_key).into());
     let ct = cipher
-        .encrypt(&AesNonce::from(nonce_bytes), aes_gcm::aead::Payload { msg: plaintext, aad: invoice_id.as_bytes() })
+        .encrypt(
+            &AesNonce::from(nonce_bytes),
+            aes_gcm::aead::Payload {
+                msg: plaintext,
+                aad: invoice_id.as_bytes(),
+            },
+        )
         .map_err(|_| CryptoError::AeadFailed)?;
 
     Ok(CustomerMetadataEnvelope {
@@ -205,22 +235,29 @@ pub fn decrypt_customer_metadata(
     hex::decode_to_slice(&env.ephemeral_pubkey_hex, &mut eph_pub_bytes)
         .map_err(|_| CryptoError::InvalidKey("bad ephemeral pubkey hex"))?;
     let mut nonce_bytes = [0_u8; AES_GCM_NONCE_LEN];
-    hex::decode_to_slice(&env.nonce_hex, &mut nonce_bytes)
-        .map_err(|_| CryptoError::AeadFailed)?;
+    hex::decode_to_slice(&env.nonce_hex, &mut nonce_bytes).map_err(|_| CryptoError::AeadFailed)?;
     let ct = hex::decode(&env.ciphertext_hex).map_err(|_| CryptoError::AeadFailed)?;
 
     let secret = X25519StaticSecret::from(*merchant_x25519_secret);
     let merchant_pub = X25519PublicKey::from(&secret);
     let dh = secret.diffie_hellman(&X25519PublicKey::from(eph_pub_bytes));
     if !dh.was_contributory() {
-        return Err(CryptoError::InvalidKey("non-contributory X25519 ephemeral public key"));
+        return Err(CryptoError::InvalidKey(
+            "non-contributory X25519 ephemeral public key",
+        ));
     }
     let shared = Zeroizing::new(dh.to_bytes());
     let aes_key = derive_e2e_aes_key(&shared, &eph_pub_bytes, merchant_pub.as_bytes(), invoice_id)?;
 
     let cipher = Aes256Gcm::new((&*aes_key).into());
     let pt = cipher
-        .decrypt(&AesNonce::from(nonce_bytes), aes_gcm::aead::Payload { msg: &ct, aad: invoice_id.as_bytes() })
+        .decrypt(
+            &AesNonce::from(nonce_bytes),
+            aes_gcm::aead::Payload {
+                msg: &ct,
+                aad: invoice_id.as_bytes(),
+            },
+        )
         .map_err(|_| CryptoError::AeadFailed)?;
     Ok(Zeroizing::new(pt))
 }
@@ -231,7 +268,8 @@ mod tests {
 
     #[test]
     fn split_kek_xchacha_roundtrip_and_aad_tamper_rejected() {
-        let kek = SplitMasterKek::combine(b"host-sealed-share-a-0001", b"api-ram-share-b-9999").unwrap();
+        let kek =
+            SplitMasterKek::combine(b"host-sealed-share-a-0001", b"api-ram-share-b-9999").unwrap();
         let ct = encrypt_record(&kek, b"rpc_endpoints:1:api_key", b"super-secret-rpc-key").unwrap();
         let pt = decrypt_record(&kek, b"rpc_endpoints:1:api_key", &ct).unwrap();
         assert_eq!(&*pt, b"super-secret-rpc-key");
@@ -240,7 +278,8 @@ mod tests {
         assert!(decrypt_record(&kek, b"rpc_endpoints:2:api_key", &ct).is_err());
 
         // Wrong Share B MUST fail!
-        let wrong_kek = SplitMasterKek::combine(b"host-sealed-share-a-0001", b"wrong-share-b-0000").unwrap();
+        let wrong_kek =
+            SplitMasterKek::combine(b"host-sealed-share-a-0001", b"wrong-share-b-0000").unwrap();
         assert!(decrypt_record(&wrong_kek, b"rpc_endpoints:1:api_key", &ct).is_err());
     }
 
@@ -248,9 +287,11 @@ mod tests {
     fn e2e_customer_metadata_roundtrip_and_invoice_binding() {
         let mut merchant_sec = [0_u8; 32];
         getrandom::fill(&mut merchant_sec).unwrap();
-        let merchant_pub = *X25519PublicKey::from(&X25519StaticSecret::from(merchant_sec)).as_bytes();
+        let merchant_pub =
+            *X25519PublicKey::from(&X25519StaticSecret::from(merchant_sec)).as_bytes();
 
-        let env = encrypt_customer_metadata(&merchant_pub, "inv_abc123", b"tg:@buyer_example").unwrap();
+        let env =
+            encrypt_customer_metadata(&merchant_pub, "inv_abc123", b"tg:@buyer_example").unwrap();
         let pt = decrypt_customer_metadata(&merchant_sec, "inv_abc123", &env).unwrap();
         assert_eq!(&*pt, b"tg:@buyer_example");
 
@@ -260,8 +301,15 @@ mod tests {
         // Low-order Curve25519 points (RFC 7748 all-zero & order-2/4/8) MUST be rejected!
         let low_order_points: [[u8; 32]; 3] = [
             [0_u8; 32],
-            [1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0],
-            [0xe0, 0xeb, 0x7a, 0x7c, 0x3b, 0x41, 0xb8, 0xae, 0x16, 0x56, 0xe3, 0xfa, 0xf1, 0x9f, 0xc4, 0x6a, 0xda, 0x09, 0x8d, 0xeb, 0x9c, 0x32, 0xb1, 0xfd, 0x86, 0x62, 0x05, 0x16, 0x5f, 0x49, 0xb8, 0x00],
+            [
+                1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+                0, 0, 0, 0,
+            ],
+            [
+                0xe0, 0xeb, 0x7a, 0x7c, 0x3b, 0x41, 0xb8, 0xae, 0x16, 0x56, 0xe3, 0xfa, 0xf1, 0x9f,
+                0xc4, 0x6a, 0xda, 0x09, 0x8d, 0xeb, 0x9c, 0x32, 0xb1, 0xfd, 0x86, 0x62, 0x05, 0x16,
+                0x5f, 0x49, 0xb8, 0x00,
+            ],
         ];
         for bad_pt in low_order_points {
             assert!(!is_valid_x25519_pubkey(&bad_pt));
@@ -273,7 +321,8 @@ mod tests {
 
         // Identical split-KEK shares & empty AAD MUST be rejected!
         assert!(SplitMasterKek::combine(b"same-share-01234567", b"same-share-01234567").is_err());
-        let kek = SplitMasterKek::combine(b"host-sealed-share-a-0001", b"api-ram-share-b-9999").unwrap();
+        let kek =
+            SplitMasterKek::combine(b"host-sealed-share-a-0001", b"api-ram-share-b-9999").unwrap();
         assert!(encrypt_record(&kek, b"", b"payload").is_err());
     }
 }

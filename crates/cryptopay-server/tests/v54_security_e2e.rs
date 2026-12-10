@@ -26,7 +26,6 @@ use cryptopay_crypto::{
     generate_opaque_id, generate_random_secret_hex, generate_totp_secret, sign_bridge_request,
     sign_wallet_manifest, verify_signed_receipt,
 };
-use time::OffsetDateTime;
 use cryptopay_risk::{AltchaChallenge, BLOOM_BYTES, ThreatBloom, solve_altcha_challenge};
 use cryptopay_server::guards::{
     GcraRateLimiter, NegativeTxidCache, SseConnectionTracker, TxidSingleflight,
@@ -40,6 +39,7 @@ use ed25519_dalek::SigningKey;
 use serde_json::{Value, json};
 use sqlx::PgPool;
 use sqlx::postgres::PgPoolOptions;
+use time::OffsetDateTime;
 use tokio::net::TcpListener;
 use tokio::sync::{Mutex, RwLock, broadcast};
 use totp_rs::{Algorithm as TotpAlg, Builder as TotpBuilder, Secret};
@@ -54,8 +54,10 @@ const BASE_USDC_CONTRACT: &str = "0x833589fCD6eDb6E08f4c7C32D4f71b54bdA02913";
 const SANCTIONED_SENDER: &str = "0x0330070FD38Ec3bB94F58FA55D40368271E9e54A";
 const CLEAN_SENDER: &str = "0x71C7656EC7ab88b098defB751B7401B5f6d8976F";
 const CEX_HOT_WALLET: &str = "0x5aAeb6053F3E94C9b9A09f33669435E7Ef1BeAed";
-const CANONICAL_BLOCK_HASH: &str = "0x1111111111111111111111111111111111111111111111111111111111111111";
-const FORKED_BLOCK_HASH: &str = "0x9999999999999999999999999999999999999999999999999999999999999999";
+const CANONICAL_BLOCK_HASH: &str =
+    "0x1111111111111111111111111111111111111111111111111111111111111111";
+const FORKED_BLOCK_HASH: &str =
+    "0x9999999999999999999999999999999999999999999999999999999999999999";
 
 #[derive(Clone)]
 struct MockTxEntry {
@@ -95,7 +97,10 @@ async fn spawn_v54_mock_rpc(
             "eth_chainId" => json!(st.chain_id_hex),
             "eth_blockNumber" => json!("0x2625a20"),
             "eth_getBlockByNumber" => {
-                let tag = params.and_then(|p| p.first()).and_then(Value::as_str).unwrap_or("");
+                let tag = params
+                    .and_then(|p| p.first())
+                    .and_then(Value::as_str)
+                    .unwrap_or("");
                 if tag == "finalized" || tag == "safe" {
                     json!({ "number": "0x2625a10", "hash": active_blk_hash })
                 } else {
@@ -104,7 +109,10 @@ async fn spawn_v54_mock_rpc(
             }
             "eth_getBlockByHash" => {
                 let txs_map = st.txs.read().await;
-                let ts = txs_map.values().next().map_or_else(|| OffsetDateTime::now_utc().unix_timestamp() + 60, |t| t.block_ts_unix);
+                let ts = txs_map.values().next().map_or_else(
+                    || OffsetDateTime::now_utc().unix_timestamp() + 60,
+                    |t| t.block_ts_unix,
+                );
                 json!({ "number": "0x2625a00", "hash": active_blk_hash, "timestamp": format!("0x{ts:x}") })
             }
             "eth_call" => {
@@ -121,7 +129,9 @@ async fn spawn_v54_mock_rpc(
                     .unwrap_or("")
                     .to_ascii_lowercase();
                 // Simulate real Base mainnet: Chainalysis Oracle has empty bytecode ("0x") on Base (0x2105)!
-                if st.chain_id_hex == "0x2105" && to_addr.contains("40c57923924b5c5c5455c48d93317139addac8fb") {
+                if st.chain_id_hex == "0x2105"
+                    && to_addr.contains("40c57923924b5c5c5455c48d93317139addac8fb")
+                {
                     json!("0x")
                 } else if call_data.contains(&st.sanctioned_lower) {
                     json!(format!("0x{}01", "0".repeat(62)))
@@ -130,7 +140,11 @@ async fn spawn_v54_mock_rpc(
                 }
             }
             "eth_getTransactionCount" => {
-                let addr = params.and_then(|p| p.first()).and_then(Value::as_str).unwrap_or("").to_ascii_lowercase();
+                let addr = params
+                    .and_then(|p| p.first())
+                    .and_then(Value::as_str)
+                    .unwrap_or("")
+                    .to_ascii_lowercase();
                 if st.fresh_nonce_addrs.iter().any(|a| a == &addr) {
                     json!("0x1")
                 } else {
@@ -150,7 +164,10 @@ async fn spawn_v54_mock_rpc(
                 let logs: Vec<Value> = txs_map
                     .iter()
                     .filter(|(_, e)| {
-                        let expected = format!("0x{:0>64}", e.to.trim_start_matches("0x").to_ascii_lowercase());
+                        let expected = format!(
+                            "0x{:0>64}",
+                            e.to.trim_start_matches("0x").to_ascii_lowercase()
+                        );
                         expected == to_topic
                     })
                     .map(|(h, _)| json!({ "transactionHash": h }))
@@ -158,7 +175,11 @@ async fn spawn_v54_mock_rpc(
                 json!(logs)
             }
             "eth_getTransactionByHash" => {
-                let h = params.and_then(|p| p.first()).and_then(Value::as_str).unwrap_or("").to_ascii_lowercase();
+                let h = params
+                    .and_then(|p| p.first())
+                    .and_then(Value::as_str)
+                    .unwrap_or("")
+                    .to_ascii_lowercase();
                 if let Some(e) = st.txs.read().await.get(&h)
                     && e.contract.is_none()
                 {
@@ -175,11 +196,21 @@ async fn spawn_v54_mock_rpc(
                 }
             }
             "eth_getTransactionReceipt" => {
-                let h = params.and_then(|p| p.first()).and_then(Value::as_str).unwrap_or("").to_ascii_lowercase();
+                let h = params
+                    .and_then(|p| p.first())
+                    .and_then(Value::as_str)
+                    .unwrap_or("")
+                    .to_ascii_lowercase();
                 if let Some(e) = st.txs.read().await.get(&h) {
                     let logs = if let Some(ref c) = e.contract {
-                        let from_t = format!("0x{:0>64}", e.from.trim_start_matches("0x").to_ascii_lowercase());
-                        let to_t = format!("0x{:0>64}", e.to.trim_start_matches("0x").to_ascii_lowercase());
+                        let from_t = format!(
+                            "0x{:0>64}",
+                            e.from.trim_start_matches("0x").to_ascii_lowercase()
+                        );
+                        let to_t = format!(
+                            "0x{:0>64}",
+                            e.to.trim_start_matches("0x").to_ascii_lowercase()
+                        );
                         vec![json!({
                             "address": c,
                             "topics": [topic0, from_t, to_t],
@@ -208,14 +239,20 @@ async fn spawn_v54_mock_rpc(
 
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
-    let app = Router::new().route("/", post(handle)).with_state(MockRpcState {
-        chain_id_hex,
-        txs,
-        reorged_flag,
-        sanctioned_lower: SANCTIONED_SENDER.trim_start_matches("0x").to_ascii_lowercase(),
-        fresh_nonce_addrs: Arc::new(vec![CEX_HOT_WALLET.to_ascii_lowercase()]),
+    let app = Router::new()
+        .route("/", post(handle))
+        .with_state(MockRpcState {
+            chain_id_hex,
+            txs,
+            reorged_flag,
+            sanctioned_lower: SANCTIONED_SENDER
+                .trim_start_matches("0x")
+                .to_ascii_lowercase(),
+            fresh_nonce_addrs: Arc::new(vec![CEX_HOT_WALLET.to_ascii_lowercase()]),
+        });
+    tokio::spawn(async move {
+        let _ = axum::serve(listener, app).await;
     });
-    tokio::spawn(async move { let _ = axum::serve(listener, app).await; });
     format!("http://{addr}")
 }
 
@@ -237,7 +274,11 @@ fn rand_32() -> [u8; 32] {
 
 async fn connect_and_reset_db() -> PgPool {
     let url = std::env::var("DATABASE_URL").expect("DATABASE_URL required");
-    let pool = PgPoolOptions::new().max_connections(8).connect(&url).await.unwrap();
+    let pool = PgPoolOptions::new()
+        .max_connections(8)
+        .connect(&url)
+        .await
+        .unwrap();
     repo::ensure_schema(&pool).await.unwrap();
     pool
 }
@@ -248,7 +289,9 @@ async fn build_v54_harness(pool: PgPool, allowed_hosts: Vec<String>) -> V54Harne
     let bridge_signing_key = SigningKey::from_bytes(&rand_32());
     let bridge_verifying_bytes = bridge_signing_key.verifying_key().to_bytes();
     let server_seed = Zeroizing::new(rand_32());
-    let server_pk = SigningKey::from_bytes(&server_seed).verifying_key().to_bytes();
+    let server_pk = SigningKey::from_bytes(&server_seed)
+        .verifying_key()
+        .to_bytes();
     let x_pub = X25519PublicKey::from(&X25519StaticSecret::from(rand_32()));
     let ton_cold = TonAddress::new(0, [0x42_u8; 32]).to_non_bounceable_uq();
     let ton_air = TonAddress::new(0, [0x55_u8; 32]).to_non_bounceable_uq();
@@ -272,7 +315,8 @@ ton_addresses = ["{ton_air}"]
         hex::encode(x_pub.as_bytes())
     );
     let sig = sign_wallet_manifest(&root_signing_key, manifest.as_bytes());
-    let wallets = WalletRegistry::load_verified(&root_verifying_bytes, manifest.as_bytes(), &sig).unwrap();
+    let wallets =
+        WalletRegistry::load_verified(&root_verifying_bytes, manifest.as_bytes(), &sig).unwrap();
 
     let txs: Arc<RwLock<HashMap<String, MockTxEntry>>> = Arc::new(RwLock::new(HashMap::new()));
     let reorged_flag = Arc::new(AtomicBool::new(false));
@@ -287,8 +331,14 @@ ton_addresses = ["{ton_air}"]
         ChainRpcPool {
             chain: Chain::Ethereum,
             providers: vec![
-                ProviderEndpoint { name: "eth_1".to_owned(), url: eth_1 },
-                ProviderEndpoint { name: "eth_2".to_owned(), url: eth_2 },
+                ProviderEndpoint {
+                    name: "eth_1".to_owned(),
+                    url: eth_1,
+                },
+                ProviderEndpoint {
+                    name: "eth_2".to_owned(),
+                    url: eth_2,
+                },
             ],
         },
     );
@@ -297,8 +347,14 @@ ton_addresses = ["{ton_air}"]
         ChainRpcPool {
             chain: Chain::Base,
             providers: vec![
-                ProviderEndpoint { name: "base_1".to_owned(), url: base_1 },
-                ProviderEndpoint { name: "base_2".to_owned(), url: base_2 },
+                ProviderEndpoint {
+                    name: "base_1".to_owned(),
+                    url: base_1,
+                },
+                ProviderEndpoint {
+                    name: "base_2".to_owned(),
+                    url: base_2,
+                },
             ],
         },
     );
@@ -316,21 +372,34 @@ ton_addresses = ["{ton_air}"]
     ] {
         quotes.insert(
             asset,
-            OracleQuote { asset, price_usd_micros: price, updated_at_unix: now_u64, source: "mock".to_owned() },
+            OracleQuote {
+                asset,
+                price_usd_micros: price,
+                updated_at_unix: now_u64,
+                source: "mock".to_owned(),
+            },
         );
     }
     let oracle = OracleStore::new();
-    oracle.update(OracleSnapshot { quotes, refreshed_at_unix: now_u64 });
+    oracle.update(OracleSnapshot {
+        quotes,
+        refreshed_at_unix: now_u64,
+    });
 
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
     let base_url = format!("http://{addr}");
 
-    let split_kek = SplitMasterKek::combine(b"share_a_v54_e2e_secret_2026!", b"share_b_v54_e2e_secret_2026!").unwrap();
+    let split_kek = SplitMasterKek::combine(
+        b"share_a_v54_e2e_secret_2026!",
+        b"share_b_v54_e2e_secret_2026!",
+    )
+    .unwrap();
     let argon2_gate = Argon2Gate::new();
     let dummy_secret = generate_random_secret_hex().unwrap();
     let dummy_phc = argon2_gate.hash_password(&dummy_secret).await.unwrap();
-    let mut risk_config = RiskRuntimeConfig::production_default(allowed_hosts, Zeroizing::new(rand_32()), dummy_phc);
+    let mut risk_config =
+        RiskRuntimeConfig::production_default(allowed_hosts, Zeroizing::new(rand_32()), dummy_phc);
     risk_config.pow_difficulty = 500; // fast deterministic PoW in CI while exercising full SHA-256 + HMAC + replay!
     risk_config.goplus_base_url = None; // offline deterministic mock run (live GoPlus proved in live_risk_proof!)
 
@@ -345,7 +414,10 @@ ton_addresses = ["{ton_air}"]
         kyt_credentials: RwLock::new(None),
         rpc_pools,
         breakers: RwLock::new(breakers),
-        http_client: reqwest::Client::builder().timeout(Duration::from_secs(5)).build().unwrap(),
+        http_client: reqwest::Client::builder()
+            .timeout(Duration::from_secs(5))
+            .build()
+            .unwrap(),
         keys: RuntimeKeys {
             merchant_root_ed25519_pubkey: root_verifying_bytes,
             bridge_ed25519_verifying_pubkey: bridge_verifying_bytes,
@@ -370,12 +442,19 @@ ton_addresses = ["{ton_air}"]
     let pw = generate_random_secret_hex().unwrap();
     let phc = state.argon2_gate.hash_password(&pw).await.unwrap();
     let totp_raw = generate_totp_secret().unwrap();
-    let totp_enc = encrypt_record(&state.keys.split_kek, b"admin_totp:v54admin", &totp_raw).unwrap();
-    repo::create_admin_user(&pool, "v54admin", &phc, &totp_enc).await.unwrap();
+    let totp_enc =
+        encrypt_record(&state.keys.split_kek, b"admin_totp:v54admin", &totp_raw).unwrap();
+    repo::create_admin_user(&pool, "v54admin", &phc, &totp_enc)
+        .await
+        .unwrap();
 
     let app = build_router(state.clone());
     tokio::spawn(async move {
-        let _ = axum::serve(listener, app.into_make_service_with_connect_info::<SocketAddr>()).await;
+        let _ = axum::serve(
+            listener,
+            app.into_make_service_with_connect_info::<SocketAddr>(),
+        )
+        .await;
     });
 
     let totp = TotpBuilder::new()
@@ -388,7 +467,9 @@ ton_addresses = ["{ton_air}"]
         .with_account_name("v54admin")
         .build()
         .unwrap();
-    let code = totp.generate(u64::try_from(OffsetDateTime::now_utc().unix_timestamp().max(0)).unwrap_or(0)).to_string();
+    let code = totp
+        .generate(u64::try_from(OffsetDateTime::now_utc().unix_timestamp().max(0)).unwrap_or(0))
+        .to_string();
     let client = reqwest::Client::new();
     let lr = client
         .post(format!("{base_url}/admin/login"))
@@ -419,10 +500,22 @@ ton_addresses = ["{ton_air}"]
     }
 }
 
-async fn bridge_post(client: &reqwest::Client, h: &V54Harness, path: &str, payload: &Value) -> reqwest::Response {
+async fn bridge_post(
+    client: &reqwest::Client,
+    h: &V54Harness,
+    path: &str,
+    payload: &Value,
+) -> reqwest::Response {
     let body = serde_json::to_vec(payload).unwrap();
     let nonce_hex = hex::encode(generate_opaque_id("n").unwrap().as_bytes());
-    let hdrs = sign_bridge_request(&h.bridge_sk, "POST", path, &body, OffsetDateTime::now_utc().unix_timestamp(), &nonce_hex);
+    let hdrs = sign_bridge_request(
+        &h.bridge_sk,
+        "POST",
+        path,
+        &body,
+        OffsetDateTime::now_utc().unix_timestamp(),
+        &nonce_hex,
+    );
     client
         .post(format!("{}{path}", h.base_url))
         .header("Content-Type", "application/json")
@@ -437,7 +530,14 @@ async fn bridge_post(client: &reqwest::Client, h: &V54Harness, path: &str, paylo
 
 async fn bridge_get(client: &reqwest::Client, h: &V54Harness, path: &str) -> reqwest::Response {
     let nonce_hex = hex::encode(generate_opaque_id("g").unwrap().as_bytes());
-    let hdrs = sign_bridge_request(&h.bridge_sk, "GET", path, &[], OffsetDateTime::now_utc().unix_timestamp(), &nonce_hex);
+    let hdrs = sign_bridge_request(
+        &h.bridge_sk,
+        "GET",
+        path,
+        &[],
+        OffsetDateTime::now_utc().unix_timestamp(),
+        &nonce_hex,
+    );
     client
         .get(format!("{}{path}", h.base_url))
         .header("X-CryptoPay-Timestamp", hdrs.timestamp_unix.to_string())
@@ -471,13 +571,30 @@ async fn gate_1_to_3_airlock_hd_zero_contamination_cex_allowlist_and_base_prescr
     )
     .await;
     assert_eq!(r1.status(), reqwest::StatusCode::CREATED);
-    let inv1_id = r1.json::<Value>().await.unwrap()["id"].as_str().unwrap().to_owned();
-    let snap1: Value = client.get(format!("{}/v1/checkout/{inv1_id}", h.base_url)).send().await.unwrap().json().await.unwrap();
+    let inv1_id = r1.json::<Value>().await.unwrap()["id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let snap1: Value = client
+        .get(format!("{}/v1/checkout/{inv1_id}", h.base_url))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
     let addr1 = snap1["deposit_address"].as_str().unwrap().to_owned();
     let exp1: u128 = snap1["expected_atomic"].as_str().unwrap().parse().unwrap();
     assert_eq!(snap1["airlock_mode"], json!("hd_per_invoice"));
-    assert_ne!(addr1.to_ascii_lowercase(), COLD_VAULT_EVM.to_ascii_lowercase(), "Cold Vault MUST NEVER be exposed!");
-    assert_eq!(addr1, derive_evm_child(AIRLOCK_EVM_XPUB, 0).unwrap().to_eip55());
+    assert_ne!(
+        addr1.to_ascii_lowercase(),
+        COLD_VAULT_EVM.to_ascii_lowercase(),
+        "Cold Vault MUST NEVER be exposed!"
+    );
+    assert_eq!(
+        addr1,
+        derive_evm_child(AIRLOCK_EVM_XPUB, 0).unwrap().to_eip55()
+    );
 
     // Gate 3: Pre-Screen BEFORE payment: sanctioned sender -> 403 AmlQuarantined; clean sender on Base -> 200 Green!
     let pre_bad = client
@@ -520,9 +637,16 @@ async fn gate_1_to_3_airlock_hd_zero_contamination_cex_allowlist_and_base_prescr
         .unwrap();
     assert_eq!(sub1["status"], json!("quarantined_aml_hold"));
     assert_eq!(sub1["airlock_status"], json!("quarantined_burned"));
-    assert!(sub1["signed_receipt_paseto"].is_null(), "quarantined deposit MUST NOT get PASETO receipt!");
+    assert!(
+        sub1["signed_receipt_paseto"].is_null(),
+        "quarantined deposit MUST NOT get PASETO receipt!"
+    );
 
-    let st1: Value = bridge_get(&client, &h, &format!("/v1/invoices/{inv1_id}/status")).await.json().await.unwrap();
+    let st1: Value = bridge_get(&client, &h, &format!("/v1/invoices/{inv1_id}/status"))
+        .await
+        .json()
+        .await
+        .unwrap();
     assert_eq!(st1["accsell_outcome"], json!("unresolved"));
 
     let cold_credits: i64 = sqlx::query_scalar(
@@ -532,7 +656,10 @@ async fn gate_1_to_3_airlock_hd_zero_contamination_cex_allowlist_and_base_prescr
     .fetch_one(&pool)
     .await
     .unwrap();
-    assert_eq!(cold_credits, 0, "quarantined deposit MUST NEVER credit merchant_cold_treasury!");
+    assert_eq!(
+        cold_credits, 0,
+        "quarantined deposit MUST NEVER credit merchant_cold_treasury!"
+    );
     let escrow_credits: i64 = sqlx::query_scalar(
         "SELECT COUNT(*) FROM ledger_entries WHERE invoice_id = $1 AND account = 'aml_quarantine_escrow'",
     )
@@ -544,7 +671,10 @@ async fn gate_1_to_3_airlock_hd_zero_contamination_cex_allowlist_and_base_prescr
 
     // Hard-Veto OFAC Quarantine MUST NEVER be clearable into Clean Cold Vault via Admin `approve_clean`!
     let try_clear = client
-        .post(format!("{}/admin/api/quarantine/{inv1_id}/decision", h.base_url))
+        .post(format!(
+            "{}/admin/api/quarantine/{inv1_id}/decision",
+            h.base_url
+        ))
         .header("Cookie", &h.admin_cookie)
         .json(&json!({ "decision": "approve_clean", "note": "accidental_admin_click" }))
         .send()
@@ -573,11 +703,24 @@ async fn gate_1_to_3_airlock_hd_zero_contamination_cex_allowlist_and_base_prescr
         &json!({ "external_order_id": "v54-clean-cex-02", "usd_cents": 20000, "chain": "base", "asset": "USDC" }),
     )
     .await;
-    let inv2_id = r2.json::<Value>().await.unwrap()["id"].as_str().unwrap().to_owned();
-    let snap2: Value = client.get(format!("{}/v1/checkout/{inv2_id}", h.base_url)).send().await.unwrap().json().await.unwrap();
+    let inv2_id = r2.json::<Value>().await.unwrap()["id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let snap2: Value = client
+        .get(format!("{}/v1/checkout/{inv2_id}", h.base_url))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
     let addr2 = snap2["deposit_address"].as_str().unwrap().to_owned();
     let exp2: u128 = snap2["expected_atomic"].as_str().unwrap().parse().unwrap();
-    assert_eq!(addr2, derive_evm_child(AIRLOCK_EVM_XPUB, 1).unwrap().to_eip55());
+    assert_eq!(
+        addr2,
+        derive_evm_child(AIRLOCK_EVM_XPUB, 1).unwrap().to_eip55()
+    );
     assert_ne!(addr2, addr1);
 
     let clean_tx = format!("0x{}", "b2".repeat(32));
@@ -618,10 +761,23 @@ async fn gate_1_to_3_airlock_hd_zero_contamination_cex_allowlist_and_base_prescr
         .unwrap();
     let payload_json = sweep["payload_json"].as_str().unwrap();
     let sig_hex = sweep["signature_hex"].as_str().unwrap();
-    assert!(verify_sweep_manifest(&h.server_pubkey, payload_json.as_bytes(), sig_hex));
-    assert!(payload_json.contains(&inv2_id), "clean child #1 must appear in sweep manifest");
-    assert!(!payload_json.contains(&inv1_id), "quarantined child #0 MUST NEVER appear in sweep manifest!");
-    assert!(!payload_json.contains(&addr1), "quarantined address MUST NEVER appear in sweep manifest!");
+    assert!(verify_sweep_manifest(
+        &h.server_pubkey,
+        payload_json.as_bytes(),
+        sig_hex
+    ));
+    assert!(
+        payload_json.contains(&inv2_id),
+        "clean child #1 must appear in sweep manifest"
+    );
+    assert!(
+        !payload_json.contains(&inv1_id),
+        "quarantined child #0 MUST NEVER appear in sweep manifest!"
+    );
+    assert!(
+        !payload_json.contains(&addr1),
+        "quarantined address MUST NEVER appear in sweep manifest!"
+    );
     assert!(payload_json.contains("m/44'/60'/0'/0/1"));
 }
 
@@ -674,7 +830,11 @@ async fn gate_4_and_5_antiphishing_host_lock_signed_checkout_webhook_block_and_a
             }),
         )
         .await;
-        assert_eq!(r_bad_img.status(), reqwest::StatusCode::BAD_REQUEST, "must block unsafe image url {bad_img}");
+        assert_eq!(
+            r_bad_img.status(),
+            reqwest::StatusCode::BAD_REQUEST,
+            "must block unsafe image url {bad_img}"
+        );
     }
 
     let r_inv = bridge_post(
@@ -694,30 +854,57 @@ async fn gate_4_and_5_antiphishing_host_lock_signed_checkout_webhook_block_and_a
     )
     .await;
     assert_eq!(r_inv.status(), reqwest::StatusCode::CREATED);
-    let inv_id = r_inv.json::<Value>().await.unwrap()["id"].as_str().unwrap().to_owned();
-    let snap: Value = client.get(format!("{}/v1/checkout/{inv_id}", h.base_url)).send().await.unwrap().json().await.unwrap();
-    assert_eq!(snap["order_context_image_url"], json!("https://accsell.ir/images/chatgpt-plus.webp"));
+    let inv_id = r_inv.json::<Value>().await.unwrap()["id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let snap: Value = client
+        .get(format!("{}/v1/checkout/{inv_id}", h.base_url))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(
+        snap["order_context_image_url"],
+        json!("https://accsell.ir/images/chatgpt-plus.webp")
+    );
     let now_u64 = u64::try_from(OffsetDateTime::now_utc().unix_timestamp().max(0)).unwrap_or(0);
     // Live FeeStore proof: quiet Base (0.006 Gwei) -> <$0.01, low congestion, recommended=true!
-    h.state.fees.upsert_sample(cryptopay_chains::ChainFeeSample {
-        chain: Chain::Base,
-        gas_price_wei: Some(6_000_000),
-        tron_energy_fee_sun: None,
-        tron_tx_fee_sun: None,
-        updated_at_unix: now_u64,
-        source: cryptopay_chains::FeeSource::LiveRpc,
-    });
-    h.state.fees.upsert_sample(cryptopay_chains::ChainFeeSample {
-        chain: Chain::Ethereum,
-        gas_price_wei: Some(12_000_000_000),
-        tron_energy_fee_sun: None,
-        tron_tx_fee_sun: None,
-        updated_at_unix: now_u64,
-        source: cryptopay_chains::FeeSource::LiveRpc,
-    });
-    let snap_quiet: Value = client.get(format!("{}/v1/checkout/{inv_id}", h.base_url)).send().await.unwrap().json().await.unwrap();
+    h.state
+        .fees
+        .upsert_sample(cryptopay_chains::ChainFeeSample {
+            chain: Chain::Base,
+            gas_price_wei: Some(6_000_000),
+            tron_energy_fee_sun: None,
+            tron_tx_fee_sun: None,
+            updated_at_unix: now_u64,
+            source: cryptopay_chains::FeeSource::LiveRpc,
+        });
+    h.state
+        .fees
+        .upsert_sample(cryptopay_chains::ChainFeeSample {
+            chain: Chain::Ethereum,
+            gas_price_wei: Some(12_000_000_000),
+            tron_energy_fee_sun: None,
+            tron_tx_fee_sun: None,
+            updated_at_unix: now_u64,
+            source: cryptopay_chains::FeeSource::LiveRpc,
+        });
+    let snap_quiet: Value = client
+        .get(format!("{}/v1/checkout/{inv_id}", h.base_url))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
     let rails_q = snap_quiet["available_rails"].as_array().unwrap();
-    let base_q = rails_q.iter().find(|r| r["chain"] == "base" && r["asset"] == "USDC").unwrap();
+    let base_q = rails_q
+        .iter()
+        .find(|r| r["chain"] == "base" && r["asset"] == "USDC")
+        .unwrap();
     assert_eq!(base_q["standard"], json!("ERC-20"));
     assert_eq!(base_q["estimated_fee_display"], json!("<$0.01"));
     assert_eq!(base_q["congestion"], json!("low"));
@@ -725,39 +912,77 @@ async fn gate_4_and_5_antiphishing_host_lock_signed_checkout_webhook_block_and_a
     assert_eq!(base_q["recommended"], json!(true));
 
     // Live congestion spike on Base (800 Gwei!) -> Base loses recommended, flips to high congestion!
-    h.state.fees.upsert_sample(cryptopay_chains::ChainFeeSample {
-        chain: Chain::Base,
-        gas_price_wei: Some(800_000_000_000),
-        tron_energy_fee_sun: None,
-        tron_tx_fee_sun: None,
-        updated_at_unix: now_u64,
-        source: cryptopay_chains::FeeSource::LiveRpc,
-    });
-    let snap_busy: Value = client.get(format!("{}/v1/checkout/{inv_id}", h.base_url)).send().await.unwrap().json().await.unwrap();
+    h.state
+        .fees
+        .upsert_sample(cryptopay_chains::ChainFeeSample {
+            chain: Chain::Base,
+            gas_price_wei: Some(800_000_000_000),
+            tron_energy_fee_sun: None,
+            tron_tx_fee_sun: None,
+            updated_at_unix: now_u64,
+            source: cryptopay_chains::FeeSource::LiveRpc,
+        });
+    let snap_busy: Value = client
+        .get(format!("{}/v1/checkout/{inv_id}", h.base_url))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
     let rails_b = snap_busy["available_rails"].as_array().unwrap();
-    let base_b = rails_b.iter().find(|r| r["chain"] == "base" && r["asset"] == "USDC").unwrap();
+    let base_b = rails_b
+        .iter()
+        .find(|r| r["chain"] == "base" && r["asset"] == "USDC")
+        .unwrap();
     assert_eq!(base_b["congestion"], json!("high"));
     assert_eq!(base_b["recommended"], json!(false));
     assert!(base_b["estimated_fee_usd_micros"].as_u64().unwrap() > 100_000);
     // Restore quiet Base sample
-    h.state.fees.upsert_sample(cryptopay_chains::ChainFeeSample {
-        chain: Chain::Base,
-        gas_price_wei: Some(6_000_000),
-        tron_energy_fee_sun: None,
-        tron_tx_fee_sun: None,
-        updated_at_unix: now_u64,
-        source: cryptopay_chains::FeeSource::LiveRpc,
-    });
+    h.state
+        .fees
+        .upsert_sample(cryptopay_chains::ChainFeeSample {
+            chain: Chain::Base,
+            gas_price_wei: Some(6_000_000),
+            tron_energy_fee_sun: None,
+            tron_tx_fee_sun: None,
+            updated_at_unix: now_u64,
+            source: cryptopay_chains::FeeSource::LiveRpc,
+        });
 
-    let font_resp = client.get(format!("{}/assets/font.woff2", h.base_url)).send().await.unwrap();
+    let font_resp = client
+        .get(format!("{}/assets/font.woff2", h.base_url))
+        .send()
+        .await
+        .unwrap();
     assert_eq!(font_resp.status(), reqwest::StatusCode::OK);
-    assert_eq!(font_resp.headers().get("content-type").unwrap(), "font/woff2");
-    assert!(font_resp.headers().get("cache-control").unwrap().to_str().unwrap().contains("immutable"));
+    assert_eq!(
+        font_resp.headers().get("content-type").unwrap(),
+        "font/woff2"
+    );
+    assert!(
+        font_resp
+            .headers()
+            .get("cache-control")
+            .unwrap()
+            .to_str()
+            .unwrap()
+            .contains("immutable")
+    );
     assert!(font_resp.bytes().await.unwrap().starts_with(b"wOF2"));
 
-    let page_resp = client.get(format!("{}/pay/{inv_id}", h.base_url)).send().await.unwrap();
+    let page_resp = client
+        .get(format!("{}/pay/{inv_id}", h.base_url))
+        .send()
+        .await
+        .unwrap();
     assert_eq!(page_resp.status(), reqwest::StatusCode::OK);
-    let page_csp = page_resp.headers().get("content-security-policy").unwrap().to_str().unwrap();
+    let page_csp = page_resp
+        .headers()
+        .get("content-security-policy")
+        .unwrap()
+        .to_str()
+        .unwrap();
     assert!(page_csp.contains("img-src 'self' data: https:"));
     assert!(page_csp.contains("font-src 'self'"));
     assert!(verify_checkout_envelope(
@@ -786,7 +1011,13 @@ async fn gate_4_and_5_antiphishing_host_lock_signed_checkout_webhook_block_and_a
         .json()
         .await
         .unwrap();
-    assert!(pre["reasons"].as_array().unwrap().iter().any(|v| v == "triangle_scam_creator_payer_ip_mismatch"));
+    assert!(
+        pre["reasons"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|v| v == "triangle_scam_creator_payer_ip_mismatch")
+    );
 
     // Gate 4D: Outbox blocks webhook targeting a domain in `threat_domains` (0 HTTP hits!)
     let hit_cnt = Arc::new(AtomicUsize::new(0));
@@ -813,11 +1044,12 @@ async fn gate_4_and_5_antiphishing_host_lock_signed_checkout_webhook_block_and_a
     )
     .await
     .unwrap();
-    let wh_status: (String, Option<String>) =
-        sqlx::query_as("SELECT status, last_error FROM webhook_outbox WHERE event_id = 'evt_phish_blk'")
-            .fetch_one(&pool)
-            .await
-            .unwrap();
+    let wh_status: (String, Option<String>) = sqlx::query_as(
+        "SELECT status, last_error FROM webhook_outbox WHERE event_id = 'evt_phish_blk'",
+    )
+    .fetch_one(&pool)
+    .await
+    .unwrap();
     assert_eq!(wh_status.0, "dead_letter");
     assert_eq!(wh_status.1.as_deref(), Some("blocked: threat_domain"));
     assert_eq!(hit_cnt.load(Ordering::SeqCst), 0);
@@ -836,7 +1068,12 @@ async fn gate_4_and_5_antiphishing_host_lock_signed_checkout_webhook_block_and_a
     let link_id = lnk["id"].as_str().unwrap().to_owned();
 
     // Missing PoW -> 401
-    let no_pow = client.post(format!("{}/v1/links/{link_id}/start", h.base_url)).json(&json!({})).send().await.unwrap();
+    let no_pow = client
+        .post(format!("{}/v1/links/{link_id}/start", h.base_url))
+        .json(&json!({}))
+        .send()
+        .await
+        .unwrap();
     assert_eq!(no_pow.status(), reqwest::StatusCode::UNAUTHORIZED);
 
     // Solve real ALTCHA challenge -> 201 Created; replaying SAME solved PoW -> 401!
@@ -849,18 +1086,60 @@ async fn gate_4_and_5_antiphishing_host_lock_signed_checkout_webhook_block_and_a
         .await
         .unwrap();
     let sol1 = solve_altcha_challenge(&ch1).unwrap();
-    let ok1 = client.post(format!("{}/v1/links/{link_id}/start", h.base_url)).json(&json!({ "pow": sol1 })).send().await.unwrap();
+    let ok1 = client
+        .post(format!("{}/v1/links/{link_id}/start", h.base_url))
+        .json(&json!({ "pow": sol1 }))
+        .send()
+        .await
+        .unwrap();
     assert_eq!(ok1.status(), reqwest::StatusCode::CREATED);
-    let replay1 = client.post(format!("{}/v1/links/{link_id}/start", h.base_url)).json(&json!({ "pow": sol1 })).send().await.unwrap();
-    assert_eq!(replay1.status(), reqwest::StatusCode::UNAUTHORIZED, "replayed ALTCHA PoW must fail 401");
+    let replay1 = client
+        .post(format!("{}/v1/links/{link_id}/start", h.base_url))
+        .json(&json!({ "pow": sol1 }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(
+        replay1.status(),
+        reqwest::StatusCode::UNAUTHORIZED,
+        "replayed ALTCHA PoW must fail 401"
+    );
 
     // 2nd unpaid open succeeds, 3rd unpaid open from same IP hits 429 (per-IP active unpaid cap=2)!
-    let ch2: AltchaChallenge = client.get(format!("{}/v1/pow/challenge?scope={link_id}", h.base_url)).send().await.unwrap().json().await.unwrap();
-    let ok2 = client.post(format!("{}/v1/links/{link_id}/start", h.base_url)).json(&json!({ "pow": solve_altcha_challenge(&ch2).unwrap() })).send().await.unwrap();
+    let ch2: AltchaChallenge = client
+        .get(format!("{}/v1/pow/challenge?scope={link_id}", h.base_url))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let ok2 = client
+        .post(format!("{}/v1/links/{link_id}/start", h.base_url))
+        .json(&json!({ "pow": solve_altcha_challenge(&ch2).unwrap() }))
+        .send()
+        .await
+        .unwrap();
     assert_eq!(ok2.status(), reqwest::StatusCode::CREATED);
-    let ch3: AltchaChallenge = client.get(format!("{}/v1/pow/challenge?scope={link_id}", h.base_url)).send().await.unwrap().json().await.unwrap();
-    let cap3 = client.post(format!("{}/v1/links/{link_id}/start", h.base_url)).json(&json!({ "pow": solve_altcha_challenge(&ch3).unwrap() })).send().await.unwrap();
-    assert_eq!(cap3.status(), reqwest::StatusCode::TOO_MANY_REQUESTS, "3rd concurrent unpaid start per IP must hit 429");
+    let ch3: AltchaChallenge = client
+        .get(format!("{}/v1/pow/challenge?scope={link_id}", h.base_url))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let cap3 = client
+        .post(format!("{}/v1/links/{link_id}/start", h.base_url))
+        .json(&json!({ "pow": solve_altcha_challenge(&ch3).unwrap() }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(
+        cap3.status(),
+        reqwest::StatusCode::TOO_MANY_REQUESTS,
+        "3rd concurrent unpaid start per IP must hit 429"
+    );
 
     // Admin Kill-Switch revoke -> immediate 409 on GET & POST!
     let rev = client
@@ -870,7 +1149,11 @@ async fn gate_4_and_5_antiphishing_host_lock_signed_checkout_webhook_block_and_a
         .await
         .unwrap();
     assert_eq!(rev.status(), reqwest::StatusCode::OK);
-    let after_rev = client.get(format!("{}/v1/links/{link_id}", h.base_url)).send().await.unwrap();
+    let after_rev = client
+        .get(format!("{}/v1/links/{link_id}", h.base_url))
+        .send()
+        .await
+        .unwrap();
     assert_eq!(after_rev.status(), reqwest::StatusCode::CONFLICT);
 }
 
@@ -882,9 +1165,25 @@ async fn gate_6_to_11_delta_parent_fx_slippage_watchers_reorg_timing_p99_and_web
     let client = reqwest::Client::new();
 
     // Gate 6: Delta Top-Up Parent Auto-Settlement (deadlock-free ORDER BY id ASC!)
-    let rp = bridge_post(&client, &h, "/v1/invoices", &json!({ "usd_cents": 10000, "chain": "base", "asset": "USDC" })).await;
-    let parent_id = rp.json::<Value>().await.unwrap()["id"].as_str().unwrap().to_owned();
-    let p_snap: Value = client.get(format!("{}/v1/checkout/{parent_id}", h.base_url)).send().await.unwrap().json().await.unwrap();
+    let rp = bridge_post(
+        &client,
+        &h,
+        "/v1/invoices",
+        &json!({ "usd_cents": 10000, "chain": "base", "asset": "USDC" }),
+    )
+    .await;
+    let parent_id = rp.json::<Value>().await.unwrap()["id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let p_snap: Value = client
+        .get(format!("{}/v1/checkout/{parent_id}", h.base_url))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
     let p_addr = p_snap["deposit_address"].as_str().unwrap().to_owned();
     let p_exp: u128 = p_snap["expected_atomic"].as_str().unwrap().parse().unwrap();
 
@@ -910,8 +1209,18 @@ async fn gate_6_to_11_delta_parent_fx_slippage_watchers_reorg_timing_p99_and_web
         .await
         .unwrap();
     assert_eq!(under_res["status"], json!("underpaid"));
-    let child_id = under_res["delta_topup_invoice_id"].as_str().unwrap().to_owned();
-    let c_snap: Value = client.get(format!("{}/v1/checkout/{child_id}", h.base_url)).send().await.unwrap().json().await.unwrap();
+    let child_id = under_res["delta_topup_invoice_id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let c_snap: Value = client
+        .get(format!("{}/v1/checkout/{child_id}", h.base_url))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
     let c_exp: u128 = c_snap["expected_atomic"].as_str().unwrap().parse().unwrap();
 
     // Pay Delta Top-Up child -> MUST atomically upgrade BOTH child AND parent to `confirmed` with parent PASETO receipt!
@@ -936,36 +1245,134 @@ async fn gate_6_to_11_delta_parent_fx_slippage_watchers_reorg_timing_p99_and_web
         .await
         .unwrap();
     assert_eq!(child_done["status"], json!("confirmed"));
-    let parent_after = repo::get_invoice_by_id(&pool, &parent_id).await.unwrap().unwrap();
-    assert_eq!(parent_after.status, "confirmed", "paying Delta Top-Up child MUST auto-settle parent!");
+    let parent_after = repo::get_invoice_by_id(&pool, &parent_id)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        parent_after.status, "confirmed",
+        "paying Delta Top-Up child MUST auto-settle parent!"
+    );
     assert_eq!(parent_after.airlock_status, "clean_ready_to_sweep");
-    assert!(verify_signed_receipt(&h.server_pubkey, parent_after.signed_receipt_paseto.as_deref().unwrap()).is_ok());
+    assert!(
+        verify_signed_receipt(
+            &h.server_pubkey,
+            parent_after.signed_receipt_paseto.as_deref().unwrap()
+        )
+        .is_ok()
+    );
 
     // Gate 6B: Zero-Contamination Taint Propagation — if Delta Top-Up child receives OFAC dirty funds on the
     // shared Airlock address, BOTH child AND parent MUST atomically burn (`quarantined_burned`)!
-    let taint_resp = bridge_post(&client, &h, "/v1/invoices", &json!({ "usd_cents": 3000, "chain": "base", "asset": "USDC" })).await;
-    let taint_parent_id = taint_resp.json::<Value>().await.unwrap()["id"].as_str().unwrap().to_owned();
-    let taint_snap: Value = client.get(format!("{}/v1/checkout/{taint_parent_id}", h.base_url)).send().await.unwrap().json().await.unwrap();
+    let taint_resp = bridge_post(
+        &client,
+        &h,
+        "/v1/invoices",
+        &json!({ "usd_cents": 3000, "chain": "base", "asset": "USDC" }),
+    )
+    .await;
+    let taint_parent_id = taint_resp.json::<Value>().await.unwrap()["id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let taint_snap: Value = client
+        .get(format!("{}/v1/checkout/{taint_parent_id}", h.base_url))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
     let taint_addr = taint_snap["deposit_address"].as_str().unwrap().to_owned();
-    let taint_exp: u128 = taint_snap["expected_atomic"].as_str().unwrap().parse().unwrap();
+    let taint_exp: u128 = taint_snap["expected_atomic"]
+        .as_str()
+        .unwrap()
+        .parse()
+        .unwrap();
     let tx_taint_clean = format!("0x{}", "c3".repeat(32));
-    h.txs.write().await.insert(tx_taint_clean.clone(), MockTxEntry { from: CLEAN_SENDER.to_owned(), to: taint_addr.clone(), contract: Some(BASE_USDC_CONTRACT.to_owned()), amount_atomic: taint_exp - 2_000_000, block_ts_unix: OffsetDateTime::now_utc().unix_timestamp() + 60 });
-    let taint_under: Value = client.post(format!("{}/v1/checkout/{taint_parent_id}/txid", h.base_url)).json(&json!({ "tx_hash": tx_taint_clean })).send().await.unwrap().json().await.unwrap();
-    let taint_child_id = taint_under["delta_topup_invoice_id"].as_str().unwrap().to_owned();
+    h.txs.write().await.insert(
+        tx_taint_clean.clone(),
+        MockTxEntry {
+            from: CLEAN_SENDER.to_owned(),
+            to: taint_addr.clone(),
+            contract: Some(BASE_USDC_CONTRACT.to_owned()),
+            amount_atomic: taint_exp - 2_000_000,
+            block_ts_unix: OffsetDateTime::now_utc().unix_timestamp() + 60,
+        },
+    );
+    let taint_under: Value = client
+        .post(format!("{}/v1/checkout/{taint_parent_id}/txid", h.base_url))
+        .json(&json!({ "tx_hash": tx_taint_clean }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let taint_child_id = taint_under["delta_topup_invoice_id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
     let tx_taint_dirty = format!("0x{}", "c4".repeat(32));
-    h.txs.write().await.insert(tx_taint_dirty.clone(), MockTxEntry { from: SANCTIONED_SENDER.to_owned(), to: taint_addr, contract: Some(BASE_USDC_CONTRACT.to_owned()), amount_atomic: 2_000_000, block_ts_unix: OffsetDateTime::now_utc().unix_timestamp() + 60 });
-    let taint_child_res: Value = client.post(format!("{}/v1/checkout/{taint_child_id}/txid", h.base_url)).json(&json!({ "tx_hash": tx_taint_dirty })).send().await.unwrap().json().await.unwrap();
+    h.txs.write().await.insert(
+        tx_taint_dirty.clone(),
+        MockTxEntry {
+            from: SANCTIONED_SENDER.to_owned(),
+            to: taint_addr,
+            contract: Some(BASE_USDC_CONTRACT.to_owned()),
+            amount_atomic: 2_000_000,
+            block_ts_unix: OffsetDateTime::now_utc().unix_timestamp() + 60,
+        },
+    );
+    let taint_child_res: Value = client
+        .post(format!("{}/v1/checkout/{taint_child_id}/txid", h.base_url))
+        .json(&json!({ "tx_hash": tx_taint_dirty }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
     assert_eq!(taint_child_res["status"], json!("quarantined_aml_hold"));
-    let taint_parent_after = repo::get_invoice_by_id(&pool, &taint_parent_id).await.unwrap().unwrap();
-    assert_eq!(taint_parent_after.status, "quarantined_aml_hold", "dirty Delta child MUST quarantine shared-address parent!");
-    assert_eq!(taint_parent_after.airlock_status, "quarantined_burned", "shared Airlock address MUST be burned!");
+    let taint_parent_after = repo::get_invoice_by_id(&pool, &taint_parent_id)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        taint_parent_after.status, "quarantined_aml_hold",
+        "dirty Delta child MUST quarantine shared-address parent!"
+    );
+    assert_eq!(
+        taint_parent_after.airlock_status, "quarantined_burned",
+        "shared Airlock address MUST be burned!"
+    );
 
     // Gate 7: Late-Payment Volatile-Coin FX Slippage Guard (> 2% adverse ETH drop -> Underpaid!)
-    let reth = bridge_post(&client, &h, "/v1/invoices", &json!({ "usd_cents": 10000, "chain": "ethereum", "asset": "ETH" })).await;
-    let eth_id = reth.json::<Value>().await.unwrap()["id"].as_str().unwrap().to_owned();
-    let eth_snap: Value = client.get(format!("{}/v1/checkout/{eth_id}", h.base_url)).send().await.unwrap().json().await.unwrap();
+    let reth = bridge_post(
+        &client,
+        &h,
+        "/v1/invoices",
+        &json!({ "usd_cents": 10000, "chain": "ethereum", "asset": "ETH" }),
+    )
+    .await;
+    let eth_id = reth.json::<Value>().await.unwrap()["id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let eth_snap: Value = client
+        .get(format!("{}/v1/checkout/{eth_id}", h.base_url))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
     let eth_addr = eth_snap["deposit_address"].as_str().unwrap().to_owned();
-    let eth_exp: u128 = eth_snap["expected_atomic"].as_str().unwrap().parse().unwrap();
+    let eth_exp: u128 = eth_snap["expected_atomic"]
+        .as_str()
+        .unwrap()
+        .parse()
+        .unwrap();
     // Force invoice expired AND drop ETH oracle price 5% ($3400 -> $3230)!
     sqlx::query("UPDATE invoices SET status = 'expired', expires_at = NOW() - INTERVAL '5 minutes' WHERE id = $1")
         .bind(&eth_id)
@@ -974,8 +1381,19 @@ async fn gate_6_to_11_delta_parent_fx_slippage_watchers_reorg_timing_p99_and_web
         .unwrap();
     let now_u64 = u64::try_from(OffsetDateTime::now_utc().unix_timestamp().max(0)).unwrap_or(0);
     let mut dropped = h.state.oracle.snapshot().quotes.clone();
-    dropped.insert(Asset::Eth, OracleQuote { asset: Asset::Eth, price_usd_micros: 3_230_000_000, updated_at_unix: now_u64, source: "drop".to_owned() });
-    h.state.oracle.update(OracleSnapshot { quotes: dropped, refreshed_at_unix: now_u64 });
+    dropped.insert(
+        Asset::Eth,
+        OracleQuote {
+            asset: Asset::Eth,
+            price_usd_micros: 3_230_000_000,
+            updated_at_unix: now_u64,
+            source: "drop".to_owned(),
+        },
+    );
+    h.state.oracle.update(OracleSnapshot {
+        quotes: dropped,
+        refreshed_at_unix: now_u64,
+    });
 
     let tx_eth = format!("0x{}", "d1".repeat(32));
     h.txs.write().await.insert(
@@ -997,14 +1415,38 @@ async fn gate_6_to_11_delta_parent_fx_slippage_watchers_reorg_timing_p99_and_web
         .json()
         .await
         .unwrap();
-    assert_eq!(late_eth["status"], json!("underpaid"), "late volatile payment after 5% FX drop MUST be underpaid!");
+    assert_eq!(
+        late_eth["status"],
+        json!("underpaid"),
+        "late volatile payment after 5% FX drop MUST be underpaid!"
+    );
 
     // Gate 8: Expiry Sweeper + Demand Poller + Post-Confirmation Reorg Monitor ($600 order!)
-    let r_big = bridge_post(&client, &h, "/v1/invoices", &json!({ "usd_cents": 60000, "chain": "base", "asset": "USDC" })).await;
-    let big_id = r_big.json::<Value>().await.unwrap()["id"].as_str().unwrap().to_owned();
-    let big_snap: Value = client.get(format!("{}/v1/checkout/{big_id}", h.base_url)).send().await.unwrap().json().await.unwrap();
+    let r_big = bridge_post(
+        &client,
+        &h,
+        "/v1/invoices",
+        &json!({ "usd_cents": 60000, "chain": "base", "asset": "USDC" }),
+    )
+    .await;
+    let big_id = r_big.json::<Value>().await.unwrap()["id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let big_snap: Value = client
+        .get(format!("{}/v1/checkout/{big_id}", h.base_url))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
     let big_addr = big_snap["deposit_address"].as_str().unwrap().to_owned();
-    let big_exp: u128 = big_snap["expected_atomic"].as_str().unwrap().parse().unwrap();
+    let big_exp: u128 = big_snap["expected_atomic"]
+        .as_str()
+        .unwrap()
+        .parse()
+        .unwrap();
     let tx_big = format!("0x{}", "e1".repeat(32));
     h.txs.write().await.insert(
         tx_big,
@@ -1018,28 +1460,67 @@ async fn gate_6_to_11_delta_parent_fx_slippage_watchers_reorg_timing_p99_and_web
     );
     // Demand poller discovers & settles the $600 Base USDC tx automatically!
     let polled = watcher::run_demand_poller_once(&h.state).await.unwrap();
-    assert!(polled >= 1, "demand poller must discover & settle active invoice");
-    assert_eq!(repo::get_invoice_by_id(&pool, &big_id).await.unwrap().unwrap().status, "confirmed");
+    assert!(
+        polled >= 1,
+        "demand poller must discover & settle active invoice"
+    );
+    assert_eq!(
+        repo::get_invoice_by_id(&pool, &big_id)
+            .await
+            .unwrap()
+            .unwrap()
+            .status,
+        "confirmed"
+    );
 
     // Simulate 2-of-2 block reorg -> Reorg Monitor moves $600 invoice to `reorged_hold` + writes `reorg_suspense`!
     h.reorged_flag.store(true, Ordering::SeqCst);
     let reorged = watcher::run_reorg_monitor_once(&h.state).await.unwrap();
     assert_eq!(reorged, 1);
-    assert_eq!(repo::get_invoice_by_id(&pool, &big_id).await.unwrap().unwrap().status, "reorged_hold");
-    let susp_cnt: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM ledger_entries WHERE invoice_id = $1 AND account = 'reorg_suspense'")
-        .bind(&big_id)
-        .fetch_one(&pool)
-        .await
-        .unwrap();
+    assert_eq!(
+        repo::get_invoice_by_id(&pool, &big_id)
+            .await
+            .unwrap()
+            .unwrap()
+            .status,
+        "reorged_hold"
+    );
+    let susp_cnt: i64 = sqlx::query_scalar(
+        "SELECT COUNT(*) FROM ledger_entries WHERE invoice_id = $1 AND account = 'reorg_suspense'",
+    )
+    .bind(&big_id)
+    .fetch_one(&pool)
+    .await
+    .unwrap();
     assert_eq!(susp_cnt, 1);
 
     // Expiry sweeper expires a stale invoice cleanly
-    let r_exp = bridge_post(&client, &h, "/v1/invoices", &json!({ "usd_cents": 1200, "chain": "base", "asset": "USDC" })).await;
-    let exp_id = r_exp.json::<Value>().await.unwrap()["id"].as_str().unwrap().to_owned();
-    sqlx::query("UPDATE invoices SET expires_at = NOW() - INTERVAL '1 minute' WHERE id = $1").bind(&exp_id).execute(&pool).await.unwrap();
+    let r_exp = bridge_post(
+        &client,
+        &h,
+        "/v1/invoices",
+        &json!({ "usd_cents": 1200, "chain": "base", "asset": "USDC" }),
+    )
+    .await;
+    let exp_id = r_exp.json::<Value>().await.unwrap()["id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    sqlx::query("UPDATE invoices SET expires_at = NOW() - INTERVAL '1 minute' WHERE id = $1")
+        .bind(&exp_id)
+        .execute(&pool)
+        .await
+        .unwrap();
     let expired_n = watcher::run_expiry_sweeper_once(&h.state).await.unwrap();
     assert!(expired_n >= 1);
-    assert_eq!(repo::get_invoice_by_id(&pool, &exp_id).await.unwrap().unwrap().status, "expired");
+    assert_eq!(
+        repo::get_invoice_by_id(&pool, &exp_id)
+            .await
+            .unwrap()
+            .unwrap()
+            .status,
+        "expired"
+    );
 
     // Gate 9: Constant-time unknown admin username runs real dummy Argon2id (>= 5ms)
     let t_adm = Instant::now();
@@ -1050,7 +1531,10 @@ async fn gate_6_to_11_delta_parent_fx_slippage_watchers_reorg_timing_p99_and_web
         .await
         .unwrap();
     assert_eq!(r_unk.status(), reqwest::StatusCode::UNAUTHORIZED);
-    assert!(t_adm.elapsed() >= Duration::from_millis(5), "unknown admin must execute dummy Argon2id work");
+    assert!(
+        t_adm.elapsed() >= Duration::from_millis(5),
+        "unknown admin must execute dummy Argon2id work"
+    );
 
     // Gate 10: POST /v1/invoices P99 < 15ms with Airlock HD derivation + 256 KiB ThreatBloom!
     assert_eq!(h.state.threat_bloom.load().byte_len(), BLOOM_BYTES);
@@ -1084,30 +1568,75 @@ async fn gate_6_to_11_delta_parent_fx_slippage_watchers_reorg_timing_p99_and_web
     let p95 = times_us[94];
     let p99 = times_us[98];
     let max = times_us[99];
-    println!("BENCH_V54_AIRLOCK_HD_POST_V1_INVOICES: n=100 p50_us={p50} p95_us={p95} p99_us={p99} max_us={max}");
-    assert!(p99 < 15_000, "v5.4 Airlock HD POST /v1/invoices P99 {p99}us exceeded 15ms budget!");
+    println!(
+        "BENCH_V54_AIRLOCK_HD_POST_V1_INVOICES: n=100 p50_us={p50} p95_us={p95} p99_us={p99} max_us={max}"
+    );
+    assert!(
+        p99 < 15_000,
+        "v5.4 Airlock HD POST /v1/invoices P99 {p99}us exceeded 15ms budget!"
+    );
 
     // Gate 11: Strict SHA-256 CSP (zero 'unsafe-inline'), zero DOM XSS sinks, and Back/bfcache resilience on embedded HTML!
     for path in ["/pay/inv_test", "/l/lnk_test", "/admin"] {
-        let resp = client.get(format!("{}{path}", h.base_url)).send().await.unwrap();
+        let resp = client
+            .get(format!("{}{path}", h.base_url))
+            .send()
+            .await
+            .unwrap();
         assert_eq!(resp.status(), reqwest::StatusCode::OK);
-        let csp = resp.headers().get("content-security-policy").unwrap().to_str().unwrap().to_owned();
+        let csp = resp
+            .headers()
+            .get("content-security-policy")
+            .unwrap()
+            .to_str()
+            .unwrap()
+            .to_owned();
         assert!(csp.contains("sha256-"), "missing SHA-256 CSP on {path}");
-        assert!(!csp.contains("unsafe-inline"), "unsafe-inline forbidden on {path}");
+        assert!(
+            !csp.contains("unsafe-inline"),
+            "unsafe-inline forbidden on {path}"
+        );
         let body = resp.text().await.unwrap();
         assert!(!body.contains("innerHTML"), "innerHTML forbidden on {path}");
-        assert!(!body.contains(" style=\""), "inline style attribute forbidden under strict CSP on {path}");
-        assert!(!body.contains(" onclick=\""), "inline onclick attribute forbidden under strict CSP on {path}");
+        assert!(
+            !body.contains(" style=\""),
+            "inline style attribute forbidden under strict CSP on {path}"
+        );
+        assert!(
+            !body.contains(" onclick=\""),
+            "inline onclick attribute forbidden under strict CSP on {path}"
+        );
         if path == "/pay/inv_test" {
-            assert!(body.contains("visibilitychange"), "checkout must resync on tab visibilitychange");
-            assert!(body.contains("pageshow"), "checkout must resync on bfcache pageshow");
-            assert!(body.contains("cpMemo"), "checkout must provide TON Memo copy button");
-            assert!(body.contains("backBtn"), "checkout must provide safe pre-settlement return button");
-            assert!(body.contains("aria-label=\"TXID / Hash\""), "txInput must have accessible label");
+            assert!(
+                body.contains("visibilitychange"),
+                "checkout must resync on tab visibilitychange"
+            );
+            assert!(
+                body.contains("pageshow"),
+                "checkout must resync on bfcache pageshow"
+            );
+            assert!(
+                body.contains("cpMemo"),
+                "checkout must provide TON Memo copy button"
+            );
+            assert!(
+                body.contains("backBtn"),
+                "checkout must provide safe pre-settlement return button"
+            );
+            assert!(
+                body.contains("aria-label=\"TXID / Hash\""),
+                "txInput must have accessible label"
+            );
         }
         if path == "/l/lnk_test" {
-            assert!(body.contains("pageshow"), "payment link must reset button state on bfcache pageshow");
-            assert!(body.contains("for=\"usd\""), "payment link label must pair with #usd input");
+            assert!(
+                body.contains("pageshow"),
+                "payment link must reset button state on bfcache pageshow"
+            );
+            assert!(
+                body.contains("for=\"usd\""),
+                "payment link label must pair with #usd input"
+            );
         }
     }
 }

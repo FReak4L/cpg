@@ -194,7 +194,12 @@ pub fn evaluate_risk(
         _ => RiskBand::Red,
     };
 
-    RiskVerdict { score: capped, band, hard_veto, reasons }
+    RiskVerdict {
+        score: capped,
+        band,
+        hard_veto,
+        reasons,
+    }
 }
 
 #[cfg(test)]
@@ -204,7 +209,10 @@ mod tests {
     #[test]
     fn risk_engine_hard_veto_overrides_cex_allowlist_and_cex_attenuates_noisy_signals() {
         // 1. Clean self-custody buyer -> Green (score 0)
-        let clean = evaluate_risk(&OnChainRiskSignals::default(), &BehavioralRiskSignals::default());
+        let clean = evaluate_risk(
+            &OnChainRiskSignals::default(),
+            &BehavioralRiskSignals::default(),
+        );
         assert_eq!(clean.score, 0);
         assert_eq!(clean.band, RiskBand::Green);
         assert!(!clean.band.requires_quarantine());

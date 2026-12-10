@@ -28,7 +28,9 @@ pub enum ChainError {
     WrongRecipient,
     #[error("pre-invoice transaction rejected (tx timestamp precedes invoice creation)")]
     PreInvoiceTx,
-    #[error("required finality depth not yet reached (tx_block={tx_block}, finalized_block={finalized_block})")]
+    #[error(
+        "required finality depth not yet reached (tx_block={tx_block}, finalized_block={finalized_block})"
+    )]
     FinalityNotReached { tx_block: u64, finalized_block: u64 },
     #[error("reorged or removed on-chain log rejected")]
     LogRemoved,

@@ -77,7 +77,8 @@ pub fn verify_wallet_manifest(
         .map_err(|_| CryptoError::InvalidKey("invalid Ed25519 root pubkey"))?;
     let sig = Signature::from_bytes(signature_bytes);
     let digest = domain_digest(WALLETS_DOMAIN, manifest_bytes);
-    vk.verify(&digest, &sig).map_err(|_| CryptoError::InvalidSignature)
+    vk.verify(&digest, &sig)
+        .map_err(|_| CryptoError::InvalidSignature)
 }
 
 /// Signs an Accsell <-> `CryptoPay` bridge or webhook request (`method`, `path`, `body`, `timestamp`, `nonce`).
@@ -124,8 +125,15 @@ pub fn verify_bridge_request(
     hex::decode_to_slice(&headers.signature_hex, &mut sig_arr)
         .map_err(|_| CryptoError::InvalidSignature)?;
     let sig = Signature::from_bytes(&sig_arr);
-    let msg = bridge_signing_digest(method, path, body, headers.timestamp_unix, &headers.nonce_hex);
-    vk.verify(&msg, &sig).map_err(|_| CryptoError::InvalidSignature)?;
+    let msg = bridge_signing_digest(
+        method,
+        path,
+        body,
+        headers.timestamp_unix,
+        &headers.nonce_hex,
+    );
+    vk.verify(&msg, &sig)
+        .map_err(|_| CryptoError::InvalidSignature)?;
 
     // Only insert into replay cache AFTER signature is verified so unauthenticated spam cannot pollute cache!
     replay_cache.check_and_insert(&headers.nonce_hex, now_unix)
@@ -202,17 +210,42 @@ mod tests {
         );
         let mut cache = NonceReplayCache::new();
 
-        verify_bridge_request(&pubkey, "POST", "/v1/invoices", b"{\"usd_cents\":1000}", &hdrs, now + 5, &mut cache).unwrap();
+        verify_bridge_request(
+            &pubkey,
+            "POST",
+            "/v1/invoices",
+            b"{\"usd_cents\":1000}",
+            &hdrs,
+            now + 5,
+            &mut cache,
+        )
+        .unwrap();
 
         // Exact replay MUST fail
         assert!(matches!(
-            verify_bridge_request(&pubkey, "POST", "/v1/invoices", b"{\"usd_cents\":1000}", &hdrs, now + 6, &mut cache),
+            verify_bridge_request(
+                &pubkey,
+                "POST",
+                "/v1/invoices",
+                b"{\"usd_cents\":1000}",
+                &hdrs,
+                now + 6,
+                &mut cache
+            ),
             Err(CryptoError::ReplayDetected)
         ));
 
         // Skewed timestamp (>300s) MUST fail
         assert!(matches!(
-            verify_bridge_request(&pubkey, "POST", "/v1/invoices", b"{\"usd_cents\":1000}", &hdrs, now + 301, &mut cache),
+            verify_bridge_request(
+                &pubkey,
+                "POST",
+                "/v1/invoices",
+                b"{\"usd_cents\":1000}",
+                &hdrs,
+                now + 301,
+                &mut cache
+            ),
             Err(CryptoError::TimestampSkewed)
         ));
 
@@ -223,7 +256,15 @@ mod tests {
             signature_hex: hdrs.signature_hex.clone(),
         };
         assert!(matches!(
-            verify_bridge_request(&pubkey, "POST", "/v1/invoices", b"{}", &extreme, now, &mut cache),
+            verify_bridge_request(
+                &pubkey,
+                "POST",
+                "/v1/invoices",
+                b"{}",
+                &extreme,
+                now,
+                &mut cache
+            ),
             Err(CryptoError::TimestampSkewed)
         ));
     }

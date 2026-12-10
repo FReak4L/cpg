@@ -100,7 +100,9 @@ pub struct FeeStore {
 
 impl FeeStore {
     pub fn new() -> Self {
-        Self { inner: ArcSwap::from_pointee(FeeSnapshot::default()) }
+        Self {
+            inner: ArcSwap::from_pointee(FeeSnapshot::default()),
+        }
     }
 
     pub fn snapshot(&self) -> Arc<FeeSnapshot> {
@@ -131,19 +133,26 @@ pub struct RailFeeEstimate {
 
 /// Parses an EVM hex quantity (`"0x2faf080"`) into `u128`.
 pub fn parse_evm_hex_u128(raw: &str) -> Result<u128, ChainError> {
-    let hex = raw.trim().strip_prefix("0x").or_else(|| raw.trim().strip_prefix("0X")).unwrap_or(raw.trim());
+    let hex = raw
+        .trim()
+        .strip_prefix("0x")
+        .or_else(|| raw.trim().strip_prefix("0X"))
+        .unwrap_or(raw.trim());
     if hex.is_empty() || hex.len() > 32 {
         return Err(ChainError::InvalidAbiData("invalid EVM hex quantity"));
     }
-    u128::from_str_radix(hex, 16).map_err(|_| ChainError::InvalidAbiData("malformed EVM hex quantity"))
+    u128::from_str_radix(hex, 16)
+        .map_err(|_| ChainError::InvalidAbiData("malformed EVM hex quantity"))
 }
 
 /// Extracts `(getEnergyFee, getTransactionFee)` from TRON `/wallet/getchainparameters` JSON.
 pub fn parse_tron_chain_parameters(body: &Value) -> Result<(u64, u64), ChainError> {
-    let params = body
-        .get("chainParameter")
-        .and_then(Value::as_array)
-        .ok_or(ChainError::InvalidAbiData("missing TRON chainParameter array"))?;
+    let params =
+        body.get("chainParameter")
+            .and_then(Value::as_array)
+            .ok_or(ChainError::InvalidAbiData(
+                "missing TRON chainParameter array",
+            ))?;
     let mut energy_fee: Option<u64> = None;
     let mut tx_fee: Option<u64> = None;
     for entry in params {
@@ -175,7 +184,10 @@ pub async fn fetch_evm_gas_price_wei(
                 .json(&json!({"jsonrpc": "2.0", "id": 1, "method": "eth_gasPrice", "params": []}))
                 .send()
                 .await
-                .map_err(|e| ChainError::RpcTransport { provider: pname.clone(), detail: e.to_string() })?;
+                .map_err(|e| ChainError::RpcTransport {
+                    provider: pname.clone(),
+                    detail: e.to_string(),
+                })?;
             let body: Value = read_bounded_json(resp, &pname, MAX_RPC_RESPONSE_BYTES).await?;
             let hex = body
                 .get("result")
@@ -194,7 +206,9 @@ pub async fn fetch_evm_gas_price_wei(
         }
     }
     if samples.is_empty() {
-        return Err(ChainError::InvalidAbiData("no EVM RPC returned valid eth_gasPrice"));
+        return Err(ChainError::InvalidAbiData(
+            "no EVM RPC returned valid eth_gasPrice",
+        ));
     }
     samples.sort_unstable();
     Ok(samples[samples.len() / 2])
@@ -215,7 +229,10 @@ pub async fn fetch_tron_chain_parameters(
                 .get(&url)
                 .send()
                 .await
-                .map_err(|e| ChainError::RpcTransport { provider: pname.clone(), detail: e.to_string() })?;
+                .map_err(|e| ChainError::RpcTransport {
+                    provider: pname.clone(),
+                    detail: e.to_string(),
+                })?;
             let body: Value = read_bounded_json(resp, &pname, MAX_RPC_RESPONSE_BYTES).await?;
             parse_tron_chain_parameters(&body)
         });
@@ -230,11 +247,16 @@ pub async fn fetch_tron_chain_parameters(
         }
     }
     if energy_samples.is_empty() {
-        return Err(ChainError::InvalidAbiData("no TRON RPC returned valid chain parameters"));
+        return Err(ChainError::InvalidAbiData(
+            "no TRON RPC returned valid chain parameters",
+        ));
     }
     energy_samples.sort_unstable();
     tx_samples.sort_unstable();
-    Ok((energy_samples[energy_samples.len() / 2], tx_samples[tx_samples.len() / 2]))
+    Ok((
+        energy_samples[energy_samples.len() / 2],
+        tx_samples[tx_samples.len() / 2],
+    ))
 }
 
 /// Polls one chain's live on-chain fee parameters (returns `None` on transient transport failure).
@@ -300,11 +322,11 @@ fn oracle_price_or_fallback(oracle_snap: &OracleSnapshot, asset: Asset, fallback
 
 const fn fallback_evm_gas_price_wei(chain: Chain) -> u128 {
     match chain {
-        Chain::Bsc => GWEI,               // 1 Gwei baseline
-        Chain::Arbitrum => 50_000_000,    // 0.05 Gwei baseline
-        Chain::Base => 20_000_000,        // 0.02 Gwei baseline
-        Chain::Polygon => 50 * GWEI,      // 50 Gwei baseline
-        Chain::Ethereum => 10 * GWEI,     // 10 Gwei baseline
+        Chain::Bsc => GWEI,            // 1 Gwei baseline
+        Chain::Arbitrum => 50_000_000, // 0.05 Gwei baseline
+        Chain::Base => 20_000_000,     // 0.02 Gwei baseline
+        Chain::Polygon => 50 * GWEI,   // 50 Gwei baseline
+        Chain::Ethereum => 10 * GWEI,  // 10 Gwei baseline
         Chain::Tron | Chain::Ton => 0,
     }
 }
@@ -324,10 +346,10 @@ const fn evm_transfer_gas_units(spec: &RailSpec) -> u128 {
 const fn classify_evm_congestion(chain: Chain, gas_price_wei: u128) -> CongestionLevel {
     let (med, high) = match chain {
         Chain::Bsc => (3 * GWEI, 15 * GWEI),
-        Chain::Arbitrum => (100_000_000, GWEI),          // 0.1 / 1.0 Gwei
-        Chain::Base => (50_000_000, 500_000_000),        // 0.05 / 0.5 Gwei
-        Chain::Polygon => (120 * GWEI, 400 * GWEI),      // 120 / 400 Gwei
-        Chain::Ethereum => (15 * GWEI, 50 * GWEI),       // 15 / 50 Gwei
+        Chain::Arbitrum => (100_000_000, GWEI), // 0.1 / 1.0 Gwei
+        Chain::Base => (50_000_000, 500_000_000), // 0.05 / 0.5 Gwei
+        Chain::Polygon => (120 * GWEI, 400 * GWEI), // 120 / 400 Gwei
+        Chain::Ethereum => (15 * GWEI, 50 * GWEI), // 15 / 50 Gwei
         Chain::Tron | Chain::Ton => (u128::MAX, u128::MAX),
     };
     if gas_price_wei >= high {
@@ -383,12 +405,20 @@ pub fn estimate_rail_fee(
         .filter(|s| now_unix.saturating_sub(s.updated_at_unix) <= max_fee_age_secs);
 
     let (fee_micros_u128, chain_cong, fee_source, updated_at) = if spec.rail.chain.is_evm() {
-        let (gas_wei, src, ts) = match live_sample.and_then(|s| s.gas_price_wei.map(|w| (w, s.source, s.updated_at_unix))) {
+        let (gas_wei, src, ts) = match live_sample
+            .and_then(|s| s.gas_price_wei.map(|w| (w, s.source, s.updated_at_unix)))
+        {
             Some(v) => v,
-            None => (fallback_evm_gas_price_wei(spec.rail.chain), FeeSource::FallbackEstimate, 0),
+            None => (
+                fallback_evm_gas_price_wei(spec.rail.chain),
+                FeeSource::FallbackEstimate,
+                0,
+            ),
         };
         let gas_coin_price = match spec.rail.chain {
-            Chain::Bsc => oracle_price_or_fallback(oracle_snap, Asset::Bnb, FALLBACK_BNB_USD_MICROS),
+            Chain::Bsc => {
+                oracle_price_or_fallback(oracle_snap, Asset::Bnb, FALLBACK_BNB_USD_MICROS)
+            }
             Chain::Polygon => FALLBACK_POL_USD_MICROS,
             _ => oracle_price_or_fallback(oracle_snap, Asset::Eth, FALLBACK_ETH_USD_MICROS),
         };
@@ -397,10 +427,22 @@ pub fn estimate_rail_fee(
             .saturating_mul(gas_units)
             .saturating_mul(gas_coin_price)
             .div_ceil(WEI_PER_ETH);
-        (fee_micros, classify_evm_congestion(spec.rail.chain, gas_wei), src, ts)
+        (
+            fee_micros,
+            classify_evm_congestion(spec.rail.chain, gas_wei),
+            src,
+            ts,
+        )
     } else if spec.rail.chain == Chain::Tron {
         let (energy_sun, tx_sun, src, ts) = match live_sample.and_then(|s| {
-            s.tron_energy_fee_sun.map(|ef| (ef, s.tron_tx_fee_sun.unwrap_or(1_000), s.source, s.updated_at_unix))
+            s.tron_energy_fee_sun.map(|ef| {
+                (
+                    ef,
+                    s.tron_tx_fee_sun.unwrap_or(1_000),
+                    s.source,
+                    s.updated_at_unix,
+                )
+            })
         }) {
             Some(v) => v,
             None => (210, 1_000, FeeSource::FallbackEstimate, 0),
@@ -413,7 +455,9 @@ pub fn estimate_rail_fee(
                 .saturating_add(u128::from(tx_sun).saturating_mul(345))
         } else {
             // Native TRX transfer (270 bytes + 1 TRX fresh account activation floor).
-            u128::from(tx_sun).saturating_mul(270).saturating_add(SUN_PER_TRX)
+            u128::from(tx_sun)
+                .saturating_mul(270)
+                .saturating_add(SUN_PER_TRX)
         };
         let fee_micros = fee_sun.saturating_mul(trx_price).div_ceil(SUN_PER_TRX);
         let cong = if energy_sun >= 450 {
@@ -434,7 +478,7 @@ pub fn estimate_rail_fee(
         let nanotons: u128 = if spec.contract.is_some() {
             35_000_000 // ~0.035 TON net Jetton transfer gas
         } else {
-            5_500_000  // ~0.0055 TON native transfer gas
+            5_500_000 // ~0.0055 TON native transfer gas
         };
         let fee_micros = nanotons.saturating_mul(ton_price).div_ceil(NANOTON_PER_TON);
         let cong = if best_rpc_latency_ms >= 1_200 {
@@ -480,10 +524,18 @@ mod tests {
         ] {
             quotes.insert(
                 asset,
-                OracleQuote { asset, price_usd_micros: price, updated_at_unix: now, source: "test".to_owned() },
+                OracleQuote {
+                    asset,
+                    price_usd_micros: price,
+                    updated_at_unix: now,
+                    source: "test".to_owned(),
+                },
             );
         }
-        OracleSnapshot { quotes, refreshed_at_unix: now }
+        OracleSnapshot {
+            quotes,
+            refreshed_at_unix: now,
+        }
     }
 
     #[test]
@@ -507,14 +559,22 @@ mod tests {
                 {"key": "getTransactionFee", "value": 1000}
             ]
         });
-        assert_eq!(parse_tron_chain_parameters(&tron_json).unwrap(), (100, 1_000));
+        assert_eq!(
+            parse_tron_chain_parameters(&tron_json).unwrap(),
+            (100, 1_000)
+        );
     }
 
     #[test]
     fn bsc_quiet_vs_congested_fee_and_eta_shift_accurately() {
         let now = 1_750_000_000;
         let oracle = sample_oracle(now);
-        let bsc_usdt = PaymentRail { chain: Chain::Bsc, asset: Asset::Usdt }.spec().unwrap();
+        let bsc_usdt = PaymentRail {
+            chain: Chain::Bsc,
+            asset: Asset::Usdt,
+        }
+        .spec()
+        .unwrap();
 
         // Quiet BSC (0.05 Gwei -> ~$0.002 -> "<$0.01", low congestion, 4s ETA)
         let mut quiet_snap = FeeSnapshot::default();
@@ -529,7 +589,14 @@ mod tests {
                 source: FeeSource::LiveRpc,
             },
         );
-        let q = estimate_rail_fee(bsc_usdt, &quiet_snap, &oracle, 45, now, MAX_FEE_SAMPLE_AGE_SECS);
+        let q = estimate_rail_fee(
+            bsc_usdt,
+            &quiet_snap,
+            &oracle,
+            45,
+            now,
+            MAX_FEE_SAMPLE_AGE_SECS,
+        );
         assert_eq!(q.congestion, CongestionLevel::Low);
         assert_eq!(q.fee_source, FeeSource::LiveRpc);
         assert_eq!(q.fee_display, "<$0.01");
@@ -548,7 +615,14 @@ mod tests {
                 source: FeeSource::LiveRpc,
             },
         );
-        let b = estimate_rail_fee(bsc_usdt, &busy_snap, &oracle, 45, now, MAX_FEE_SAMPLE_AGE_SECS);
+        let b = estimate_rail_fee(
+            bsc_usdt,
+            &busy_snap,
+            &oracle,
+            45,
+            now,
+            MAX_FEE_SAMPLE_AGE_SECS,
+        );
         assert_eq!(b.congestion, CongestionLevel::High);
         assert!(b.fee_usd_micros > 5_000_000);
         assert_eq!(b.fee_display, "$5.07");

@@ -12,9 +12,7 @@ use sqlx::PgPool;
 use tokio::sync::{Mutex, RwLock, broadcast};
 
 use crate::config::{RiskRuntimeConfig, RuntimeKeys, WalletRegistry};
-use crate::guards::{
-    GcraRateLimiter, NegativeTxidCache, SseConnectionTracker, TxidSingleflight,
-};
+use crate::guards::{GcraRateLimiter, NegativeTxidCache, SseConnectionTracker, TxidSingleflight};
 
 /// Real-time invoice update pushed to connected SSE clients (bounded channel cap = 128).
 #[derive(Debug, Clone)]

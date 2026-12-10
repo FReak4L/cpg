@@ -39,7 +39,10 @@ fn golden_v1_accsell_gateway_outcome_strings_and_late_grace_invariant() {
     ];
     for (variant, expected_json) in cases {
         let serialized = serde_json::to_string(&variant).expect("serialize outcome");
-        assert_eq!(serialized, expected_json, "frozen v1 outcome wire string changed");
+        assert_eq!(
+            serialized, expected_json,
+            "frozen v1 outcome wire string changed"
+        );
         let parsed: AccsellGatewayOutcome =
             serde_json::from_str(expected_json).expect("deserialize outcome");
         assert_eq!(parsed, variant);
@@ -247,7 +250,11 @@ fn golden_v1_embedded_webui_size_budget_and_strict_csp_hygiene() {
         "embedded WebUI raw byte budget exceeded: {total_bytes} >= 65536"
     );
 
-    for (name, html) in [("checkout.html", checkout), ("admin.html", admin), ("link.html", link)] {
+    for (name, html) in [
+        ("checkout.html", checkout),
+        ("admin.html", admin),
+        ("link.html", link),
+    ] {
         assert!(
             !html.contains("http://") && !html.contains("https://"),
             "{name} MUST contain zero external http(s):// URLs (strict zero-CDN CSP)"

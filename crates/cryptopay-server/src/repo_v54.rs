@@ -5,8 +5,6 @@
 //! - Hardened Payment Links (`paid_uses`, `max_active_unpaid`, `expires_at`, instant Kill-Switch)
 //! - Background Expiry Sweeper (`15s`), Post-Confirmation Reorg Reversal (`reorg_suspense`), & Feed Upserts
 
-use time::OffsetDateTime;
-use time::format_description::well_known::Rfc3339;
 use cryptopay_crypto::{derive_evm_child, derive_tron_child, generate_opaque_id};
 use cryptopay_risk::{
     ParsedThreatRecords, PermissiveFeedSpec, RiskVerdict, ThreatBloom, normalize_addr, normalize_ip,
@@ -14,6 +12,8 @@ use cryptopay_risk::{
 use cryptopay_types::{AtomicAmount, CanonicalAddress, Chain, InvoiceState};
 use serde::{Deserialize, Serialize};
 use sqlx::{PgPool, Postgres, Row, Transaction};
+use time::OffsetDateTime;
+use time::format_description::well_known::Rfc3339;
 use uuid::Uuid;
 
 use crate::config::{RuntimeKeys, WalletRegistry};
@@ -33,7 +33,13 @@ pub async fn allocate_airlock_hd_address_tx(
     let Some(xpub) = wallets.airlock_hd_xpub(chain) else {
         return Ok(None);
     };
-    let family = if chain.is_evm() { "evm" } else if chain == Chain::Tron { "tron" } else { return Ok(None) };
+    let family = if chain.is_evm() {
+        "evm"
+    } else if chain == Chain::Tron {
+        "tron"
+    } else {
+        return Ok(None);
+    };
     let idx: i32 = sqlx::query_scalar(
         "UPDATE hd_derivation_counters SET next_index = next_index + 1, updated_at = NOW() \
          WHERE chain_family = $1 RETURNING next_index - 1",
@@ -60,7 +66,8 @@ pub async fn insert_risk_assessment_tx(
     verdict: &RiskVerdict,
     sources: &[String],
 ) -> Result<(), ServerError> {
-    let reasons_json = serde_json::to_value(&verdict.reasons).unwrap_or_else(|_| serde_json::json!([]));
+    let reasons_json =
+        serde_json::to_value(&verdict.reasons).unwrap_or_else(|_| serde_json::json!([]));
     let sources_json = serde_json::to_value(sources).unwrap_or_else(|_| serde_json::json!([]));
     sqlx::query(
         "INSERT INTO risk_assessments (invoice_id, phase, chain, sender_address, score, band, hard_veto, reasons_json, sources_json) \
@@ -90,8 +97,16 @@ pub async fn record_prescreen_assessment(
     sources: &[String],
 ) -> Result<(), ServerError> {
     let mut tx = pool.begin().await?;
-    insert_risk_assessment_tx(&mut tx, invoice_id, "pre_screen", chain, Some(sender_address), verdict, sources)
-        .await?;
+    insert_risk_assessment_tx(
+        &mut tx,
+        invoice_id,
+        "pre_screen",
+        chain,
+        Some(sender_address),
+        verdict,
+        sources,
+    )
+    .await?;
     tx.commit().await?;
     Ok(())
 }
@@ -132,12 +147,11 @@ pub async fn is_verified_cex_address(
 
 /// Checks whether a normalized lowercase ASCII domain is present in PG16 `threat_domains`.
 pub async fn is_threat_domain(pool: &PgPool, domain_norm: &str) -> Result<bool, ServerError> {
-    let hit: bool = sqlx::query_scalar(
-        "SELECT EXISTS (SELECT 1 FROM threat_domains WHERE domain_norm = $1)",
-    )
-    .bind(domain_norm)
-    .fetch_one(pool)
-    .await?;
+    let hit: bool =
+        sqlx::query_scalar("SELECT EXISTS (SELECT 1 FROM threat_domains WHERE domain_norm = $1)")
+            .bind(domain_norm)
+            .fetch_one(pool)
+            .await?;
     Ok(hit)
 }
 
@@ -145,14 +159,15 @@ pub async fn is_threat_domain(pool: &PgPool, domain_norm: &str) -> Result<bool, 
 /// Returns `(is_malicious_or_drop, is_tor_or_proxy)`.
 pub async fn lookup_threat_ip(pool: &PgPool, raw_ip: &str) -> Result<(bool, bool), ServerError> {
     let norm = normalize_ip(raw_ip);
-    let cats: Vec<String> = sqlx::query_scalar(
-        "SELECT DISTINCT category FROM threat_ip_cidrs WHERE cidr >>= $1::inet",
-    )
-    .bind(&norm)
-    .fetch_all(pool)
-    .await
-    .unwrap_or_default();
-    let bad = cats.iter().any(|c| c == "malicious" || c == "spamhaus_drop");
+    let cats: Vec<String> =
+        sqlx::query_scalar("SELECT DISTINCT category FROM threat_ip_cidrs WHERE cidr >>= $1::inet")
+            .bind(&norm)
+            .fetch_all(pool)
+            .await
+            .unwrap_or_default();
+    let bad = cats
+        .iter()
+        .any(|c| c == "malicious" || c == "spamhaus_drop");
     let tor = cats.iter().any(|c| c == "tor_exit" || c == "proxy");
     Ok((bad, tor))
 }
@@ -187,7 +202,9 @@ pub async fn create_hardened_payment_link(
 ) -> Result<PaymentLinkRow, ServerError> {
     let id = generate_opaque_id("lnk")?;
     let min_c = min_usd_cents.unwrap_or(100).clamp(100, 100_000_000);
-    let max_c = max_usd_cents.unwrap_or(10_000_000).clamp(min_c, 100_000_000);
+    let max_c = max_usd_cents
+        .unwrap_or(10_000_000)
+        .clamp(min_c, 100_000_000);
     let max_unpaid = max_active_unpaid.unwrap_or(3).clamp(1, 50);
     sqlx::query(
         "INSERT INTO payment_links (id, merchant_id, title, description, fixed_usd_cents, \
@@ -207,7 +224,9 @@ pub async fn create_hardened_payment_link(
     .bind(require_pre_screen)
     .execute(pool)
     .await?;
-    repo::get_payment_link(pool, &id).await?.ok_or(ServerError::NotFound)
+    repo::get_payment_link(pool, &id)
+        .await?
+        .ok_or(ServerError::NotFound)
 }
 
 /// Validates a hardened payment link BEFORE spawning an invoice (does NOT exhaust `paid_uses` on unpaid opens!):
@@ -253,7 +272,9 @@ pub async fn validate_and_track_link_start(
     .fetch_one(&mut *tx)
     .await?;
     if active_on_link >= i64::from(link.max_active_unpaid) {
-        return Err(ServerError::RateLimited { retry_after_secs: 30 });
+        return Err(ServerError::RateLimited {
+            retry_after_secs: 30,
+        });
     }
     let active_for_ip: i64 = sqlx::query_scalar(
         "SELECT COUNT(*) FROM invoices WHERE payment_link_id = $1 AND creator_ip_hash = $2 \
@@ -265,25 +286,32 @@ pub async fn validate_and_track_link_start(
     .fetch_one(&mut *tx)
     .await?;
     if active_for_ip >= 2 {
-        return Err(ServerError::RateLimited { retry_after_secs: 30 });
+        return Err(ServerError::RateLimited {
+            retry_after_secs: 30,
+        });
     }
 
     let cents = if let Some(fixed) = link.fixed_usd_cents {
         u64::try_from(fixed).map_err(|_| ServerError::BadRequest("invalid fixed amount"))?
     } else {
-        let raw = requested_usd_cents.ok_or(ServerError::BadRequest("usd_cents required for open link"))?;
+        let raw = requested_usd_cents
+            .ok_or(ServerError::BadRequest("usd_cents required for open link"))?;
         let min_u = u64::try_from(link.min_usd_cents.max(100)).unwrap_or(100);
         let max_u = u64::try_from(link.max_usd_cents.max(100)).unwrap_or(10_000_000);
         if raw < min_u || raw > max_u {
-            return Err(ServerError::BadRequest("requested amount outside payment link min/max bounds"));
+            return Err(ServerError::BadRequest(
+                "requested amount outside payment link min/max bounds",
+            ));
         }
         raw
     };
 
-    sqlx::query("UPDATE payment_links SET used_count = used_count + 1, updated_at = NOW() WHERE id = $1")
-        .bind(link_id)
-        .execute(&mut *tx)
-        .await?;
+    sqlx::query(
+        "UPDATE payment_links SET used_count = used_count + 1, updated_at = NOW() WHERE id = $1",
+    )
+    .bind(link_id)
+    .execute(&mut *tx)
+    .await?;
     tx.commit().await?;
     Ok((link, cents))
 }
@@ -304,7 +332,14 @@ pub async fn revoke_payment_link(
     if res.rows_affected() == 0 {
         return Err(ServerError::NotFound);
     }
-    append_audit_log_tx(&mut tx, actor, "link.revoked", link_id, &serde_json::json!({ "revoked": true })).await?;
+    append_audit_log_tx(
+        &mut tx,
+        actor,
+        "link.revoked",
+        link_id,
+        &serde_json::json!({ "revoked": true }),
+    )
+    .await?;
     tx.commit().await?;
     Ok(())
 }
@@ -316,7 +351,9 @@ pub struct QuarantinedInvoiceItem {
     pub latest_assessment: Option<serde_json::Value>,
 }
 
-pub async fn list_quarantined_invoices(pool: &PgPool) -> Result<Vec<QuarantinedInvoiceItem>, ServerError> {
+pub async fn list_quarantined_invoices(
+    pool: &PgPool,
+) -> Result<Vec<QuarantinedInvoiceItem>, ServerError> {
     let rows = sqlx::query(
         "SELECT id, merchant_id, external_order_id, payment_link_id, parent_invoice_id, \
          status, base_usd_cents, quoted_usd_cents, tolerance_cents, chain, asset, deposit_address, \
@@ -352,7 +389,10 @@ pub async fn list_quarantined_invoices(pool: &PgPool) -> Result<Vec<QuarantinedI
                 "created_at": ar.get::<OffsetDateTime, _>("created_at").format(&Rfc3339).unwrap_or_default(),
             })
         });
-        out.push(QuarantinedInvoiceItem { invoice: inv, latest_assessment: assess });
+        out.push(QuarantinedInvoiceItem {
+            invoice: inv,
+            latest_assessment: assess,
+        });
     }
     Ok(out)
 }
@@ -375,7 +415,9 @@ pub async fn decide_quarantined_invoice_tx(
         .await?
         .ok_or(ServerError::NotFound)?;
     if inv.parsed_state()? != InvoiceState::QuarantinedAmlHold {
-        return Err(ServerError::Conflict("invoice is not in quarantined_aml_hold"));
+        return Err(ServerError::Conflict(
+            "invoice is not in quarantined_aml_hold",
+        ));
     }
 
     match decision {
@@ -440,8 +482,30 @@ pub async fn decide_quarantined_invoice_tx(
                 let asset_s: String = tr.get("asset");
                 let grp = Uuid::new_v4();
                 let amt_s = received.to_string();
-                insert_ledger_row(&mut tx, grp, invoice_id, chain_tx_id, "aml_quarantine_escrow", "debit", &asset_s, &amt_s, "admin aml clearance").await?;
-                insert_ledger_row(&mut tx, grp, invoice_id, chain_tx_id, "merchant_cold_treasury", "credit", &asset_s, &amt_s, "cleared to clean treasury").await?;
+                insert_ledger_row(
+                    &mut tx,
+                    grp,
+                    invoice_id,
+                    chain_tx_id,
+                    "aml_quarantine_escrow",
+                    "debit",
+                    &asset_s,
+                    &amt_s,
+                    "admin aml clearance",
+                )
+                .await?;
+                insert_ledger_row(
+                    &mut tx,
+                    grp,
+                    invoice_id,
+                    chain_tx_id,
+                    "merchant_cold_treasury",
+                    "credit",
+                    &asset_s,
+                    &amt_s,
+                    "cleared to clean treasury",
+                )
+                .await?;
             }
 
             if let Some(link_id) = &inv.payment_link_id {
@@ -477,7 +541,11 @@ pub async fn decide_quarantined_invoice_tx(
             .execute(&mut *tx)
             .await?;
         }
-        _ => return Err(ServerError::BadRequest("decision must be approve_clean or confirm_burned")),
+        _ => {
+            return Err(ServerError::BadRequest(
+                "decision must be approve_clean or confirm_burned",
+            ));
+        }
     }
 
     append_audit_log_tx(
@@ -489,7 +557,9 @@ pub async fn decide_quarantined_invoice_tx(
     )
     .await?;
     tx.commit().await?;
-    repo::get_invoice_by_id(pool, invoice_id).await?.ok_or(ServerError::NotFound)
+    repo::get_invoice_by_id(pool, invoice_id)
+        .await?
+        .ok_or(ServerError::NotFound)
 }
 
 /// One clean, AML-verified Airlock deposit entry ready for offline sweep to the Clean Cold Vault.
@@ -510,7 +580,9 @@ pub struct CleanSweepItem {
 /// STRICT SQL-ENFORCED Clean-Sweep exporter: returns **ONLY** `airlock_status = 'clean_ready_to_sweep'`
 /// and `status IN ('confirmed', 'overpaid')`. A `quarantined_burned` or `quarantined_aml_hold` address
 /// can NEVER appear in this output!
-pub async fn list_clean_sweep_candidates(pool: &PgPool) -> Result<Vec<CleanSweepItem>, ServerError> {
+pub async fn list_clean_sweep_candidates(
+    pool: &PgPool,
+) -> Result<Vec<CleanSweepItem>, ServerError> {
     let rows = sqlx::query(
         "SELECT id, chain, asset, deposit_address, airlock_mode, airlock_status, \
          hd_derivation_index, received_atomic::text AS received_atomic, risk_score \
@@ -562,7 +634,9 @@ pub async fn mark_invoices_swept_tx(
     actor: &str,
 ) -> Result<u64, ServerError> {
     if sweep_tx_hash.trim().len() < 16 || invoice_ids.is_empty() {
-        return Err(ServerError::BadRequest("valid sweep_tx_hash (>=16 chars) and invoice_ids required"));
+        return Err(ServerError::BadRequest(
+            "valid sweep_tx_hash (>=16 chars) and invoice_ids required",
+        ));
     }
     let mut tx = pool.begin().await?;
     let res = sqlx::query(
@@ -672,8 +746,30 @@ pub async fn mark_invoice_reorged_tx(
     .await?;
 
     let grp = Uuid::new_v4();
-    insert_ledger_row(&mut tx, grp, &target.invoice_id, target.chain_tx_id, "merchant_cold_treasury", "debit", &target.asset, &target.amount_atomic, "confirmed block reorg reversal").await?;
-    insert_ledger_row(&mut tx, grp, &target.invoice_id, target.chain_tx_id, "reorg_suspense", "credit", &target.asset, &target.amount_atomic, "reorg suspense hold").await?;
+    insert_ledger_row(
+        &mut tx,
+        grp,
+        &target.invoice_id,
+        target.chain_tx_id,
+        "merchant_cold_treasury",
+        "debit",
+        &target.asset,
+        &target.amount_atomic,
+        "confirmed block reorg reversal",
+    )
+    .await?;
+    insert_ledger_row(
+        &mut tx,
+        grp,
+        &target.invoice_id,
+        target.chain_tx_id,
+        "reorg_suspense",
+        "credit",
+        &target.asset,
+        &target.amount_atomic,
+        "reorg suspense hold",
+    )
+    .await?;
 
     if let Some(url) = &keys.webhook_target_url {
         enqueue_generic_webhook_tx(
@@ -775,9 +871,10 @@ pub async fn rebuild_bloom_from_pg(pool: &PgPool) -> Result<ThreatBloom, ServerE
         let addr: String = r.get("address_norm");
         bloom.insert_address(&fam, &addr);
     }
-    let doms: Vec<String> = sqlx::query_scalar("SELECT domain_norm FROM threat_domains LIMIT 100000")
-        .fetch_all(pool)
-        .await?;
+    let doms: Vec<String> =
+        sqlx::query_scalar("SELECT domain_norm FROM threat_domains LIMIT 100000")
+            .fetch_all(pool)
+            .await?;
     for d in doms {
         bloom.insert_domain(&d);
     }

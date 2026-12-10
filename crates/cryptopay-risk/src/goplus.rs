@@ -71,16 +71,23 @@ pub async fn query_goplus_address_security(
         .await
         .map_err(|e| RiskError::UpstreamUnavailable {
             provider: "goplus".to_owned(),
-            detail: if e.is_timeout() { "timeout".to_owned() } else { "transport_error".to_owned() },
+            detail: if e.is_timeout() {
+                "timeout".to_owned()
+            } else {
+                "transport_error".to_owned()
+            },
         })?
         .error_for_status()
         .map_err(|e| RiskError::UpstreamUnavailable {
             provider: "goplus".to_owned(),
             detail: format!("http_status_{}", e.status().map_or(0, |s| s.as_u16())),
         })?;
-    let json_val = read_bounded_json(resp, "goplus", MAX_GOPLUS_BYTES).await.map_err(|e| {
-        RiskError::UpstreamUnavailable { provider: "goplus".to_owned(), detail: e.to_string() }
-    })?;
+    let json_val = read_bounded_json(resp, "goplus", MAX_GOPLUS_BYTES)
+        .await
+        .map_err(|e| RiskError::UpstreamUnavailable {
+            provider: "goplus".to_owned(),
+            detail: e.to_string(),
+        })?;
     let api_code = json_val.get("code").and_then(serde_json::Value::as_i64);
     if api_code != Some(1) {
         return Err(RiskError::UpstreamUnavailable {
@@ -145,7 +152,15 @@ mod tests {
         let parsed = parse_goplus_response(&payload);
         assert_eq!(parsed.severe_count, 2);
         assert_eq!(parsed.medium_count, 1);
-        assert!(parsed.triggered_names.contains(&"stealing_attack".to_owned()));
-        assert!(parsed.triggered_names.contains(&"phishing_activities".to_owned()));
+        assert!(
+            parsed
+                .triggered_names
+                .contains(&"stealing_attack".to_owned())
+        );
+        assert!(
+            parsed
+                .triggered_names
+                .contains(&"phishing_activities".to_owned())
+        );
     }
 }

@@ -53,7 +53,11 @@ fn vector_01_fake_scam_token_contract_rejected_on_evm_and_tron() {
         status: "0x1".to_owned(),
         logs: vec![EvmLog {
             address: fake_contract.to_owned(),
-            topics: vec![topic0_hex(), evm_addr_topic(&attacker_evm), evm_addr_topic(&merchant_evm)],
+            topics: vec![
+                topic0_hex(),
+                evm_addr_topic(&attacker_evm),
+                evm_addr_topic(&merchant_evm),
+            ],
             data: u128_abi_word_0x(10_010_000_000_000_000_000),
             log_index: "0x0".to_owned(),
             removed: false,
@@ -72,7 +76,10 @@ fn vector_01_fake_scam_token_contract_rejected_on_evm_and_tron() {
         invoice_created_unix: 1_795_978_000,
         invoice_usd_cents: 1_000,
     };
-    assert!(matches!(verify_evm_receipt(target, &receipt, None, head), Err(ChainError::FakeContract)));
+    assert!(matches!(
+        verify_evm_receipt(target, &receipt, None, head),
+        Err(ChainError::FakeContract)
+    ));
 
     let merchant_tron = TronAddress::parse_base58("TUEZSdKsoDHQMeZwihtdoBiN46zxhGWYdH").unwrap();
     let attacker_tron = TronAddress::from_bytes([0x22; 20]);
@@ -132,7 +139,13 @@ async fn vector_02_rogue_rpc_disagreement_blocked_by_2_of_n_quorum() {
         }
     })
     .await;
-    assert!(matches!(one_err, Err(ChainError::QuorumNotReached { agreed: 1, errors: 1 })));
+    assert!(matches!(
+        one_err,
+        Err(ChainError::QuorumNotReached {
+            agreed: 1,
+            errors: 1
+        })
+    ));
 }
 
 /// Vector 3: TRON `OUT_OF_ENERGY` & `REVERT` execution failure MUST be rejected even with logs present.
@@ -196,7 +209,11 @@ fn vector_04_evm_reverted_status_zero_rejected() {
         status: "0x0".to_owned(),
         logs: vec![EvmLog {
             address: "0x55d398326f99059ff775485246999027b3197955".to_owned(),
-            topics: vec![topic0_hex(), evm_addr_topic(&sender), evm_addr_topic(&merchant)],
+            topics: vec![
+                topic0_hex(),
+                evm_addr_topic(&sender),
+                evm_addr_topic(&merchant),
+            ],
             data: u128_abi_word_0x(10_010_000_000_000_000_000),
             log_index: "0x0".to_owned(),
             removed: false,
@@ -215,7 +232,10 @@ fn vector_04_evm_reverted_status_zero_rejected() {
         invoice_created_unix: 1_795_978_000,
         invoice_usd_cents: 1_000,
     };
-    assert!(matches!(verify_evm_receipt(target, &receipt, None, head), Err(ChainError::TxReverted(_))));
+    assert!(matches!(
+        verify_evm_receipt(target, &receipt, None, head),
+        Err(ChainError::TxReverted(_))
+    ));
 }
 
 /// Vector 5: TON fake-comment spoof (`opcode != 0x7362d09c`), wrong Jetton master, and bounced tx.
@@ -297,14 +317,22 @@ fn vector_06_cex_batch_dual_log_same_tx_hash_extracts_both_with_distinct_log_ind
         logs: vec![
             EvmLog {
                 address: bsc_usdt.to_owned(),
-                topics: vec![topic0_hex(), evm_addr_topic(&exchange_hot), evm_addr_topic(&merchant)],
+                topics: vec![
+                    topic0_hex(),
+                    evm_addr_topic(&exchange_hot),
+                    evm_addr_topic(&merchant),
+                ],
                 data: u128_abi_word_0x(10_010_000_000_000_000_000),
                 log_index: "0x2".to_owned(),
                 removed: false,
             },
             EvmLog {
                 address: bsc_usdt.to_owned(),
-                topics: vec![topic0_hex(), evm_addr_topic(&exchange_hot), evm_addr_topic(&merchant)],
+                topics: vec![
+                    topic0_hex(),
+                    evm_addr_topic(&exchange_hot),
+                    evm_addr_topic(&merchant),
+                ],
                 data: u128_abi_word_0x(10_060_000_000_000_000_000),
                 log_index: "0x7".to_owned(),
                 removed: false,
@@ -345,7 +373,11 @@ fn vector_07_pre_invoice_txid_theft_rejected_on_all_chains() {
         status: "0x1".to_owned(),
         logs: vec![EvmLog {
             address: "0x55d398326f99059ff775485246999027b3197955".to_owned(),
-            topics: vec![topic0_hex(), evm_addr_topic(&sender), evm_addr_topic(&merchant)],
+            topics: vec![
+                topic0_hex(),
+                evm_addr_topic(&sender),
+                evm_addr_topic(&merchant),
+            ],
             data: u128_abi_word_0x(10_010_000_000_000_000_000),
             log_index: "0x0".to_owned(),
             removed: false,
@@ -364,14 +396,23 @@ fn vector_07_pre_invoice_txid_theft_rejected_on_all_chains() {
         invoice_created_unix: 1_795_978_000,
         invoice_usd_cents: 1_000,
     };
-    assert!(matches!(verify_evm_receipt(target, &receipt, None, head), Err(ChainError::PreInvoiceTx)));
+    assert!(matches!(
+        verify_evm_receipt(target, &receipt, None, head),
+        Err(ChainError::PreInvoiceTx)
+    ));
 }
 
 /// Vector 8: Chainlink 4-Check Oracle Defense (stale round, incomplete round, negative answer, USDT depeg).
 #[test]
 fn vector_08_chainlink_four_checks_reject_stale_incomplete_negative_and_depeg() {
-    let eth_spec = CHAINLINK_FEEDS.iter().find(|f| f.asset == Asset::Eth).unwrap();
-    let usdt_spec = CHAINLINK_FEEDS.iter().find(|f| f.asset == Asset::Usdt).unwrap();
+    let eth_spec = CHAINLINK_FEEDS
+        .iter()
+        .find(|f| f.asset == Asset::Eth)
+        .unwrap();
+    let usdt_spec = CHAINLINK_FEEDS
+        .iter()
+        .find(|f| f.asset == Asset::Usdt)
+        .unwrap();
     let now = 1_795_978_500_u64;
 
     let valid_eth = ChainlinkRoundData {
@@ -381,21 +422,51 @@ fn vector_08_chainlink_four_checks_reject_stale_incomplete_negative_and_depeg() 
         updated_at: now - 60,
         answered_in_round: 100,
     };
-    assert_eq!(validate_chainlink_round(eth_spec, &valid_eth, now).unwrap(), 1_670_260_700);
+    assert_eq!(
+        validate_chainlink_round(eth_spec, &valid_eth, now).unwrap(),
+        1_670_260_700
+    );
 
-    let stale = ChainlinkRoundData { updated_at: now - 4000, ..valid_eth };
-    assert!(matches!(validate_chainlink_round(eth_spec, &stale, now), Err(ChainError::OracleStale { .. })));
+    let stale = ChainlinkRoundData {
+        updated_at: now - 4000,
+        ..valid_eth
+    };
+    assert!(matches!(
+        validate_chainlink_round(eth_spec, &stale, now),
+        Err(ChainError::OracleStale { .. })
+    ));
 
-    let incomplete = ChainlinkRoundData { answered_in_round: 99, ..valid_eth };
-    assert!(matches!(validate_chainlink_round(eth_spec, &incomplete, now), Err(ChainError::OracleInvalidRound(_))));
+    let incomplete = ChainlinkRoundData {
+        answered_in_round: 99,
+        ..valid_eth
+    };
+    assert!(matches!(
+        validate_chainlink_round(eth_spec, &incomplete, now),
+        Err(ChainError::OracleInvalidRound(_))
+    ));
 
-    let neg = ChainlinkRoundData { answer: -5, ..valid_eth };
-    assert!(matches!(validate_chainlink_round(eth_spec, &neg, now), Err(ChainError::OracleInvalidRound(_))));
+    let neg = ChainlinkRoundData {
+        answer: -5,
+        ..valid_eth
+    };
+    assert!(matches!(
+        validate_chainlink_round(eth_spec, &neg, now),
+        Err(ChainError::OracleInvalidRound(_))
+    ));
 
-    let depeg = ChainlinkRoundData { answer: 88_000_000, ..valid_eth };
-    assert!(matches!(validate_chainlink_round(usdt_spec, &depeg, now), Err(ChainError::OracleOutOfBounds(_))));
+    let depeg = ChainlinkRoundData {
+        answer: 88_000_000,
+        ..valid_eth
+    };
+    assert!(matches!(
+        validate_chainlink_round(usdt_spec, &depeg, now),
+        Err(ChainError::OracleOutOfBounds(_))
+    ));
 
-    assert!(matches!(decode_chainlink_latest_round_data("0x1234"), Err(ChainError::InvalidAbiData(_))));
+    assert!(matches!(
+        decode_chainlink_latest_round_data("0x1234"),
+        Err(ChainError::InvalidAbiData(_))
+    ));
 }
 
 /// Vector 9: TON AMM Flash-Loan Spike, Drained Liquidity Pool & 5-Sample Median TWAP Absorption.
@@ -405,19 +476,28 @@ fn vector_09_ton_amm_flash_spike_spread_and_liquidity_floor_blocked() {
 
     assert!(matches!(
         twap.record_dual_dex_quote(1_000_000, 1_040_000),
-        Err(ChainError::OracleSpreadTooWide { spread_bps: 400, max_bps: 150 })
+        Err(ChainError::OracleSpreadTooWide {
+            spread_bps: 400,
+            max_bps: 150
+        })
     ));
 
     let drained_ston = vec![
         json!({"type": "num", "value": "500000000"}),
         json!({"type": "num", "value": "500000000000"}),
     ];
-    assert!(matches!(parse_stonfi_pool_data_usd_micros(&drained_ston), Err(ChainError::OracleOutOfBounds(_))));
+    assert!(matches!(
+        parse_stonfi_pool_data_usd_micros(&drained_ston),
+        Err(ChainError::OracleOutOfBounds(_))
+    ));
     let drained_dedust = vec![
         json!({"type": "num", "value": "500000000000"}),
         json!({"type": "num", "value": "500000000"}),
     ];
-    assert!(matches!(parse_dedust_reserves_usd_micros(&drained_dedust), Err(ChainError::OracleOutOfBounds(_))));
+    assert!(matches!(
+        parse_dedust_reserves_usd_micros(&drained_dedust),
+        Err(ChainError::OracleOutOfBounds(_))
+    ));
 
     twap.record_dual_dex_quote(980_000, 980_000).unwrap();
     twap.record_dual_dex_quote(981_000, 981_000).unwrap();
@@ -448,9 +528,18 @@ fn vector_10_ssrf_blocks_loopback_metadata_rfc1918_and_ipv4_mapped_v6() {
         let ip: IpAddr = ip_str.parse().unwrap();
         assert!(is_forbidden_ip(ip), "SSRF guard MUST block IP {ip}");
     }
-    assert!(matches!(validate_public_url("http://127.0.0.1:8545"), Err(ChainError::InvalidUrl(_))));
-    assert!(matches!(validate_public_url("https://169.254.169.254/latest/meta-data"), Err(ChainError::SsrfBlocked(_))));
-    assert!(matches!(validate_public_url("https://metadata.google.internal"), Err(ChainError::SsrfBlocked(_))));
+    assert!(matches!(
+        validate_public_url("http://127.0.0.1:8545"),
+        Err(ChainError::InvalidUrl(_))
+    ));
+    assert!(matches!(
+        validate_public_url("https://169.254.169.254/latest/meta-data"),
+        Err(ChainError::SsrfBlocked(_))
+    ));
+    assert!(matches!(
+        validate_public_url("https://metadata.google.internal"),
+        Err(ChainError::SsrfBlocked(_))
+    ));
 }
 
 /// Vector 11: Tiered Finality Enforcement (ETH whale `finalized`, Polygon `finalized` without `safe`, reorged `removed=true`).
@@ -468,7 +557,11 @@ fn vector_11_tiered_finality_polygon_no_safe_and_reorged_log_guard() {
         status: "0x1".to_owned(),
         logs: vec![EvmLog {
             address: eth_usdt.to_owned(),
-            topics: vec![topic0_hex(), evm_addr_topic(&sender), evm_addr_topic(&merchant)],
+            topics: vec![
+                topic0_hex(),
+                evm_addr_topic(&sender),
+                evm_addr_topic(&merchant),
+            ],
             data: u128_abi_word_0x(10_000_000_000),
             log_index: "0x0".to_owned(),
             removed: false,
@@ -489,13 +582,20 @@ fn vector_11_tiered_finality_polygon_no_safe_and_reorged_log_guard() {
     };
     assert!(matches!(
         verify_evm_receipt(whale_target, &eth_receipt, None, head_not_final),
-        Err(ChainError::FinalityNotReached { tx_block: 256, finalized_block: 250 })
+        Err(ChainError::FinalityNotReached {
+            tx_block: 256,
+            finalized_block: 250
+        })
     ));
 
     let poly_receipt = EvmReceipt {
         logs: vec![EvmLog {
             address: poly_usdc.to_owned(),
-            topics: vec![topic0_hex(), evm_addr_topic(&sender), evm_addr_topic(&merchant)],
+            topics: vec![
+                topic0_hex(),
+                evm_addr_topic(&sender),
+                evm_addr_topic(&merchant),
+            ],
             data: u128_abi_word_0x(50_000_000),
             log_index: "0x0".to_owned(),
             removed: false,
@@ -519,7 +619,10 @@ fn vector_11_tiered_finality_polygon_no_safe_and_reorged_log_guard() {
 
     let mut reorged = poly_receipt;
     reorged.logs[0].removed = true;
-    assert!(matches!(verify_evm_receipt(poly_target, &reorged, None, poly_head), Err(ChainError::LogRemoved)));
+    assert!(matches!(
+        verify_evm_receipt(poly_target, &reorged, None, poly_head),
+        Err(ChainError::LogRemoved)
+    ));
 }
 
 /// Vector 12: Circuit Breaker Fail-Closed & Dirty ABI High-Bit / `uint256` Overflow Spoof Rejection.
@@ -537,7 +640,10 @@ fn vector_12_circuit_breaker_fail_closed_and_dirty_abi_padding_rejected() {
     let mut cb = ChainCircuitBreaker::new(Chain::Ethereum, &eps, 1, 120);
     cb.ensure_quorum_available(1000).unwrap();
     cb.record_failure("p1", 1000);
-    assert!(matches!(cb.ensure_quorum_available(1050), Err(ChainError::CircuitOpen { healthy: 1, .. })));
+    assert!(matches!(
+        cb.ensure_quorum_available(1050),
+        Err(ChainError::CircuitOpen { healthy: 1, .. })
+    ));
 
     let dirty_topic_log = EvmLog {
         address: "0x55d398326f99059ff775485246999027b3197955".to_owned(),
@@ -550,7 +656,10 @@ fn vector_12_circuit_breaker_fail_closed_and_dirty_abi_padding_rejected() {
         log_index: "0x0".to_owned(),
         removed: false,
     };
-    assert!(matches!(decode_erc20_transfer_log(&dirty_topic_log), Err(ChainError::InvalidAbiData(_))));
+    assert!(matches!(
+        decode_erc20_transfer_log(&dirty_topic_log),
+        Err(ChainError::InvalidAbiData(_))
+    ));
 
     let overflow_log = EvmLog {
         address: "0x55d398326f99059ff775485246999027b3197955".to_owned(),
@@ -563,5 +672,8 @@ fn vector_12_circuit_breaker_fail_closed_and_dirty_abi_padding_rejected() {
         log_index: "0x0".to_owned(),
         removed: false,
     };
-    assert!(matches!(decode_erc20_transfer_log(&overflow_log), Err(ChainError::InvalidAbiData(_))));
+    assert!(matches!(
+        decode_erc20_transfer_log(&overflow_log),
+        Err(ChainError::InvalidAbiData(_))
+    ));
 }

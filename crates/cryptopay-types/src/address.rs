@@ -27,7 +27,9 @@ impl EvmAddress {
     /// Returns `true` for the EVM zero address (`0x000...0000`) or `0x000...dEaD` burn address.
     pub const fn is_known_burn(&self) -> bool {
         const ZERO: [u8; 20] = [0_u8; 20];
-        const DEAD: [u8; 20] = [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0xde, 0xad];
+        const DEAD: [u8; 20] = [
+            0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0xde, 0xad,
+        ];
         matches!(self.0, ZERO | DEAD)
     }
 
@@ -40,7 +42,9 @@ impl EvmAddress {
             .or_else(|| trimmed.strip_prefix("0X"))
             .ok_or(TypesError::InvalidAddress("EVM address must start with 0x"))?;
         if hex_part.len() != 40 || !hex_part.bytes().all(|b| b.is_ascii_hexdigit()) {
-            return Err(TypesError::InvalidAddress("EVM address must be 40 hex chars"));
+            return Err(TypesError::InvalidAddress(
+                "EVM address must be 40 hex chars",
+            ));
         }
         let mut bytes = [0_u8; 20];
         hex::decode_to_slice(hex_part, &mut bytes)
@@ -69,7 +73,11 @@ impl EvmAddress {
         let mut out = String::with_capacity(42);
         out.push_str("0x");
         for (i, ch) in lower.chars().enumerate() {
-            let nibble = if i % 2 == 0 { hash[i / 2] >> 4 } else { hash[i / 2] & 0x0f };
+            let nibble = if i % 2 == 0 {
+                hash[i / 2] >> 4
+            } else {
+                hash[i / 2] & 0x0f
+            };
             if ch.is_ascii_alphabetic() && nibble >= 8 {
                 out.push(ch.to_ascii_uppercase());
             } else {
@@ -106,14 +114,18 @@ impl TronAddress {
     pub fn parse_base58(input: &str) -> Result<Self, TypesError> {
         let s = input.trim();
         if !s.starts_with('T') || s.len() != 34 {
-            return Err(TypesError::InvalidAddress("TRON Base58 address must be 34 chars starting with T"));
+            return Err(TypesError::InvalidAddress(
+                "TRON Base58 address must be 34 chars starting with T",
+            ));
         }
         let decoded = bs58::decode(s)
             .with_check(None)
             .into_vec()
             .map_err(|_| TypesError::InvalidAddress("invalid TRON Base58Check checksum"))?;
         if decoded.len() != 21 || decoded[0] != Self::MAINNET_PREFIX {
-            return Err(TypesError::InvalidAddress("TRON address must decode to 0x41 + 20 bytes"));
+            return Err(TypesError::InvalidAddress(
+                "TRON address must decode to 0x41 + 20 bytes",
+            ));
         }
         let mut raw = [0_u8; 20];
         raw.copy_from_slice(&decoded[1..21]);
@@ -124,7 +136,10 @@ impl TronAddress {
     /// Use ONLY when decoding trusted on-chain RPC logs, never for merchant wallet config input!
     pub fn parse_log_hex(input: &str) -> Result<Self, TypesError> {
         let s = input.trim();
-        let hex_part = s.strip_prefix("0x").or_else(|| s.strip_prefix("0X")).unwrap_or(s);
+        let hex_part = s
+            .strip_prefix("0x")
+            .or_else(|| s.strip_prefix("0X"))
+            .unwrap_or(s);
         if hex_part.len() == 42 && hex_part.starts_with("41") {
             let mut raw = [0_u8; 20];
             hex::decode_to_slice(&hex_part[2..], &mut raw)
@@ -150,7 +165,9 @@ impl TronAddress {
         if s.len() == 42 && s.starts_with("41") {
             return Self::parse_log_hex(s);
         }
-        Err(TypesError::InvalidAddress("TRON address must be Base58 (T...) or 41-prefixed hex"))
+        Err(TypesError::InvalidAddress(
+            "TRON address must be Base58 (T...) or 41-prefixed hex",
+        ))
     }
 
     /// Encodes canonical `Base58Check` mainnet address (`T...`).
@@ -206,7 +223,9 @@ impl TonAddress {
                 return Err(TypesError::InvalidAddress("unsupported TON workchain"));
             }
             if hash_hex.len() != 64 {
-                return Err(TypesError::InvalidAddress("TON raw hash must be 64 hex chars"));
+                return Err(TypesError::InvalidAddress(
+                    "TON raw hash must be 64 hex chars",
+                ));
             }
             let mut hash = [0_u8; 32];
             hex::decode_to_slice(hash_hex, &mut hash)
@@ -215,7 +234,9 @@ impl TonAddress {
         }
 
         if s.len() != 48 {
-            return Err(TypesError::InvalidAddress("TON friendly address must be 48 chars"));
+            return Err(TypesError::InvalidAddress(
+                "TON friendly address must be 48 chars",
+            ));
         }
         let bytes = URL_SAFE
             .decode(s)
@@ -223,7 +244,9 @@ impl TonAddress {
             .or_else(|_| STANDARD.decode(s))
             .map_err(|_| TypesError::InvalidAddress("invalid TON base64 encoding"))?;
         if bytes.len() != 36 {
-            return Err(TypesError::InvalidAddress("TON friendly payload must be 36 bytes"));
+            return Err(TypesError::InvalidAddress(
+                "TON friendly payload must be 36 bytes",
+            ));
         }
         let expected_crc = crc16_xmodem(&bytes[..34]);
         let actual_crc = u16::from_be_bytes([bytes[34], bytes[35]]);
@@ -233,7 +256,9 @@ impl TonAddress {
         let tag = bytes[0];
         let valid_mainnet_tag = matches!(tag, Self::TAG_BOUNCEABLE | Self::TAG_NON_BOUNCEABLE);
         if !valid_mainnet_tag {
-            return Err(TypesError::InvalidAddress("TON address tag must be mainnet EQ (0x11) or UQ (0x51)"));
+            return Err(TypesError::InvalidAddress(
+                "TON address tag must be mainnet EQ (0x11) or UQ (0x51)",
+            ));
         }
         // Workchain is signed 8-bit integer (0x00 = basechain 0, 0xff = masterchain -1).
         let workchain = i32::from(i8::from_be_bytes([bytes[1]]));
@@ -328,7 +353,13 @@ impl CanonicalAddress {
     pub fn visual_checksum_3zone(&self) -> (String, String, String, String, String) {
         let full = self.to_display_string();
         if full.len() < 18 {
-            return (full, String::new(), String::new(), String::new(), String::new());
+            return (
+                full,
+                String::new(),
+                String::new(),
+                String::new(),
+                String::new(),
+            );
         }
         let mid_start = (full.len() / 2).saturating_sub(2);
         let mid_end = mid_start + 4;
@@ -384,15 +415,22 @@ mod tests {
 
         // 3-zone 16-char visual checksum reconstructs exact address across EVM, TRON, TON
         for canon in [
-            CanonicalAddress::Evm(EvmAddress::parse("0x71C7656EC7ab88b098defB751B7401B5f6d8976F").unwrap()),
-            CanonicalAddress::Tron(TronAddress::parse_base58("TR7NHqjeKQxGTCi8q8ZY4pL8otSzgjLj6t").unwrap()),
+            CanonicalAddress::Evm(
+                EvmAddress::parse("0x71C7656EC7ab88b098defB751B7401B5f6d8976F").unwrap(),
+            ),
+            CanonicalAddress::Tron(
+                TronAddress::parse_base58("TR7NHqjeKQxGTCi8q8ZY4pL8otSzgjLj6t").unwrap(),
+            ),
             CanonicalAddress::Ton(TonAddress::new(0, [0x42_u8; 32])),
         ] {
             let (head, pre, mid, post, tail) = canon.visual_checksum_3zone();
             assert_eq!(head.len(), 6);
             assert_eq!(mid.len(), 4);
             assert_eq!(tail.len(), 6);
-            assert_eq!(format!("{head}{pre}{mid}{post}{tail}"), canon.to_display_string());
+            assert_eq!(
+                format!("{head}{pre}{mid}{post}{tail}"),
+                canon.to_display_string()
+            );
         }
 
         // Extreme boundaries [0x00; 20] & [0xff; 20] MUST always encode to 34-char Base58 starting with 'T'
@@ -421,13 +459,22 @@ mod tests {
             let parsed = EvmAddress::parse(v).unwrap();
             assert_eq!(parsed.to_eip55(), v);
         }
-        assert!(EvmAddress::parse("0x0000000000000000000000000000000000000000").unwrap().is_known_burn());
-        assert!(EvmAddress::parse("0x000000000000000000000000000000000000dEaD").unwrap().is_known_burn());
+        assert!(
+            EvmAddress::parse("0x0000000000000000000000000000000000000000")
+                .unwrap()
+                .is_known_burn()
+        );
+        assert!(
+            EvmAddress::parse("0x000000000000000000000000000000000000dEaD")
+                .unwrap()
+                .is_known_burn()
+        );
     }
 
     #[test]
     fn ton_rejects_testnet_tags_kq_and_0q_on_mainnet() {
-        let mainnet = TonAddress::parse("EQCxE6mUtQJKFnGfaROTKOt1lZbDiiX1kCixRv7Nw2Id_sDs").unwrap();
+        let mainnet =
+            TonAddress::parse("EQCxE6mUtQJKFnGfaROTKOt1lZbDiiX1kCixRv7Nw2Id_sDs").unwrap();
         // Construct testnet-only bounceable (0x91 = kQ...) and non-bounceable (0xD1 = 0Q...)
         for testnet_tag in [0x91_u8, 0xD1_u8] {
             let mut buf = [0_u8; 36];

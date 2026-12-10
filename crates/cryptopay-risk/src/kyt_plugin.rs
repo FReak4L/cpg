@@ -38,7 +38,11 @@ pub struct KytScreeningPolicy {
 
 impl Default for KytScreeningPolicy {
     fn default() -> Self {
-        Self { enabled: false, min_usd_cents: 10_000, skip_verified_cex: true }
+        Self {
+            enabled: false,
+            min_usd_cents: 10_000,
+            skip_verified_cex: true,
+        }
     }
 }
 
@@ -114,7 +118,9 @@ pub async fn query_commercial_kyt_unchecked_url(
     }
     let addr = sender_address.trim();
     if addr.is_empty() || addr.len() > 128 || addr.bytes().any(|b| b < 0x20 || b == 0x7f) {
-        return Err(RiskError::UnsafeInput("invalid sender address for commercial KYT"));
+        return Err(RiskError::UnsafeInput(
+            "invalid sender address for commercial KYT",
+        ));
     }
     let body = json!({
         "chain": chain.as_str(),
@@ -130,7 +136,11 @@ pub async fn query_commercial_kyt_unchecked_url(
         .await
         .map_err(|e| RiskError::UpstreamUnavailable {
             provider: creds.kind.as_str().to_owned(),
-            detail: if e.is_timeout() { "timeout".to_owned() } else { "transport_error".to_owned() },
+            detail: if e.is_timeout() {
+                "timeout".to_owned()
+            } else {
+                "transport_error".to_owned()
+            },
         })?
         .error_for_status()
         .map_err(|e| RiskError::UpstreamUnavailable {
@@ -181,7 +191,11 @@ mod tests {
         let def = KytScreeningPolicy::default();
         assert!(!should_invoke_commercial_kyt(&def, 50_000, false));
 
-        let enabled = KytScreeningPolicy { enabled: true, min_usd_cents: 10_000, skip_verified_cex: true };
+        let enabled = KytScreeningPolicy {
+            enabled: true,
+            min_usd_cents: 10_000,
+            skip_verified_cex: true,
+        };
         assert!(!should_invoke_commercial_kyt(&enabled, 9_999, false));
         assert!(!should_invoke_commercial_kyt(&enabled, 50_000, true));
         assert!(should_invoke_commercial_kyt(&enabled, 10_000, false));

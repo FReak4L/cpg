@@ -10,7 +10,6 @@
 
 use std::sync::Arc;
 
-use time::OffsetDateTime;
 use cryptopay_chains::{
     ERC20_TRANSFER_TOPIC0, EvmInvoiceTarget, MAX_RPC_RESPONSE_BYTES, canonicalize_ton_hash,
     fetch_and_verify_evm_tx, fetch_and_verify_ton_jetton_tx, read_bounded_json,
@@ -21,6 +20,7 @@ use cryptopay_risk::{
 };
 use cryptopay_types::{Asset, Chain, EvmAddress, PaymentRail, TonAddress};
 use serde_json::json;
+use time::OffsetDateTime;
 
 use crate::error::ServerError;
 use crate::repo::{self, IncomingSettlement, InvoiceRow};
@@ -50,12 +50,19 @@ pub async fn run_reorg_monitor_with_floor(
     state: &AppState,
     min_usd_cents: i64,
 ) -> Result<usize, ServerError> {
-    let targets = repo::list_recent_high_value_confirmed_for_reorg(&state.pool, min_usd_cents).await?;
+    let targets =
+        repo::list_recent_high_value_confirmed_for_reorg(&state.pool, min_usd_cents).await?;
     let mut reorged_count = 0_usize;
     for target in &targets {
-        let Ok(chain) = parse_chain_str(&target.chain) else { continue };
-        let Some(pool) = state.rpc_pools.get(&chain) else { continue };
-        let Ok(block_u64) = u64::try_from(target.block_number) else { continue };
+        let Ok(chain) = parse_chain_str(&target.chain) else {
+            continue;
+        };
+        let Some(pool) = state.rpc_pools.get(&chain) else {
+            continue;
+        };
+        let Ok(block_u64) = u64::try_from(target.block_number) else {
+            continue;
+        };
 
         // ONLY trigger reorg_hold when >= 2 independent RPCs AGREE canonical hash changed (`Ok(false)`)!
         if let Ok(false) = verify_block_still_canonical(
@@ -68,7 +75,8 @@ pub async fn run_reorg_monitor_with_floor(
         .await
         {
             repo::mark_invoice_reorged_tx(&state.pool, &state.keys, target).await?;
-            if let Ok(Some(updated)) = repo::get_invoice_by_id(&state.pool, &target.invoice_id).await
+            if let Ok(Some(updated)) =
+                repo::get_invoice_by_id(&state.pool, &target.invoice_id).await
                 && let Ok(snap) = build_checkout_snapshot(state, updated).await
             {
                 broadcast_snapshot(state, &snap, true);
@@ -84,7 +92,8 @@ pub async fn run_reorg_monitor_with_floor(
 pub async fn run_threat_feed_sync_once(state: &AppState) -> Result<usize, ServerError> {
     let mut total_records = 0_usize;
     for spec in DEFAULT_PERMISSIVE_FEEDS {
-        let Ok(raw) = fetch_bounded_bytes(&state.http_client, spec.url, MAX_FEED_BYTES).await else {
+        let Ok(raw) = fetch_bounded_bytes(&state.http_client, spec.url, MAX_FEED_BYTES).await
+        else {
             continue;
         };
         let parsed = parse_feed_bytes(spec.kind, &raw);
@@ -125,12 +134,20 @@ pub async fn run_demand_poller_once(state: &AppState) -> Result<usize, ServerErr
         };
 
         'cand: for tx_hash in candidates {
-            if let Ok(transfers) = verify_discovered_tx(state, &inv, chain, asset, addr_s, &tx_hash).await {
+            if let Ok(transfers) =
+                verify_discovered_tx(state, &inv, chain, asset, addr_s, &tx_hash).await
+            {
                 for (t, ton_memo_opt) in &transfers {
                     // On shared pool addresses (non-HD), require TON memo match OR exact tolerance amount match
                     // so the background poller NEVER misattributes invoice B's deposit onto invoice A!
                     if inv.airlock_mode != "hd_per_invoice"
-                        && !matches_shared_pool_invoice(&inv, chain, asset, t.amount_atomic.raw(), ton_memo_opt.as_deref())
+                        && !matches_shared_pool_invoice(
+                            &inv,
+                            chain,
+                            asset,
+                            t.amount_atomic.raw(),
+                            ton_memo_opt.as_deref(),
+                        )
                     {
                         continue;
                     }
@@ -138,10 +155,9 @@ pub async fn run_demand_poller_once(state: &AppState) -> Result<usize, ServerErr
                         && !outcome.duplicate_tx_ignored
                     {
                         settled_count += 1;
-                        let is_term = outcome
-                            .invoice
-                            .parsed_state()
-                            .is_ok_and(|s| s.is_settled() || s == cryptopay_types::InvoiceState::QuarantinedAmlHold);
+                        let is_term = outcome.invoice.parsed_state().is_ok_and(|s| {
+                            s.is_settled() || s == cryptopay_types::InvoiceState::QuarantinedAmlHold
+                        });
                         if let Ok(snap) = build_checkout_snapshot(state, outcome.invoice).await {
                             broadcast_snapshot(state, &snap, is_term);
                             if matches!(snap.status.as_str(), "confirmed" | "overpaid") {
@@ -165,20 +181,38 @@ async fn discover_evm_erc20_tx_hashes(
     asset: Asset,
     deposit_addr: &str,
 ) -> Vec<String> {
-    let Some(pool) = state.rpc_pools.get(&chain) else { return Vec::new() };
-    let Ok(spec) = (PaymentRail { chain, asset }).spec() else { return Vec::new() };
-    let Some(contract) = spec.contract else { return Vec::new() };
-    let Ok(recipient) = EvmAddress::parse(deposit_addr) else { return Vec::new() };
+    let Some(pool) = state.rpc_pools.get(&chain) else {
+        return Vec::new();
+    };
+    let Ok(spec) = (PaymentRail { chain, asset }).spec() else {
+        return Vec::new();
+    };
+    let Some(contract) = spec.contract else {
+        return Vec::new();
+    };
+    let Ok(recipient) = EvmAddress::parse(deposit_addr) else {
+        return Vec::new();
+    };
 
     let topic0 = format!("0x{}", hex::encode(ERC20_TRANSFER_TOPIC0));
     let topic2_to = format!("0x{:0>64}", hex::encode(recipient.as_bytes()));
 
     for ep in &pool.providers {
-        let head_req = json!({ "jsonrpc": "2.0", "id": 1, "method": "eth_blockNumber", "params": [] });
-        let Ok(resp) = state.http_client.post(&ep.url).json(&head_req).send().await else { continue };
-        let Ok(resp_ok) = resp.error_for_status() else { continue };
-        let Ok(head_val) = read_bounded_json(resp_ok, &ep.name, MAX_RPC_RESPONSE_BYTES).await else { continue };
-        let Some(head_hex) = head_val.get("result").and_then(serde_json::Value::as_str) else { continue };
+        let head_req =
+            json!({ "jsonrpc": "2.0", "id": 1, "method": "eth_blockNumber", "params": [] });
+        let Ok(resp) = state.http_client.post(&ep.url).json(&head_req).send().await else {
+            continue;
+        };
+        let Ok(resp_ok) = resp.error_for_status() else {
+            continue;
+        };
+        let Ok(head_val) = read_bounded_json(resp_ok, &ep.name, MAX_RPC_RESPONSE_BYTES).await
+        else {
+            continue;
+        };
+        let Some(head_hex) = head_val.get("result").and_then(serde_json::Value::as_str) else {
+            continue;
+        };
         let Some(head_num) = head_hex
             .strip_prefix("0x")
             .and_then(|h| u64::from_str_radix(h, 16).ok())
@@ -202,13 +236,22 @@ async fn discover_evm_erc20_tx_hashes(
                 "toBlock": "latest"
             }]
         });
-        let Ok(l_resp) = state.http_client.post(&ep.url).json(&logs_req).send().await else { continue };
-        let Ok(l_ok) = l_resp.error_for_status() else { continue };
-        let Ok(l_val) = read_bounded_json(l_ok, &ep.name, MAX_RPC_RESPONSE_BYTES).await else { continue };
+        let Ok(l_resp) = state.http_client.post(&ep.url).json(&logs_req).send().await else {
+            continue;
+        };
+        let Ok(l_ok) = l_resp.error_for_status() else {
+            continue;
+        };
+        let Ok(l_val) = read_bounded_json(l_ok, &ep.name, MAX_RPC_RESPONSE_BYTES).await else {
+            continue;
+        };
         if let Some(arr) = l_val.get("result").and_then(serde_json::Value::as_array) {
             let mut hashes: Vec<String> = arr
                 .iter()
-                .filter_map(|item| item.get("transactionHash").and_then(serde_json::Value::as_str))
+                .filter_map(|item| {
+                    item.get("transactionHash")
+                        .and_then(serde_json::Value::as_str)
+                })
                 .map(str::to_ascii_lowercase)
                 .collect();
             hashes.sort();
@@ -220,28 +263,50 @@ async fn discover_evm_erc20_tx_hashes(
 }
 
 async fn discover_ton_jetton_tx_hashes(state: &AppState, deposit_addr: &str) -> Vec<String> {
-    let Some(pool) = state.rpc_pools.get(&Chain::Ton) else { return Vec::new() };
-    let Ok(recipient) = TonAddress::parse(deposit_addr) else { return Vec::new() };
+    let Some(pool) = state.rpc_pools.get(&Chain::Ton) else {
+        return Vec::new();
+    };
+    let Ok(recipient) = TonAddress::parse(deposit_addr) else {
+        return Vec::new();
+    };
     let Some(tc) = pool.providers.iter().find(|p| p.name.contains("toncenter")) else {
         return Vec::new();
     };
-    let Ok(spec) = (PaymentRail { chain: Chain::Ton, asset: Asset::Usdt }).spec() else {
+    let Ok(spec) = (PaymentRail {
+        chain: Chain::Ton,
+        asset: Asset::Usdt,
+    })
+    .spec() else {
         return Vec::new();
     };
-    let Some(master) = spec.contract.map(|c| c.address) else { return Vec::new() };
+    let Some(master) = spec.contract.map(|c| c.address) else {
+        return Vec::new();
+    };
     let url = format!(
         "{}/jetton/transfers?address={}&jetton_master={master}&direction=in&limit=5",
         tc.url.trim_end_matches('/'),
         recipient.to_non_bounceable_uq()
     );
-    let Ok(resp) = state.http_client.get(&url).send().await else { return Vec::new() };
-    let Ok(ok) = resp.error_for_status() else { return Vec::new() };
-    let Ok(val) = read_bounded_json(ok, &tc.name, MAX_RPC_RESPONSE_BYTES).await else { return Vec::new() };
-    let Some(arr) = val.get("jetton_transfers").and_then(serde_json::Value::as_array) else {
+    let Ok(resp) = state.http_client.get(&url).send().await else {
+        return Vec::new();
+    };
+    let Ok(ok) = resp.error_for_status() else {
+        return Vec::new();
+    };
+    let Ok(val) = read_bounded_json(ok, &tc.name, MAX_RPC_RESPONSE_BYTES).await else {
+        return Vec::new();
+    };
+    let Some(arr) = val
+        .get("jetton_transfers")
+        .and_then(serde_json::Value::as_array)
+    else {
         return Vec::new();
     };
     arr.iter()
-        .filter_map(|i| i.get("transaction_hash").and_then(serde_json::Value::as_str))
+        .filter_map(|i| {
+            i.get("transaction_hash")
+                .and_then(serde_json::Value::as_str)
+        })
         .filter_map(|h| canonicalize_ton_hash(h).ok())
         .collect()
 }
@@ -259,17 +324,24 @@ fn matches_shared_pool_invoice(
     {
         return actual_memo.eq_ignore_ascii_case(expected_memo);
     }
-    let Some(expected_atomic) = inv.expected_atomic.as_deref().and_then(|s| s.parse::<u128>().ok()) else {
+    let Some(expected_atomic) = inv
+        .expected_atomic
+        .as_deref()
+        .and_then(|s| s.parse::<u128>().ok())
+    else {
         return false;
     };
-    let Ok(spec) = (PaymentRail { chain, asset }).spec() else { return false };
+    let Ok(spec) = (PaymentRail { chain, asset }).spec() else {
+        return false;
+    };
     let price = if asset.is_stablecoin() {
         1_000_000_u128
     } else {
         u128::try_from(inv.oracle_price_usd_micros.unwrap_or(1_000_000).max(1)).unwrap_or(1_000_000)
     };
     let tol_cents = u64::try_from(inv.tolerance_cents.max(0)).unwrap_or(2);
-    let Ok(tol) = cryptopay_types::usd_cents_to_tolerance_atomic(tol_cents, price, spec.decimals) else {
+    let Ok(tol) = cryptopay_types::usd_cents_to_tolerance_atomic(tol_cents, price, spec.decimals)
+    else {
         return false;
     };
     received_atomic.abs_diff(expected_atomic) <= tol.raw()
@@ -298,7 +370,8 @@ async fn verify_discovered_tx(
             invoice_usd_cents: u64::try_from(inv.quoted_usd_cents.max(0)).unwrap_or(0),
             invoice_created_unix: created_unix,
         };
-        let q = fetch_and_verify_evm_tx(&state.http_client, &pool.providers, target, tx_hash).await?;
+        let q =
+            fetch_and_verify_evm_tx(&state.http_client, &pool.providers, target, tx_hash).await?;
         let provs = q.agreed_providers;
         return Ok(q
             .value
@@ -314,8 +387,10 @@ async fn verify_discovered_tx(
                         ton_msg_hash: None,
                         block_number: t.block_number,
                         block_hash: t.block_hash,
-                        block_timestamp: OffsetDateTime::from_unix_timestamp(i64::try_from(t.block_timestamp_unix).unwrap_or(0))
-                            .unwrap_or_else(|_| OffsetDateTime::now_utc()),
+                        block_timestamp: OffsetDateTime::from_unix_timestamp(
+                            i64::try_from(t.block_timestamp_unix).unwrap_or(0),
+                        )
+                        .unwrap_or_else(|_| OffsetDateTime::now_utc()),
                         from_address: Some(t.from.to_eip55()),
                         to_address: t.to.to_eip55(),
                         contract_address: t.contract.as_ref().map(EvmAddress::to_eip55),
@@ -330,9 +405,25 @@ async fn verify_discovered_tx(
 
     if chain == Chain::Ton && asset == Asset::Usdt {
         let recipient = TonAddress::parse(deposit_addr)?;
-        let tc = pool.providers.iter().find(|p| p.name.contains("toncenter")).ok_or(ServerError::Overloaded("missing toncenter"))?;
-        let ta = pool.providers.iter().find(|p| p.name.contains("tonapi")).ok_or(ServerError::Overloaded("missing tonapi"))?;
-        let q = fetch_and_verify_ton_jetton_tx(&state.http_client, &tc.url, &ta.url, tx_hash, recipient, created_unix).await?;
+        let tc = pool
+            .providers
+            .iter()
+            .find(|p| p.name.contains("toncenter"))
+            .ok_or(ServerError::Overloaded("missing toncenter"))?;
+        let ta = pool
+            .providers
+            .iter()
+            .find(|p| p.name.contains("tonapi"))
+            .ok_or(ServerError::Overloaded("missing tonapi"))?;
+        let q = fetch_and_verify_ton_jetton_tx(
+            &state.http_client,
+            &tc.url,
+            &ta.url,
+            tx_hash,
+            recipient,
+            created_unix,
+        )
+        .await?;
         let t = q.value;
         return Ok(vec![(
             IncomingSettlement {
@@ -344,11 +435,16 @@ async fn verify_discovered_tx(
                 ton_msg_hash: Some(t.ton_msg_hash),
                 block_number: 0,
                 block_hash: String::new(),
-                block_timestamp: OffsetDateTime::from_unix_timestamp(i64::try_from(t.block_timestamp_unix).unwrap_or(0))
-                    .unwrap_or_else(|_| OffsetDateTime::now_utc()),
+                block_timestamp: OffsetDateTime::from_unix_timestamp(
+                    i64::try_from(t.block_timestamp_unix).unwrap_or(0),
+                )
+                .unwrap_or_else(|_| OffsetDateTime::now_utc()),
                 from_address: Some(t.from.to_non_bounceable_uq()),
                 to_address: t.to.to_non_bounceable_uq(),
-                contract_address: t.jetton_master.as_ref().map(TonAddress::to_non_bounceable_uq),
+                contract_address: t
+                    .jetton_master
+                    .as_ref()
+                    .map(TonAddress::to_non_bounceable_uq),
                 amount_atomic: t.amount,
                 quorum_providers: q.agreed_providers,
             },

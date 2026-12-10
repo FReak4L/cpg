@@ -83,16 +83,29 @@ async fn live_mainnet_tron_usdt_2_of_3_solidity_quorum_proof() {
         .await
         .unwrap();
     let mut found_trc = None;
-    if let Some(txs) = blk.get("transactions").and_then(serde_json::Value::as_array) {
+    if let Some(txs) = blk
+        .get("transactions")
+        .and_then(serde_json::Value::as_array)
+    {
         for tx in txs {
-            let ret = tx.pointer("/ret/0/contractRet").and_then(serde_json::Value::as_str);
-            let ctype = tx.pointer("/raw_data/contract/0/type").and_then(serde_json::Value::as_str);
-            let caddr = tx.pointer("/raw_data/contract/0/parameter/value/contract_address").and_then(serde_json::Value::as_str);
-            let data = tx.pointer("/raw_data/contract/0/parameter/value/data").and_then(serde_json::Value::as_str);
+            let ret = tx
+                .pointer("/ret/0/contractRet")
+                .and_then(serde_json::Value::as_str);
+            let ctype = tx
+                .pointer("/raw_data/contract/0/type")
+                .and_then(serde_json::Value::as_str);
+            let caddr = tx
+                .pointer("/raw_data/contract/0/parameter/value/contract_address")
+                .and_then(serde_json::Value::as_str);
+            let data = tx
+                .pointer("/raw_data/contract/0/parameter/value/data")
+                .and_then(serde_json::Value::as_str);
             if ret == Some("SUCCESS")
                 && ctype == Some("TriggerSmartContract")
-                && caddr.map(str::to_ascii_lowercase).as_deref() == Some("41a614f803b6fd780986a42c78ec9c7f77e6ded13c")
-                && let (Some(txid), Some(call_data)) = (tx.get("txID").and_then(serde_json::Value::as_str), data)
+                && caddr.map(str::to_ascii_lowercase).as_deref()
+                    == Some("41a614f803b6fd780986a42c78ec9c7f77e6ded13c")
+                && let (Some(txid), Some(call_data)) =
+                    (tx.get("txID").and_then(serde_json::Value::as_str), data)
                 && call_data.starts_with("a9059cbb")
                 && call_data.len() >= 72
             {
@@ -104,7 +117,8 @@ async fn live_mainnet_tron_usdt_2_of_3_solidity_quorum_proof() {
             }
         }
     }
-    let (trc_txid, trc_recipient) = found_trc.expect("expected at least 1 TRC-20 USDT transfer in settled TRON block");
+    let (trc_txid, trc_recipient) =
+        found_trc.expect("expected at least 1 TRC-20 USDT transfer in settled TRON block");
     let trc_quorum = fetch_and_verify_tron_tx(
         &client,
         &pools[&Chain::Tron].providers,
@@ -143,14 +157,18 @@ async fn live_mainnet_ton_usdt_jetton_2_of_2_quorum_proof() {
     let mut found_jetton = None;
     for item in tc_json["jetton_transfers"].as_array().unwrap() {
         if item["transaction_aborted"].as_bool() == Some(false)
-            && let (Some(h), Some(d)) = (item["transaction_hash"].as_str(), item["destination"].as_str())
+            && let (Some(h), Some(d)) = (
+                item["transaction_hash"].as_str(),
+                item["destination"].as_str(),
+            )
             && let (Ok(hex_h), Ok(dest_addr)) = (canonicalize_ton_hash(h), TonAddress::parse(d))
         {
             found_jetton = Some((hex_h, dest_addr));
             break;
         }
     }
-    let (jetton_tx_hex, jetton_recipient) = found_jetton.expect("expected at least 1 live TON USDT Jetton transfer");
+    let (jetton_tx_hex, jetton_recipient) =
+        found_jetton.expect("expected at least 1 live TON USDT Jetton transfer");
     tokio::time::sleep(Duration::from_millis(1_200)).await;
     let jetton_quorum = fetch_and_verify_ton_jetton_tx(
         &client,
@@ -162,7 +180,10 @@ async fn live_mainnet_ton_usdt_jetton_2_of_2_quorum_proof() {
     )
     .await
     .unwrap_or_else(|e| panic!("Live TON 2-of-2 Quorum failed on {jetton_tx_hex}: {e}"));
-    assert_eq!(jetton_quorum.agreed_providers, vec!["tonapi", "toncenter_v3"]);
+    assert_eq!(
+        jetton_quorum.agreed_providers,
+        vec!["tonapi", "toncenter_v3"]
+    );
     println!(
         "LIVE_TON_USDT_QUORUM: tx={} lt={} amount_atomic={} agreed={:?}",
         jetton_quorum.value.tx_hash,
@@ -175,12 +196,12 @@ async fn live_mainnet_ton_usdt_jetton_2_of_2_quorum_proof() {
 #[tokio::test]
 #[ignore = "hits live public mainnet RPCs; run explicitly with --ignored"]
 async fn live_mainnet_fee_probe_and_dynamic_ranking_proof() {
-    use std::collections::HashMap;
     use cryptopay_chains::{
         ChainCircuitBreaker, FeeSource, FeeStore, MAX_FEE_SAMPLE_AGE_SECS, OracleQuote,
         OracleSnapshot, OracleStore, poll_chain_fee_sample, rank_healthy_rails_with_fees,
     };
     use cryptopay_types::asset::ALLOWED_RAILS;
+    use std::collections::HashMap;
 
     let now_unix = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
@@ -194,7 +215,9 @@ async fn live_mainnet_fee_probe_and_dynamic_ranking_proof() {
     let mut quotes = HashMap::new();
     for spec in CHAINLINK_FEEDS {
         let pool = &pools[&spec.chain];
-        if let Ok(q) = fetch_chainlink_price_usd_micros(&client, &pool.providers, spec, now_unix).await {
+        if let Ok(q) =
+            fetch_chainlink_price_usd_micros(&client, &pool.providers, spec, now_unix).await
+        {
             quotes.insert(
                 spec.asset,
                 OracleQuote {
@@ -206,9 +229,18 @@ async fn live_mainnet_fee_probe_and_dynamic_ranking_proof() {
             );
         }
     }
-    assert!(quotes.contains_key(&Asset::Usdt), "live Chainlink USDT quote required");
-    assert!(quotes.contains_key(&Asset::Bnb), "live Chainlink BNB quote required");
-    oracle.update(OracleSnapshot { quotes, refreshed_at_unix: now_unix });
+    assert!(
+        quotes.contains_key(&Asset::Usdt),
+        "live Chainlink USDT quote required"
+    );
+    assert!(
+        quotes.contains_key(&Asset::Bnb),
+        "live Chainlink BNB quote required"
+    );
+    oracle.update(OracleSnapshot {
+        quotes,
+        refreshed_at_unix: now_unix,
+    });
 
     // 2. Live on-chain fee polling across all configured mainnet RPC pools
     let fees = FeeStore::new();
@@ -219,7 +251,8 @@ async fn live_mainnet_fee_probe_and_dynamic_ranking_proof() {
             cb.record_success(&p.name);
         }
         breakers.insert(chain, cb);
-        if let Some(sample) = poll_chain_fee_sample(&client, chain, &pool.providers, now_unix).await {
+        if let Some(sample) = poll_chain_fee_sample(&client, chain, &pool.providers, now_unix).await
+        {
             println!(
                 "LIVE_FEE_SAMPLE: chain={:?} gas_wei={:?} tron_energy_sun={:?} src={:?}",
                 sample.chain, sample.gas_price_wei, sample.tron_energy_fee_sun, sample.source
@@ -228,7 +261,10 @@ async fn live_mainnet_fee_probe_and_dynamic_ranking_proof() {
         }
     }
 
-    let usdt_rails: Vec<_> = ALLOWED_RAILS.iter().filter(|r| r.rail.asset == Asset::Usdt).collect();
+    let usdt_rails: Vec<_> = ALLOWED_RAILS
+        .iter()
+        .filter(|r| r.rail.asset == Asset::Usdt)
+        .collect();
     let ranked = rank_healthy_rails_with_fees(
         &usdt_rails,
         &oracle,
@@ -254,7 +290,16 @@ async fn live_mainnet_fee_probe_and_dynamic_ranking_proof() {
             r.recommended
         );
     }
-    let live_count = ranked.iter().filter(|r| r.fee_source == FeeSource::LiveRpc).count();
-    assert!(live_count >= 4, "expected >= 4 live RPC fee samples, got {live_count}");
-    assert!(ranked[0].recommended, "top healthy rail must be recommended");
+    let live_count = ranked
+        .iter()
+        .filter(|r| r.fee_source == FeeSource::LiveRpc)
+        .count();
+    assert!(
+        live_count >= 4,
+        "expected >= 4 live RPC fee samples, got {live_count}"
+    );
+    assert!(
+        ranked[0].recommended,
+        "top healthy rail must be recommended"
+    );
 }

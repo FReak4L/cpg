@@ -30,7 +30,9 @@ impl Default for Argon2Gate {
 
 impl Argon2Gate {
     pub fn new() -> Self {
-        Self { sem: Arc::new(Semaphore::new(1)) }
+        Self {
+            sem: Arc::new(Semaphore::new(1)),
+        }
     }
 
     fn hasher() -> Result<Argon2<'static>, CryptoError> {
@@ -43,7 +45,11 @@ impl Argon2Gate {
         if password.len() < 12 || password.len() > 128 {
             return Err(CryptoError::PasswordAuthFailed);
         }
-        let _permit = self.sem.acquire().await.map_err(|_| CryptoError::PasswordAuthFailed)?;
+        let _permit = self
+            .sem
+            .acquire()
+            .await
+            .map_err(|_| CryptoError::PasswordAuthFailed)?;
         let pw = Zeroizing::new(password.to_owned());
         tokio::task::spawn_blocking(move || {
             let hasher = Self::hasher()?;
@@ -56,22 +62,32 @@ impl Argon2Gate {
         .map_err(|_| CryptoError::PasswordAuthFailed)?
     }
 
-    pub async fn verify_password(&self, password: &str, phc_hash: &str) -> Result<bool, CryptoError> {
+    pub async fn verify_password(
+        &self,
+        password: &str,
+        phc_hash: &str,
+    ) -> Result<bool, CryptoError> {
         // Reject oversized passwords BEFORE acquiring semaphore to prevent memory/CPU DoS.
         if password.is_empty() || password.len() > 128 || phc_hash.len() > 256 {
             return Ok(false);
         }
-        let parsed_check = PasswordHash::new(phc_hash).map_err(|_| CryptoError::PasswordAuthFailed)?;
+        let parsed_check =
+            PasswordHash::new(phc_hash).map_err(|_| CryptoError::PasswordAuthFailed)?;
         if parsed_check.algorithm != Algorithm::Argon2id.ident() {
             return Err(CryptoError::PasswordAuthFailed);
         }
         // Guard against tampered DB PHC strings requesting huge m_cost / t_cost OOM!
-        let params = Params::try_from(&parsed_check).map_err(|_| CryptoError::PasswordAuthFailed)?;
+        let params =
+            Params::try_from(&parsed_check).map_err(|_| CryptoError::PasswordAuthFailed)?;
         if params.m_cost() > ARGON2_M_COST_KIB || params.t_cost() > 10 || params.p_cost() > 4 {
             return Err(CryptoError::PasswordAuthFailed);
         }
 
-        let _permit = self.sem.acquire().await.map_err(|_| CryptoError::PasswordAuthFailed)?;
+        let _permit = self
+            .sem
+            .acquire()
+            .await
+            .map_err(|_| CryptoError::PasswordAuthFailed)?;
         let pw = Zeroizing::new(password.to_owned());
         let stored = phc_hash.to_owned();
         tokio::task::spawn_blocking(move || {
@@ -149,7 +165,11 @@ pub fn verify_totp_code_with_step(
 }
 
 /// Verifies a 6-digit RFC 6238 TOTP code (allowing ±1 time step skew = ±30s).
-pub fn verify_totp_code(secret_bytes: &[u8], code: &str, unix_time: u64) -> Result<bool, CryptoError> {
+pub fn verify_totp_code(
+    secret_bytes: &[u8],
+    code: &str,
+    unix_time: u64,
+) -> Result<bool, CryptoError> {
     Ok(verify_totp_code_with_step(secret_bytes, code, unix_time, None)?.is_some())
 }
 
@@ -182,8 +202,14 @@ pub fn format_totp_otpauth_uri(username: &str, secret_bytes: &[u8]) -> String {
         .chars()
         .filter(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-' | '@'))
         .collect();
-    let label = if safe_user.is_empty() { "admin" } else { safe_user.as_str() };
-    format!("otpauth://totp/CryptoPay:{label}?secret={b32}&issuer=CryptoPay&algorithm=SHA1&digits=6&period=30")
+    let label = if safe_user.is_empty() {
+        "admin"
+    } else {
+        safe_user.as_str()
+    };
+    format!(
+        "otpauth://totp/CryptoPay:{label}?secret={b32}&issuer=CryptoPay&algorithm=SHA1&digits=6&period=30"
+    )
 }
 
 #[cfg(test)]
@@ -225,13 +251,24 @@ mod tests {
         // t=1111111109 -> 07081804 -> "081804"
         // t=1234567890 -> 89005924 -> "005924"
         let rfc_secret = b"12345678901234567890";
-        assert_eq!(verify_totp_code_with_step(rfc_secret, "287082", 59, None).unwrap(), Some(1));
-        assert_eq!(verify_totp_code_with_step(rfc_secret, "081804", 1_111_111_109, None).unwrap(), Some(37_037_036));
-        let step = verify_totp_code_with_step(rfc_secret, "005924", 1_234_567_890, None).unwrap().unwrap();
+        assert_eq!(
+            verify_totp_code_with_step(rfc_secret, "287082", 59, None).unwrap(),
+            Some(1)
+        );
+        assert_eq!(
+            verify_totp_code_with_step(rfc_secret, "081804", 1_111_111_109, None).unwrap(),
+            Some(37_037_036)
+        );
+        let step = verify_totp_code_with_step(rfc_secret, "005924", 1_234_567_890, None)
+            .unwrap()
+            .unwrap();
         assert_eq!(step, 41_152_263);
 
         // Replaying the exact same 6-digit code in the same step MUST fail!
-        assert_eq!(verify_totp_code_with_step(rfc_secret, "005924", 1_234_567_891, Some(step)).unwrap(), None);
+        assert_eq!(
+            verify_totp_code_with_step(rfc_secret, "005924", 1_234_567_891, Some(step)).unwrap(),
+            None
+        );
 
         // ±1 step (±30s) skew accepted; ±2 steps (±60s) rejected
         assert!(verify_totp_code(rfc_secret, "005924", 1_234_567_890 + 30).unwrap());
@@ -241,7 +278,10 @@ mod tests {
         assert!(verify_totp_code(b"short", "123456", 59).is_err());
 
         // RFC 4648 Base32 & otpauth URI verification
-        assert_eq!(totp_secret_to_base32(b"12345678901234567890"), "GEZDGNBVGY3TQOJQGEZDGNBVGY3TQOJQ");
+        assert_eq!(
+            totp_secret_to_base32(b"12345678901234567890"),
+            "GEZDGNBVGY3TQOJQGEZDGNBVGY3TQOJQ"
+        );
         let uri = format_totp_otpauth_uri("ops_admin", b"12345678901234567890");
         assert!(uri.starts_with("otpauth://totp/CryptoPay:ops_admin?secret=GEZDGNBVGY3TQOJQGEZDGNBVGY3TQOJQ&issuer=CryptoPay"));
     }

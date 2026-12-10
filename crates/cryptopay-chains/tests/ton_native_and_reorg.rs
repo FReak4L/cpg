@@ -221,9 +221,18 @@ async fn reorg_verifier_confirms_canonical_detects_2_of_2_reorg_and_resists_sing
 
     // 1. 2 honest + 1 rogue -> canonical STILL TRUE (single rogue RPC CANNOT trigger false reorg!)
     let mixed = vec![
-        ProviderEndpoint { name: "rogue".to_owned(), url: fork1.clone() },
-        ProviderEndpoint { name: "good1".to_owned(), url: good1.clone() },
-        ProviderEndpoint { name: "good2".to_owned(), url: good2 },
+        ProviderEndpoint {
+            name: "rogue".to_owned(),
+            url: fork1.clone(),
+        },
+        ProviderEndpoint {
+            name: "good1".to_owned(),
+            url: good1.clone(),
+        },
+        ProviderEndpoint {
+            name: "good2".to_owned(),
+            url: good2,
+        },
     ];
     assert!(
         verify_block_still_canonical(&client, &mixed, Chain::Ethereum, 20_000_000, &canonical)
@@ -233,8 +242,14 @@ async fn reorg_verifier_confirms_canonical_detects_2_of_2_reorg_and_resists_sing
 
     // 2. 2-of-2 RPCs report forked hash -> CONFIRMED REORG (`Ok(false)`)!
     let reorged = vec![
-        ProviderEndpoint { name: "f1".to_owned(), url: fork1.clone() },
-        ProviderEndpoint { name: "f2".to_owned(), url: fork2 },
+        ProviderEndpoint {
+            name: "f1".to_owned(),
+            url: fork1.clone(),
+        },
+        ProviderEndpoint {
+            name: "f2".to_owned(),
+            url: fork2,
+        },
     ];
     assert!(
         !verify_block_still_canonical(&client, &reorged, Chain::Polygon, 65_000_000, &canonical)
@@ -244,8 +259,14 @@ async fn reorg_verifier_confirms_canonical_detects_2_of_2_reorg_and_resists_sing
 
     // 3. 1-of-2 disagreement -> fails closed with QuorumDisagreement!
     let split = vec![
-        ProviderEndpoint { name: "good1".to_owned(), url: good1 },
-        ProviderEndpoint { name: "f1".to_owned(), url: fork1 },
+        ProviderEndpoint {
+            name: "good1".to_owned(),
+            url: good1,
+        },
+        ProviderEndpoint {
+            name: "f1".to_owned(),
+            url: fork1,
+        },
     ];
     assert!(matches!(
         verify_block_still_canonical(&client, &split, Chain::Arbitrum, 100, &canonical).await,
@@ -254,8 +275,14 @@ async fn reorg_verifier_confirms_canonical_detects_2_of_2_reorg_and_resists_sing
 
     // 4. TRON /walletsolidity/getblockbynum 2-of-2 reorg detection!
     let tron_reorged = vec![
-        ProviderEndpoint { name: "t1".to_owned(), url: tron1 },
-        ProviderEndpoint { name: "t2".to_owned(), url: tron2 },
+        ProviderEndpoint {
+            name: "t1".to_owned(),
+            url: tron1,
+        },
+        ProviderEndpoint {
+            name: "t2".to_owned(),
+            url: tron2,
+        },
     ];
     assert!(
         !verify_block_still_canonical(&client, &tron_reorged, Chain::Tron, 88_000_000, &canonical)

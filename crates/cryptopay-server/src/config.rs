@@ -111,16 +111,20 @@ impl WalletRegistry {
             .map_err(|_| ServerError::BadRequest("wallets.toml must be valid UTF-8"))?;
         reject_secret_material(text)?;
 
-        let raw: RawWalletManifest =
-            toml::from_str(text).map_err(|_| ServerError::BadRequest("invalid wallets.toml syntax"))?;
+        let raw: RawWalletManifest = toml::from_str(text)
+            .map_err(|_| ServerError::BadRequest("invalid wallets.toml syntax"))?;
         if !matches!(raw.version, 1 | 2) || raw.merchant_id.trim().is_empty() {
-            return Err(ServerError::BadRequest("unsupported wallets.toml version or empty merchant_id"));
+            return Err(ServerError::BadRequest(
+                "unsupported wallets.toml version or empty merchant_id",
+            ));
         }
         let mut meta_pub = [0_u8; 32];
         hex::decode_to_slice(raw.metadata_x25519_pubkey_hex.trim(), &mut meta_pub)
             .map_err(|_| ServerError::BadRequest("invalid metadata_x25519_pubkey_hex"))?;
         if !is_valid_x25519_pubkey(&meta_pub) {
-            return Err(ServerError::BadRequest("non-contributory X25519 metadata pubkey rejected"));
+            return Err(ServerError::BadRequest(
+                "non-contributory X25519 metadata pubkey rejected",
+            ));
         }
 
         let active_evm = parse_safe_evm_list(&raw.active.evm_addresses)?;
@@ -145,10 +149,20 @@ impl WalletRegistry {
             ));
         }
 
-        for xpub in raw.active.evm_xpub.iter().chain(raw.airlock.evm_xpub.iter()) {
+        for xpub in raw
+            .active
+            .evm_xpub
+            .iter()
+            .chain(raw.airlock.evm_xpub.iter())
+        {
             let _ = derive_evm_child(xpub, 0)?;
         }
-        for xpub in raw.active.tron_xpub.iter().chain(raw.airlock.tron_xpub.iter()) {
+        for xpub in raw
+            .active
+            .tron_xpub
+            .iter()
+            .chain(raw.airlock.tron_xpub.iter())
+        {
             let _ = derive_tron_child(xpub, 0)?;
         }
 
@@ -193,9 +207,13 @@ impl WalletRegistry {
     /// Returns the watch-only HD `xpub` used for isolated `hd_per_invoice` Airlock derivation on `chain`.
     pub fn airlock_hd_xpub(&self, chain: Chain) -> Option<&str> {
         if chain.is_evm() {
-            self.airlock_evm_xpub.as_deref().or(self.active_evm_xpub.as_deref())
+            self.airlock_evm_xpub
+                .as_deref()
+                .or(self.active_evm_xpub.as_deref())
         } else if chain == Chain::Tron {
-            self.airlock_tron_xpub.as_deref().or(self.active_tron_xpub.as_deref())
+            self.airlock_tron_xpub
+                .as_deref()
+                .or(self.active_tron_xpub.as_deref())
         } else {
             None
         }
@@ -207,26 +225,59 @@ impl WalletRegistry {
         if chain.is_evm() {
             if !self.airlock_evm.is_empty() {
                 return (
-                    self.airlock_evm.iter().copied().map(CanonicalAddress::Evm).collect(),
+                    self.airlock_evm
+                        .iter()
+                        .copied()
+                        .map(CanonicalAddress::Evm)
+                        .collect(),
                     "airlock_pool",
                 );
             }
-            (self.active_evm.iter().copied().map(CanonicalAddress::Evm).collect(), "static_pool")
+            (
+                self.active_evm
+                    .iter()
+                    .copied()
+                    .map(CanonicalAddress::Evm)
+                    .collect(),
+                "static_pool",
+            )
         } else if chain == Chain::Tron {
             if !self.airlock_tron.is_empty() {
                 return (
-                    self.airlock_tron.iter().copied().map(CanonicalAddress::Tron).collect(),
+                    self.airlock_tron
+                        .iter()
+                        .copied()
+                        .map(CanonicalAddress::Tron)
+                        .collect(),
                     "airlock_pool",
                 );
             }
-            (self.active_tron.iter().copied().map(CanonicalAddress::Tron).collect(), "static_pool")
+            (
+                self.active_tron
+                    .iter()
+                    .copied()
+                    .map(CanonicalAddress::Tron)
+                    .collect(),
+                "static_pool",
+            )
         } else if !self.airlock_ton.is_empty() {
             (
-                self.airlock_ton.iter().copied().map(CanonicalAddress::Ton).collect(),
+                self.airlock_ton
+                    .iter()
+                    .copied()
+                    .map(CanonicalAddress::Ton)
+                    .collect(),
                 "airlock_pool",
             )
         } else {
-            (self.active_ton.iter().copied().map(CanonicalAddress::Ton).collect(), "static_pool")
+            (
+                self.active_ton
+                    .iter()
+                    .copied()
+                    .map(CanonicalAddress::Ton)
+                    .collect(),
+                "static_pool",
+            )
         }
     }
 
@@ -291,7 +342,9 @@ fn parse_verified_merchant_profile(
         None => None,
     };
     if raw.verified && domain.is_none() {
-        return Err(ServerError::BadRequest("merchant.verified=true requires merchant.domain"));
+        return Err(ServerError::BadRequest(
+            "merchant.verified=true requires merchant.domain",
+        ));
     }
     let logo_url = match raw.logo_url.as_deref() {
         Some(u) => Some(validate_merchant_logo_url(u, domain.as_deref())?),
@@ -325,7 +378,10 @@ fn parse_verified_merchant_profile(
 
 fn validate_merchant_logo_url(raw: &str, domain: Option<&str>) -> Result<String, ServerError> {
     let trimmed = raw.trim();
-    if trimmed.is_empty() || trimmed.len() > 512 || trimmed.chars().any(|c| c.is_control() || c.is_whitespace()) {
+    if trimmed.is_empty()
+        || trimmed.len() > 512
+        || trimmed.chars().any(|c| c.is_control() || c.is_whitespace())
+    {
         return Err(ServerError::BadRequest("invalid merchant.logo_url"));
     }
     if trimmed.starts_with('/') {
@@ -338,7 +394,9 @@ fn validate_merchant_logo_url(raw: &str, domain: Option<&str>) -> Result<String,
     if let Some(d) = domain {
         let same_or_sub = logo_host == d || logo_host.ends_with(&format!(".{d}"));
         if !same_or_sub {
-            return Err(ServerError::BadRequest("merchant.logo_url host must match merchant.domain"));
+            return Err(ServerError::BadRequest(
+                "merchant.logo_url host must match merchant.domain",
+            ));
         }
     }
     Ok(trimmed.to_owned())
@@ -365,7 +423,9 @@ fn validate_registered_since(raw: &str) -> Result<String, ServerError> {
         _ => false,
     };
     if !valid {
-        return Err(ServerError::BadRequest("merchant.registered_since must be YYYY-MM or YYYY-MM-DD"));
+        return Err(ServerError::BadRequest(
+            "merchant.registered_since must be YYYY-MM or YYYY-MM-DD",
+        ));
     }
     Ok(trimmed.to_owned())
 }
@@ -375,7 +435,9 @@ fn parse_safe_evm_list(list: &[String]) -> Result<Vec<EvmAddress>, ServerError> 
     for s in list {
         let a = EvmAddress::parse(s)?;
         if a.is_known_burn() || is_official_token_contract(s) {
-            return Err(ServerError::BadRequest("burn or token contract EVM address forbidden"));
+            return Err(ServerError::BadRequest(
+                "burn or token contract EVM address forbidden",
+            ));
         }
         out.push(a);
     }
@@ -387,7 +449,9 @@ fn parse_safe_tron_list(list: &[String]) -> Result<Vec<TronAddress>, ServerError
     for s in list {
         let a = TronAddress::parse_base58(s)?;
         if a.is_zero() || is_official_token_contract(s) {
-            return Err(ServerError::BadRequest("zero or token contract TRON address forbidden"));
+            return Err(ServerError::BadRequest(
+                "zero or token contract TRON address forbidden",
+            ));
         }
         out.push(a);
     }
@@ -399,7 +463,9 @@ fn parse_safe_ton_list(list: &[String]) -> Result<Vec<TonAddress>, ServerError> 
     for s in list {
         let a = TonAddress::parse(s)?;
         if a.is_zero() || is_official_token_contract(s) {
-            return Err(ServerError::BadRequest("zero or token contract TON address forbidden"));
+            return Err(ServerError::BadRequest(
+                "zero or token contract TON address forbidden",
+            ));
         }
         out.push(a);
     }
@@ -421,7 +487,10 @@ impl std::fmt::Debug for RuntimeKeys {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("RuntimeKeys")
             .field("public_base_url", &self.public_base_url)
-            .field("server_ed25519_pubkey", &hex::encode(self.server_ed25519_pubkey))
+            .field(
+                "server_ed25519_pubkey",
+                &hex::encode(self.server_ed25519_pubkey),
+            )
             .finish_non_exhaustive()
     }
 }
@@ -454,7 +523,10 @@ impl std::fmt::Debug for RiskRuntimeConfig {
             .field("allowed_hosts", &self.allowed_hosts)
             .field("require_pow_on_links", &self.require_pow_on_links)
             .field("pow_difficulty", &self.pow_difficulty)
-            .field("enable_live_onchain_screening", &self.enable_live_onchain_screening)
+            .field(
+                "enable_live_onchain_screening",
+                &self.enable_live_onchain_screening,
+            )
             .field("kyt_policy", &self.kyt_policy)
             .finish_non_exhaustive()
     }
@@ -537,7 +609,10 @@ registered_since = "2024-03"
         let reg = load_signed(&toml).expect("valid merchant profile must load");
         assert_eq!(reg.merchant.display_name, "Accsell Store");
         assert_eq!(reg.merchant.domain.as_deref(), Some("merchant.example"));
-        assert_eq!(reg.merchant.logo_url.as_deref(), Some("https://cdn.merchant.example/logo.png"));
+        assert_eq!(
+            reg.merchant.logo_url.as_deref(),
+            Some("https://cdn.merchant.example/logo.png")
+        );
         assert!(reg.merchant.verified);
         assert_eq!(reg.merchant.registered_since.as_deref(), Some("2024-03"));
         // Auto-pinned from merchant.domain when allowed_return_hosts is omitted:
@@ -550,11 +625,18 @@ registered_since = "2024-03"
     #[test]
     fn tampered_verified_flag_fails_ed25519_verification() {
         let key = SigningKey::from_bytes(&[9u8; 32]);
-        let clean = sample_toml("[merchant]\ndisplay_name = \"Shop\"\ndomain = \"shop.example\"\nverified = false\n");
+        let clean = sample_toml(
+            "[merchant]\ndisplay_name = \"Shop\"\ndomain = \"shop.example\"\nverified = false\n",
+        );
         let sig = sign_wallet_manifest(&key, clean.as_bytes());
         let tampered = clean.replace("verified = false", "verified = true");
         assert!(
-            WalletRegistry::load_verified(&key.verifying_key().to_bytes(), tampered.as_bytes(), &sig).is_err(),
+            WalletRegistry::load_verified(
+                &key.verifying_key().to_bytes(),
+                tampered.as_bytes(),
+                &sig
+            )
+            .is_err(),
             "tampered verified=true MUST be rejected by Ed25519 signature check"
         );
     }
@@ -562,16 +644,41 @@ registered_since = "2024-03"
     #[test]
     fn merchant_profile_rejects_phishing_spoofing_and_bad_inputs() {
         // verified=true without domain
-        assert!(load_signed(&sample_toml("[merchant]\ndisplay_name = \"Fake\"\nverified = true\n")).is_err());
+        assert!(
+            load_signed(&sample_toml(
+                "[merchant]\ndisplay_name = \"Fake\"\nverified = true\n"
+            ))
+            .is_err()
+        );
         // BiDi override in display_name
-        assert!(load_signed(&sample_toml("[merchant]\ndisplay_name = \"Shop\u{202E}moc.live\"\n")).is_err());
+        assert!(
+            load_signed(&sample_toml(
+                "[merchant]\ndisplay_name = \"Shop\u{202E}moc.live\"\n"
+            ))
+            .is_err()
+        );
         // Userinfo / path smuggling in domain
         assert!(load_signed(&sample_toml("[merchant]\ndomain = \"good.com@evil.com\"\n")).is_err());
         assert!(load_signed(&sample_toml("[merchant]\ndomain = \"good.com/evil\"\n")).is_err());
         // Off-domain or javascript logo
-        assert!(load_signed(&sample_toml("[merchant]\ndomain = \"merchant.example\"\nlogo_url = \"https://evil.com/x.png\"\n")).is_err());
-        assert!(load_signed(&sample_toml("[merchant]\ndomain = \"merchant.example\"\nlogo_url = \"javascript:alert(1)\"\n")).is_err());
-        assert!(load_signed(&sample_toml("[merchant]\ndomain = \"merchant.example\"\nlogo_url = \"/../secret.png\"\n")).is_err());
+        assert!(
+            load_signed(&sample_toml(
+                "[merchant]\ndomain = \"merchant.example\"\nlogo_url = \"https://evil.com/x.png\"\n"
+            ))
+            .is_err()
+        );
+        assert!(
+            load_signed(&sample_toml(
+                "[merchant]\ndomain = \"merchant.example\"\nlogo_url = \"javascript:alert(1)\"\n"
+            ))
+            .is_err()
+        );
+        assert!(
+            load_signed(&sample_toml(
+                "[merchant]\ndomain = \"merchant.example\"\nlogo_url = \"/../secret.png\"\n"
+            ))
+            .is_err()
+        );
         // Invalid registered_since
         assert!(load_signed(&sample_toml("[merchant]\nregistered_since = \"1999-01\"\n")).is_err());
         assert!(load_signed(&sample_toml("[merchant]\nregistered_since = \"2024-13\"\n")).is_err());

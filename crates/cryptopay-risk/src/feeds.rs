@@ -153,7 +153,11 @@ pub async fn fetch_bounded_bytes_unchecked_url(
         .await
         .map_err(|e| RiskError::UpstreamUnavailable {
             provider: "threat_feed".to_owned(),
-            detail: if e.is_timeout() { "timeout".to_owned() } else { "transport_error".to_owned() },
+            detail: if e.is_timeout() {
+                "timeout".to_owned()
+            } else {
+                "transport_error".to_owned()
+            },
         })?
         .error_for_status()
         .map_err(|e| RiskError::UpstreamUnavailable {
@@ -166,10 +170,14 @@ pub async fn fetch_bounded_bytes_unchecked_url(
         return Err(RiskError::FeedTooLarge { max_bytes });
     }
     let mut buf = Vec::with_capacity(16 * 1024);
-    while let Some(chunk) = resp.chunk().await.map_err(|_| RiskError::UpstreamUnavailable {
-        provider: "threat_feed".to_owned(),
-        detail: "chunk_read_error".to_owned(),
-    })? {
+    while let Some(chunk) = resp
+        .chunk()
+        .await
+        .map_err(|_| RiskError::UpstreamUnavailable {
+            provider: "threat_feed".to_owned(),
+            detail: "chunk_read_error".to_owned(),
+        })?
+    {
         if buf.len().saturating_add(chunk.len()) > max_bytes {
             return Err(RiskError::FeedTooLarge { max_bytes });
         }
@@ -188,11 +196,14 @@ pub fn parse_feed_bytes(kind: FeedKind, raw: &[u8]) -> ParsedThreatRecords {
             for line in text.lines() {
                 let s = line.trim();
                 if EvmAddress::parse(s).is_ok() {
-                    out.addresses.push(("evm".to_owned(), normalize_addr("evm", s)));
+                    out.addresses
+                        .push(("evm".to_owned(), normalize_addr("evm", s)));
                 } else if TronAddress::parse_base58(s).is_ok() {
-                    out.addresses.push(("tron".to_owned(), normalize_addr("tron", s)));
+                    out.addresses
+                        .push(("tron".to_owned(), normalize_addr("tron", s)));
                 } else if TonAddress::parse(s).is_ok() {
-                    out.addresses.push(("ton".to_owned(), normalize_addr("ton", s)));
+                    out.addresses
+                        .push(("ton".to_owned(), normalize_addr("ton", s)));
                 }
             }
         }
@@ -200,7 +211,8 @@ pub fn parse_feed_bytes(kind: FeedKind, raw: &[u8]) -> ParsedThreatRecords {
             for line in text.lines() {
                 let s = line.trim();
                 if TronAddress::parse_base58(s).is_ok() {
-                    out.addresses.push(("tron".to_owned(), normalize_addr("tron", s)));
+                    out.addresses
+                        .push(("tron".to_owned(), normalize_addr("tron", s)));
                 }
             }
         }
@@ -210,7 +222,8 @@ pub fn parse_feed_bytes(kind: FeedKind, raw: &[u8]) -> ParsedThreatRecords {
                     if let Some(addr) = item.get("address").and_then(serde_json::Value::as_str)
                         && EvmAddress::parse(addr).is_ok()
                     {
-                        out.addresses.push(("evm".to_owned(), normalize_addr("evm", addr)));
+                        out.addresses
+                            .push(("evm".to_owned(), normalize_addr("evm", addr)));
                     }
                 }
             }
@@ -288,8 +301,12 @@ pub fn parse_cex_allowlist_json(raw: &[u8]) -> Vec<CexAllowlistEntry> {
     };
     let mut out = Vec::new();
     for item in arr {
-        let Some(fam) = item.get("chain_family").and_then(serde_json::Value::as_str) else { continue };
-        let Some(addr) = item.get("address").and_then(serde_json::Value::as_str) else { continue };
+        let Some(fam) = item.get("chain_family").and_then(serde_json::Value::as_str) else {
+            continue;
+        };
+        let Some(addr) = item.get("address").and_then(serde_json::Value::as_str) else {
+            continue;
+        };
         let Some(exch) = item
             .get("exchange")
             .or_else(|| item.get("exchange_name"))
@@ -305,7 +322,11 @@ pub fn parse_cex_allowlist_json(raw: &[u8]) -> Vec<CexAllowlistEntry> {
             _ => false,
         };
         let clean_exch = exch.trim();
-        if valid && !clean_exch.is_empty() && clean_exch.len() <= 64 && !clean_exch.chars().any(char::is_control) {
+        if valid
+            && !clean_exch.is_empty()
+            && clean_exch.len() <= 64
+            && !clean_exch.chars().any(char::is_control)
+        {
             out.push(CexAllowlistEntry {
                 chain_family: fam_low.clone(),
                 address_norm: normalize_addr(&fam_low, addr),
@@ -376,8 +397,20 @@ mod tests {
             b"0x0330070FD38Ec3bB94F58FA55D40368271E9e54A\nnot-an-addr\nTA3rH2A7iHnm6pKH8gr9cK1EZnShnmZdFg\n",
         );
         assert_eq!(ofac.addresses.len(), 2);
-        assert_eq!(ofac.addresses[0], ("evm".to_owned(), "0x0330070fd38ec3bb94f58fa55d40368271e9e54a".to_owned()));
-        assert_eq!(ofac.addresses[1], ("tron".to_owned(), "TA3rH2A7iHnm6pKH8gr9cK1EZnShnmZdFg".to_owned()));
+        assert_eq!(
+            ofac.addresses[0],
+            (
+                "evm".to_owned(),
+                "0x0330070fd38ec3bb94f58fa55d40368271e9e54a".to_owned()
+            )
+        );
+        assert_eq!(
+            ofac.addresses[1],
+            (
+                "tron".to_owned(),
+                "TA3rH2A7iHnm6pKH8gr9cK1EZnShnmZdFg".to_owned()
+            )
+        );
 
         let mew = parse_feed_bytes(
             FeedKind::MewDarklistJson,
@@ -389,7 +422,13 @@ mod tests {
             FeedKind::PhishingDomainsTxt,
             b"# comment\nhttps://Evil-Phish.Example/login\nfake-wallet.net\nhttps://pay.\xd0\xb0ccsell.ir\n",
         );
-        assert_eq!(phish.domains, vec!["evil-phish.example".to_owned(), "fake-wallet.net".to_owned()]);
+        assert_eq!(
+            phish.domains,
+            vec![
+                "evil-phish.example".to_owned(),
+                "fake-wallet.net".to_owned()
+            ]
+        );
 
         let drop = parse_feed_bytes(
             FeedKind::SpamhausDropTxt,

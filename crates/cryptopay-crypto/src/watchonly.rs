@@ -28,7 +28,10 @@ pub fn derive_tron_child(account_xpub: &str, index: u32) -> Result<TronAddress, 
 
 /// Computes a deterministic TON `subwallet_id` from `base_subwallet_id` + `invoice_seq`
 /// so a single offline Ed25519 master key controls billions of watch-only TON sub-wallets.
-pub fn derive_ton_subwallet_id(base_subwallet_id: u32, invoice_seq: u32) -> Result<u32, CryptoError> {
+pub fn derive_ton_subwallet_id(
+    base_subwallet_id: u32,
+    invoice_seq: u32,
+) -> Result<u32, CryptoError> {
     if invoice_seq == 0 {
         return Err(CryptoError::DerivationFailed("invoice_seq must be >= 1"));
     }
@@ -76,15 +79,21 @@ mod tests {
     #[test]
     fn matches_official_bip44_metamask_trustwallet_and_tronlink_vectors() {
         assert_eq!(
-            derive_evm_child(BIP44_EVM_CHANGE_XPUB, 0).unwrap().to_eip55(),
+            derive_evm_child(BIP44_EVM_CHANGE_XPUB, 0)
+                .unwrap()
+                .to_eip55(),
             "0x9858EfFD232B4033E47d90003D41EC34EcaEda94"
         );
         assert_eq!(
-            derive_evm_child(BIP44_EVM_CHANGE_XPUB, 1).unwrap().to_eip55(),
+            derive_evm_child(BIP44_EVM_CHANGE_XPUB, 1)
+                .unwrap()
+                .to_eip55(),
             "0x6Fac4D18c912343BF86fa7049364Dd4E424Ab9C0"
         );
         assert_eq!(
-            derive_tron_child(BIP44_TRON_CHANGE_XPUB, 0).unwrap().to_base58(),
+            derive_tron_child(BIP44_TRON_CHANGE_XPUB, 0)
+                .unwrap()
+                .to_base58(),
             "TUEZSdKsoDHQMeZwihtdoBiN46zxhGWYdH"
         );
     }
