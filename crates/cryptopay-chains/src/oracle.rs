@@ -104,7 +104,7 @@ pub const FALLBACK_STABLECOIN_FEEDS: &[ChainlinkFeedSpec] = &[
         chain: Chain::Arbitrum,
         aggregator_address: "0x3f3f5dF88dC9F13eac63DF89EC16ef6e7E25DdE7",
         feed_decimals: 8,
-        max_stale_secs: 86_700,
+        max_stale_secs: 3_900, // Arbitrum Chainlink 1h heartbeat + 5m grace
         min_usd_micros: 950_000,
         max_usd_micros: 1_050_000,
     },
@@ -122,7 +122,7 @@ pub const FALLBACK_STABLECOIN_FEEDS: &[ChainlinkFeedSpec] = &[
         chain: Chain::Arbitrum,
         aggregator_address: "0x50834F3163758fcC1Df9973b6e91f0F0F0434aD3",
         feed_decimals: 8,
-        max_stale_secs: 86_700,
+        max_stale_secs: 3_900, // Arbitrum Chainlink 1h heartbeat + 5m grace
         min_usd_micros: 950_000,
         max_usd_micros: 1_050_000,
     },

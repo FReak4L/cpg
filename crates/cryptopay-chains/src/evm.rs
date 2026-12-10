@@ -199,12 +199,22 @@ pub fn verify_evm_receipt(
             if t0 != ERC20_TRANSFER_TOPIC0 {
                 continue;
             }
-            let decoded = decode_erc20_transfer_log(log)?;
-            if decoded.to != expected_recipient {
+            let Ok(log_contract) = EvmAddress::parse(&log.address) else {
+                continue;
+            };
+            if log_contract != allowed_contract {
+                // Non-official contracts (including ERC-721 Transfer with 4 topics / empty data)
+                // must never abort valid USDT/USDC settlement via strict ABI decoding, while still
+                // flagging spoofed ERC-20 transfers addressed directly to our recipient.
+                if let Ok(other) = decode_erc20_transfer_log(log)
+                    && other.to == expected_recipient
+                {
+                    saw_transfer_to_recipient_on_wrong_contract = true;
+                }
                 continue;
             }
-            if decoded.contract != allowed_contract {
-                saw_transfer_to_recipient_on_wrong_contract = true;
+            let decoded = decode_erc20_transfer_log(log)?;
+            if decoded.to != expected_recipient {
                 continue;
             }
             if decoded.amount.raw() == 0 {
@@ -597,5 +607,59 @@ mod tests {
             native_eth,
             "ethereum:0x9858EfFD232B4033E47d90003D41EC34EcaEda94@1?value=500000000000000"
         );
+    }
+
+    #[test]
+    fn erc721_four_topic_transfer_log_does_not_abort_valid_erc20_settlement() {
+        let recipient = EvmAddress::parse("0x9858EfFD232B4033E47d90003D41EC34EcaEda94").unwrap();
+        let sender = EvmAddress::parse("0x71C7656EC7ab88b098defB751B7401B5f6d8976F").unwrap();
+        let topic0 = format!("0x{}", hex::encode(ERC20_TRANSFER_TOPIC0));
+        let topic_from = format!("0x{:0>64}", hex::encode(sender.as_bytes()));
+        let topic_to = format!("0x{:0>64}", hex::encode(recipient.as_bytes()));
+        let token_id = format!("0x{:0>64}", "1");
+        let receipt = EvmReceipt {
+            transaction_hash: format!("0x{}", "11".repeat(32)),
+            block_number: "0x100".to_owned(),
+            block_hash: format!("0x{}", "22".repeat(32)),
+            status: "0x1".to_owned(),
+            logs: vec![
+                // Unrelated ERC-721 Transfer (same topic0, 4 topics, empty data!)
+                EvmLog {
+                    address: "0xBC4CA0EdA7647A8aB7C2061c2E118A18a936f13D".to_owned(),
+                    topics: vec![topic0.clone(), topic_from.clone(), topic_to.clone(), token_id],
+                    data: "0x".to_owned(),
+                    log_index: "0x0".to_owned(),
+                    removed: false,
+                },
+                // Official Base USDC Transfer
+                EvmLog {
+                    address: "0x833589fCD6eDb6E08f4c7C32D4f71b54bdA02913".to_owned(),
+                    topics: vec![topic0, topic_from, topic_to],
+                    data: format!("0x{:0>64x}", 10_000_000_u128),
+                    log_index: "0x1".to_owned(),
+                    removed: false,
+                },
+            ],
+        };
+        let head = EvmHeadContext {
+            chain_id: 8453,
+            latest_block: 0x120,
+            safe_block: Some(0x110),
+            finalized_block: Some(0x105),
+            tx_block_timestamp_unix: 1_770_000_100,
+        };
+        let verified = verify_evm_receipt_and_tx(
+            Chain::Base,
+            Asset::Usdc,
+            &receipt,
+            None,
+            &head,
+            recipient,
+            1_000,
+            1_770_000_000,
+        )
+        .expect("ERC-721 log on unrelated contract must not abort valid USDC settlement");
+        assert_eq!(verified.len(), 1);
+        assert_eq!(verified[0].amount_atomic, AtomicAmount(10_000_000));
     }
 }

@@ -99,10 +99,65 @@ async fn fetch_tron_solidity_block_hash(
         .error_for_status()
         .map_err(|e| ChainError::RpcTransport { provider: ep.name.clone(), detail: e.to_string() })?;
     let val = read_bounded_json(resp, &ep.name, MAX_RPC_RESPONSE_BYTES).await?;
+    // TRON nodes often return HTTP 200 with {"Error": "..."} or {"code": "..."} on transient rate-limit/RPC faults.
+    // Treat error payloads as transport errors instead of Ok(None) so outages never trigger false reorg holds!
+    if val.get("Error").is_some()
+        || val.get("error").is_some()
+        || val.get("message").is_some()
+        || val.get("code").is_some()
+    {
+        return Err(ChainError::RpcTransport {
+            provider: ep.name.clone(),
+            detail: "TRON solidity getblockbynum returned HTTP 200 error payload".to_owned(),
+        });
+    }
     let Some(block_id) = val.get("blockID").and_then(serde_json::Value::as_str) else {
         return Ok(None);
     };
     Ok(Some(normalize_block_hash(block_id)?))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use axum::{Json, Router, routing::post};
+    use tokio::net::TcpListener;
+
+    #[tokio::test]
+    async fn tron_http_200_error_json_is_transport_error_not_false_reorg() {
+        let app = Router::new().route(
+            "/walletsolidity/getblockbynum",
+            post(|| async { Json(json!({"Error": "rate limit exceeded"})) }),
+        );
+        let l1 = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let a1 = l1.local_addr().unwrap();
+        tokio::spawn(async move { axum::serve(l1, app.clone()).await.unwrap() });
+        let l2 = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let a2 = l2.local_addr().unwrap();
+        let app2 = Router::new().route(
+            "/walletsolidity/getblockbynum",
+            post(|| async { Json(json!({"Error": "backend busy"})) }),
+        );
+        tokio::spawn(async move { axum::serve(l2, app2).await.unwrap() });
+
+        let providers = vec![
+            ProviderEndpoint::new_test_loopback("tron1", format!("http://{a1}")),
+            ProviderEndpoint::new_test_loopback("tron2", format!("http://{a2}")),
+        ];
+        let client = reqwest::Client::new();
+        let res = verify_block_still_canonical(
+            &client,
+            &providers,
+            Chain::Tron,
+            123_456,
+            &"aa".repeat(32),
+        )
+        .await;
+        assert!(
+            matches!(res, Err(ChainError::QuorumNotReached { .. })),
+            "HTTP 200 TRON error must NOT be treated as a confirmed reorg (Ok(false)), got {res:?}"
+        );
+    }
 }
 
 /// Normalizes a 32-byte block hash (with or without `0x`) to 64-char lowercase hex.
