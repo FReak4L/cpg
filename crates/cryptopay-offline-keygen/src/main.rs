@@ -185,6 +185,7 @@ fn write_secret_file(path: &Path, contents: &str) -> Result<(), String> {
     }
 }
 
+#[allow(clippy::too_many_lines)]
 fn validate_manifest_text(text: &str) -> Result<WalletManifest, String> {
     reject_secret_material(text).map_err(|e| format!("SECURITY REJECTION: {e}"))?;
     let manifest: WalletManifest =

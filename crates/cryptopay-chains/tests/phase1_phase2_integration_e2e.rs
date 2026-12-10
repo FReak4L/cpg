@@ -149,6 +149,7 @@ async fn spawn_honest_bsc_mock(
 }
 
 #[tokio::test]
+#[allow(clippy::too_many_lines)]
 async fn standalone_full_lifecycle_phase1_plus_phase2_with_real_http_quorum() {
     let root_seed = [0x42_u8; 32];
     let root_signing = SigningKey::from_bytes(&root_seed);
@@ -393,6 +394,7 @@ async fn standalone_oom_response_cap_and_wrong_chain_rescue_over_real_http() {
 }
 
 #[test]
+#[allow(clippy::too_many_lines)]
 fn accsell_step_by_step_integration_contract_and_zero_fund_loss_proof() {
     // Step 1: Accsell stores integer Rials (`long amountRials`) & StoreSettings.ExchangeRates["USD"].
     // 7,500,000 IRR at 700,000 IRR/USD = $10.71428... -> MUST ceil to $10.72 (1072 cents), NEVER $10.71!

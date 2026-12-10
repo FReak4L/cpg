@@ -368,6 +368,7 @@ async fn consume_pow_once(challenge: &str, now_unix: i64) -> Result<(), ServerEr
 ///
 /// - Before confirmation: arms an ephemeral RAM-only target (zero outbound email until on-chain payment confirms!).
 /// - After confirmation (`confirmed`/`overpaid`): atomically claims the durable DB marker and dispatches once.
+#[allow(clippy::too_many_lines)]
 pub async fn register_or_send_email_receipt(
     State(state): State<Arc<AppState>>,
     ClientIp(ip): ClientIp,

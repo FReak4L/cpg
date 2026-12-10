@@ -433,6 +433,7 @@ mod ranking_tests {
     }
 
     #[test]
+    #[allow(clippy::too_many_lines)]
     fn live_fee_ranker_picks_bep20_normally_and_switches_when_bsc_is_congested() {
         let now = 1_750_000_000;
         let (oracle, breakers) = test_breakers_and_oracle(now);

@@ -326,6 +326,7 @@ pub async fn fetch_and_verify_ton_native_tx(
     .await
 }
 
+#[allow(clippy::too_many_lines)]
 async fn fetch_toncenter_native_event(
     client: &reqwest::Client,
     base: &str,
@@ -692,6 +693,7 @@ pub async fn fetch_and_verify_ton_jetton_tx(
     .await
 }
 
+#[allow(clippy::too_many_lines)]
 async fn fetch_toncenter_jetton_event(
     client: &reqwest::Client,
     base: &str,
@@ -825,6 +827,7 @@ async fn fetch_toncenter_jetton_event(
     Err(ChainError::TxNotFound)
 }
 
+#[allow(clippy::too_many_lines)]
 async fn fetch_tonapi_jetton_event(
     client: &reqwest::Client,
     base: &str,

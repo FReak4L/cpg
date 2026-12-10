@@ -1169,6 +1169,7 @@ struct BridgeCreateInvoiceResponse {
     attestation_sig_hex: String,
 }
 
+#[allow(clippy::too_many_lines)]
 async fn bridge_create_invoice(
     State(state): State<Arc<AppState>>,
     headers: HeaderMap,
@@ -2992,6 +2993,7 @@ mod webui_csp_tests {
     }
 
     #[test]
+    #[allow(clippy::too_many_lines)]
     fn precompressed_webui_and_i18n_enforce_tight_wire_budgets_and_encoding_negotiation() {
         // Verify compile-time Brotli-11 & Gzip-9 wire size budgets
         assert!(

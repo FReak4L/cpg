@@ -186,7 +186,7 @@ fn sweep_manifest_digest(canonical_payload_json: &[u8]) -> [u8; 32] {
 /// 4. Free `GoPlus` 20-flag security API (graceful degrade)
 /// 5. Optional operator-configured commercial KYT (`AMLBot`/`MistTrack`, `$0` by default)
 /// 6. Behavioral, IP-threat & Triangle-Scam creator-vs-payer IP mismatch signals
-#[allow(clippy::too_many_arguments)]
+#[allow(clippy::too_many_arguments, clippy::too_many_lines)]
 pub async fn evaluate_deposit_risk(
     state: &AppState,
     inv: Option<&InvoiceRow>,

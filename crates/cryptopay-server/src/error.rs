@@ -57,6 +57,7 @@ pub enum ServerError {
 }
 
 impl IntoResponse for ServerError {
+    #[allow(clippy::too_many_lines)]
     fn into_response(self) -> Response {
         let trace_id = generate_opaque_id("trc").unwrap_or_else(|_| "trc_fallback".to_owned());
         let (status, code, retry_after, hint) = match &self {

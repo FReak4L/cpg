@@ -368,6 +368,7 @@ fn enforce_evm_finality(
 /// Live 2-of-N Independent RPC Quorum verifier for an EVM transaction hash.
 /// Automatically queries ONLY the finality tag needed by `Chain::finality_for_usd_cents`
 /// (NEVER queries `safe` on Polygon `PoS`!).
+#[allow(clippy::too_many_lines)]
 pub async fn fetch_and_verify_evm_tx(
     client: &reqwest::Client,
     providers: &[ProviderEndpoint],

@@ -6,6 +6,7 @@ use crate::error::CryptoError;
 ///
 /// Inspired by `GanymedeNil/CryptoPay` non-custodial guardrails: guarantees an operator
 /// can NEVER accidentally paste spendable private material onto the watch-only server!
+#[allow(clippy::too_many_lines)]
 pub fn reject_secret_material(input: &str) -> Result<(), CryptoError> {
     let lower = input.to_ascii_lowercase();
 
