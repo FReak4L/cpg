@@ -61,7 +61,8 @@ pub fn build_checkout_quote(
     is_fresh_subwallet: bool,
 ) -> Result<CheckoutQuote, ChainError> {
     let spec = rail.spec()?;
-    let quoted_usd_cents = allocate_unique_slot(base_usd_cents, active_slot_cents, DEFAULT_TOLERANCE_CENTS)?;
+    let quoted_usd_cents =
+        allocate_unique_slot(base_usd_cents, active_slot_cents, DEFAULT_TOLERANCE_CENTS)?;
 
     // For stablecoins (USDT/USDC) within healthy peg band, 2 decimals is universally CEX-withdrawal compatible;
     // for volatile native coins, quantize UP to 4–6 decimals (clean copy-paste + zero underpay).
@@ -76,7 +77,9 @@ pub fn build_checkout_quote(
     // Stablecoins inside healthy $0.95..$1.05 Chainlink corridor quote 1:1 with USD slot so CEX 2-dec transfers match cleanly!
     let effective_price = if rail.asset.is_stablecoin() {
         if !(950_000..=1_050_000).contains(&price_usd_micros) {
-            return Err(ChainError::OracleOutOfBounds("stablecoin depegged outside $0.95..$1.05"));
+            return Err(ChainError::OracleOutOfBounds(
+                "stablecoin depegged outside $0.95..$1.05",
+            ));
         }
         1_000_000_u128
     } else {
@@ -107,7 +110,11 @@ pub fn build_checkout_quote(
             Some(build_ton_jetton_deep_link(ton_addr, expected_atomic, memo)?)
         }
         (Chain::Tron, _, CanonicalAddress::Tron(_)) => None,
-        _ => return Err(ChainError::InvalidAbiData("deposit address family does not match selected chain")),
+        _ => {
+            return Err(ChainError::InvalidAbiData(
+                "deposit address family does not match selected chain",
+            ));
+        }
     };
 
     Ok(CheckoutQuote {
@@ -207,7 +214,9 @@ pub fn rank_healthy_rails_with_fees<S: std::hash::BuildHasher>(
     let fee_snap = fee_store.snapshot();
     let mut healthy = Vec::new();
     for &spec in candidates {
-        let Some(cb) = breakers.get(&spec.rail.chain) else { continue };
+        let Some(cb) = breakers.get(&spec.rail.chain) else {
+            continue;
+        };
         if cb.ensure_quorum_available(now_unix).is_err() {
             continue;
         }
@@ -218,7 +227,14 @@ pub fn rank_healthy_rails_with_fees<S: std::hash::BuildHasher>(
             continue;
         }
         let latency = cb.best_healthy_latency_ms(now_unix).unwrap_or(500);
-        let est = estimate_rail_fee(spec, &fee_snap, &oracle_snap, latency, now_unix, max_fee_age_secs);
+        let est = estimate_rail_fee(
+            spec,
+            &fee_snap,
+            &oracle_snap,
+            latency,
+            now_unix,
+            max_fee_age_secs,
+        );
         let score = compute_rail_score(
             spec.rail.chain,
             est.fee_usd_micros,
@@ -243,13 +259,21 @@ pub fn rank_healthy_rails_with_fees<S: std::hash::BuildHasher>(
         // Stablecoins first (0) before volatile coins (1), then lowest live cost+congestion+ETA score,
         // breaking ties by exact lowest real USD fee first, then fastest finality ETA and RPC latency!
         let asset_tier = u8::from(!r.spec.rail.asset.is_stablecoin());
-        (asset_tier, r.score, r.estimated_fee_usd_micros, r.effective_eta_secs, r.best_rpc_latency_ms)
+        (
+            asset_tier,
+            r.score,
+            r.estimated_fee_usd_micros,
+            r.effective_eta_secs,
+            r.best_rpc_latency_ms,
+        )
     });
 
     // Recommend the #1 best non-congested rail independently for each asset group (e.g. best USDT, best USDC).
     let mut recommended_assets = std::collections::HashSet::new();
     for rail in &mut healthy {
-        if rail.congestion != CongestionLevel::High && recommended_assets.insert(rail.spec.rail.asset) {
+        if rail.congestion != CongestionLevel::High
+            && recommended_assets.insert(rail.spec.rail.asset)
+        {
             rail.recommended = true;
         }
     }
@@ -277,10 +301,18 @@ mod ranking_tests {
         ] {
             quotes.insert(
                 asset,
-                OracleQuote { asset, price_usd_micros: price, updated_at_unix: now, source: "test".to_owned() },
+                OracleQuote {
+                    asset,
+                    price_usd_micros: price,
+                    updated_at_unix: now,
+                    source: "test".to_owned(),
+                },
             );
         }
-        oracle.update(OracleSnapshot { quotes, refreshed_at_unix: now });
+        oracle.update(OracleSnapshot {
+            quotes,
+            refreshed_at_unix: now,
+        });
 
         let mut breakers = HashMap::new();
         for chain in [
@@ -303,6 +335,7 @@ mod ranking_tests {
     }
 
     #[test]
+    #[allow(clippy::too_many_lines)]
     fn live_fee_ranker_picks_bep20_normally_and_switches_when_bsc_is_congested() {
         let now = 1_750_000_000;
         let (oracle, breakers) = test_breakers_and_oracle(now);
@@ -314,29 +347,129 @@ mod ranking_tests {
         // Scenario 1: Real quiet mainnet gas (BSC 0.05 Gwei, Arb 0.02 Gwei, Polygon 280 Gwei, TRON 100 sun)
         let fees = FeeStore::new();
         let mut snap = FeeSnapshot::default();
-        snap.samples.insert(Chain::Bsc, ChainFeeSample { chain: Chain::Bsc, gas_price_wei: Some(50_000_000), tron_energy_fee_sun: None, tron_tx_fee_sun: None, updated_at_unix: now, source: FeeSource::LiveRpc });
-        snap.samples.insert(Chain::Arbitrum, ChainFeeSample { chain: Chain::Arbitrum, gas_price_wei: Some(20_000_000), tron_energy_fee_sun: None, tron_tx_fee_sun: None, updated_at_unix: now, source: FeeSource::LiveRpc });
-        snap.samples.insert(Chain::Polygon, ChainFeeSample { chain: Chain::Polygon, gas_price_wei: Some(280_000_000_000), tron_energy_fee_sun: None, tron_tx_fee_sun: None, updated_at_unix: now, source: FeeSource::LiveRpc });
-        snap.samples.insert(Chain::Tron, ChainFeeSample { chain: Chain::Tron, gas_price_wei: None, tron_energy_fee_sun: Some(100), tron_tx_fee_sun: Some(1_000), updated_at_unix: now, source: FeeSource::LiveRpc });
-        snap.samples.insert(Chain::Ton, ChainFeeSample { chain: Chain::Ton, gas_price_wei: None, tron_energy_fee_sun: None, tron_tx_fee_sun: None, updated_at_unix: now, source: FeeSource::LiveRpc });
-        snap.samples.insert(Chain::Ethereum, ChainFeeSample { chain: Chain::Ethereum, gas_price_wei: Some(12_000_000_000), tron_energy_fee_sun: None, tron_tx_fee_sun: None, updated_at_unix: now, source: FeeSource::LiveRpc });
+        snap.samples.insert(
+            Chain::Bsc,
+            ChainFeeSample {
+                chain: Chain::Bsc,
+                gas_price_wei: Some(50_000_000),
+                tron_energy_fee_sun: None,
+                tron_tx_fee_sun: None,
+                updated_at_unix: now,
+                source: FeeSource::LiveRpc,
+            },
+        );
+        snap.samples.insert(
+            Chain::Arbitrum,
+            ChainFeeSample {
+                chain: Chain::Arbitrum,
+                gas_price_wei: Some(20_000_000),
+                tron_energy_fee_sun: None,
+                tron_tx_fee_sun: None,
+                updated_at_unix: now,
+                source: FeeSource::LiveRpc,
+            },
+        );
+        snap.samples.insert(
+            Chain::Polygon,
+            ChainFeeSample {
+                chain: Chain::Polygon,
+                gas_price_wei: Some(280_000_000_000),
+                tron_energy_fee_sun: None,
+                tron_tx_fee_sun: None,
+                updated_at_unix: now,
+                source: FeeSource::LiveRpc,
+            },
+        );
+        snap.samples.insert(
+            Chain::Tron,
+            ChainFeeSample {
+                chain: Chain::Tron,
+                gas_price_wei: None,
+                tron_energy_fee_sun: Some(100),
+                tron_tx_fee_sun: Some(1_000),
+                updated_at_unix: now,
+                source: FeeSource::LiveRpc,
+            },
+        );
+        snap.samples.insert(
+            Chain::Ton,
+            ChainFeeSample {
+                chain: Chain::Ton,
+                gas_price_wei: None,
+                tron_energy_fee_sun: None,
+                tron_tx_fee_sun: None,
+                updated_at_unix: now,
+                source: FeeSource::LiveRpc,
+            },
+        );
+        snap.samples.insert(
+            Chain::Ethereum,
+            ChainFeeSample {
+                chain: Chain::Ethereum,
+                gas_price_wei: Some(12_000_000_000),
+                tron_energy_fee_sun: None,
+                tron_tx_fee_sun: None,
+                updated_at_unix: now,
+                source: FeeSource::LiveRpc,
+            },
+        );
         fees.update(snap.clone());
 
-        let ranked_quiet = rank_healthy_rails_with_fees(&usdt_rails, &oracle, &fees, &breakers, now, 300, MAX_FEE_SAMPLE_AGE_SECS);
-        assert_eq!(ranked_quiet[0].spec.rail.chain, Chain::Bsc, "Quiet BSC (0.05 Gwei, <$0.01) must rank #1");
+        let ranked_quiet = rank_healthy_rails_with_fees(
+            &usdt_rails,
+            &oracle,
+            &fees,
+            &breakers,
+            now,
+            300,
+            MAX_FEE_SAMPLE_AGE_SECS,
+        );
+        assert_eq!(
+            ranked_quiet[0].spec.rail.chain,
+            Chain::Bsc,
+            "Quiet BSC (0.05 Gwei, <$0.01) must rank #1"
+        );
         assert!(ranked_quiet[0].recommended);
         assert_eq!(ranked_quiet[0].estimated_fee_display, "<$0.01");
         assert_eq!(ranked_quiet[0].congestion, CongestionLevel::Low);
 
         // Scenario 2: BSC gets congested (120 Gwei -> $5.07 fee, High congestion, 10s ETA)!
-        snap.samples.insert(Chain::Bsc, ChainFeeSample { chain: Chain::Bsc, gas_price_wei: Some(120_000_000_000), tron_energy_fee_sun: None, tron_tx_fee_sun: None, updated_at_unix: now, source: FeeSource::LiveRpc });
+        snap.samples.insert(
+            Chain::Bsc,
+            ChainFeeSample {
+                chain: Chain::Bsc,
+                gas_price_wei: Some(120_000_000_000),
+                tron_energy_fee_sun: None,
+                tron_tx_fee_sun: None,
+                updated_at_unix: now,
+                source: FeeSource::LiveRpc,
+            },
+        );
         fees.update(snap);
 
-        let ranked_busy = rank_healthy_rails_with_fees(&usdt_rails, &oracle, &fees, &breakers, now, 300, MAX_FEE_SAMPLE_AGE_SECS);
-        assert_eq!(ranked_busy[0].spec.rail.chain, Chain::Arbitrum, "When BSC spikes, Arbitrum must automatically become #1 recommended");
+        let ranked_busy = rank_healthy_rails_with_fees(
+            &usdt_rails,
+            &oracle,
+            &fees,
+            &breakers,
+            now,
+            300,
+            MAX_FEE_SAMPLE_AGE_SECS,
+        );
+        assert_eq!(
+            ranked_busy[0].spec.rail.chain,
+            Chain::Arbitrum,
+            "When BSC spikes, Arbitrum must automatically become #1 recommended"
+        );
         assert!(ranked_busy[0].recommended);
-        let bsc_row = ranked_busy.iter().find(|r| r.spec.rail.chain == Chain::Bsc).unwrap();
-        assert!(!bsc_row.recommended, "Congested BSC must NOT be recommended");
+        let bsc_row = ranked_busy
+            .iter()
+            .find(|r| r.spec.rail.chain == Chain::Bsc)
+            .unwrap();
+        assert!(
+            !bsc_row.recommended,
+            "Congested BSC must NOT be recommended"
+        );
         assert_eq!(bsc_row.congestion, CongestionLevel::High);
         assert_eq!(bsc_row.estimated_fee_display, "$5.07");
         assert_eq!(bsc_row.effective_eta_secs, 10);

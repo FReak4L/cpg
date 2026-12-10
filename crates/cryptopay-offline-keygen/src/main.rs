@@ -22,7 +22,10 @@ use zeroize::Zeroizing;
 const SWEEP_MANIFEST_DOMAIN: &[u8] = b"cryptopay:sweep_manifest:v1";
 
 #[derive(Debug, Parser)]
-#[command(name = "cryptopay-offline-keygen", about = "Air-gapped Merchant Root & Wallet Manifest CLI")]
+#[command(
+    name = "cryptopay-offline-keygen",
+    about = "Air-gapped Merchant Root & Wallet Manifest CLI"
+)]
 struct Cli {
     #[command(subcommand)]
     cmd: Command,
@@ -134,10 +137,16 @@ fn main() -> Result<(), String> {
     let cli = Cli::parse();
     match cli.cmd {
         Command::InitRoot { out_dir } => run_init_root(&out_dir),
-        Command::SignWallets { root_key, input, output } => run_sign_wallets(&root_key, &input, &output),
-        Command::VerifyWallets { root_pubkey_hex, input, sig } => {
-            run_verify_wallets(&root_pubkey_hex, &input, &sig)
-        }
+        Command::SignWallets {
+            root_key,
+            input,
+            output,
+        } => run_sign_wallets(&root_key, &input, &output),
+        Command::VerifyWallets {
+            root_pubkey_hex,
+            input,
+            sig,
+        } => run_verify_wallets(&root_pubkey_hex, &input, &sig),
         Command::DeriveSample { xpub, count } => run_derive_sample(&xpub, count),
         Command::GenEd25519 { label } => run_gen_ed25519(&label),
         Command::VerifySweepManifest {
@@ -176,11 +185,16 @@ fn write_secret_file(path: &Path, contents: &str) -> Result<(), String> {
     }
 }
 
+#[allow(clippy::too_many_lines)]
 fn validate_manifest_text(text: &str) -> Result<WalletManifest, String> {
     reject_secret_material(text).map_err(|e| format!("SECURITY REJECTION: {e}"))?;
-    let manifest: WalletManifest = toml::from_str(text).map_err(|e| format!("TOML parse error: {e}"))?;
+    let manifest: WalletManifest =
+        toml::from_str(text).map_err(|e| format!("TOML parse error: {e}"))?;
     if !matches!(manifest.version, 1 | 2) {
-        return Err(format!("unsupported wallets.toml version: {}", manifest.version));
+        return Err(format!(
+            "unsupported wallets.toml version: {}",
+            manifest.version
+        ));
     }
     if manifest.merchant_id.trim().is_empty() {
         return Err("merchant_id must not be empty".to_owned());
@@ -189,35 +203,57 @@ fn validate_manifest_text(text: &str) -> Result<WalletManifest, String> {
     hex::decode_to_slice(manifest.metadata_x25519_pubkey_hex.trim(), &mut meta_pub)
         .map_err(|_| "metadata_x25519_pubkey_hex must be 64 hex chars".to_owned())?;
     if !is_valid_x25519_pubkey(&meta_pub) {
-        return Err("SECURITY REJECTION: metadata_x25519_pubkey_hex is zero or low-order Curve25519 point".to_owned());
+        return Err(
+            "SECURITY REJECTION: metadata_x25519_pubkey_hex is zero or low-order Curve25519 point"
+                .to_owned(),
+        );
     }
 
-    for set in [&manifest.active, &manifest.airlock, &manifest.retired_watch_only] {
+    for set in [
+        &manifest.active,
+        &manifest.airlock,
+        &manifest.retired_watch_only,
+    ] {
         for addr in &set.evm_addresses {
-            let parsed = EvmAddress::parse(addr).map_err(|e| format!("invalid EVM address '{addr}': {e}"))?;
+            let parsed = EvmAddress::parse(addr)
+                .map_err(|e| format!("invalid EVM address '{addr}': {e}"))?;
             if parsed.is_known_burn() {
-                return Err(format!("FUND-LOSS REJECTION: burn/zero EVM address '{addr}' is forbidden"));
+                return Err(format!(
+                    "FUND-LOSS REJECTION: burn/zero EVM address '{addr}' is forbidden"
+                ));
             }
             if is_official_token_contract(addr) {
-                return Err(format!("FUND-LOSS REJECTION: token contract '{addr}' cannot be used as deposit wallet"));
+                return Err(format!(
+                    "FUND-LOSS REJECTION: token contract '{addr}' cannot be used as deposit wallet"
+                ));
             }
         }
         for addr in &set.tron_addresses {
-            let parsed = TronAddress::parse_base58(addr).map_err(|e| format!("invalid TRON Base58 address '{addr}': {e}"))?;
+            let parsed = TronAddress::parse_base58(addr)
+                .map_err(|e| format!("invalid TRON Base58 address '{addr}': {e}"))?;
             if parsed.is_zero() {
-                return Err(format!("FUND-LOSS REJECTION: zero TRON address '{addr}' is forbidden"));
+                return Err(format!(
+                    "FUND-LOSS REJECTION: zero TRON address '{addr}' is forbidden"
+                ));
             }
             if is_official_token_contract(addr) {
-                return Err(format!("FUND-LOSS REJECTION: token contract '{addr}' cannot be used as deposit wallet"));
+                return Err(format!(
+                    "FUND-LOSS REJECTION: token contract '{addr}' cannot be used as deposit wallet"
+                ));
             }
         }
         for addr in &set.ton_addresses {
-            let parsed = TonAddress::parse(addr).map_err(|e| format!("invalid TON mainnet address '{addr}': {e}"))?;
+            let parsed = TonAddress::parse(addr)
+                .map_err(|e| format!("invalid TON mainnet address '{addr}': {e}"))?;
             if parsed.is_zero() {
-                return Err(format!("FUND-LOSS REJECTION: zero TON address '{addr}' is forbidden"));
+                return Err(format!(
+                    "FUND-LOSS REJECTION: zero TON address '{addr}' is forbidden"
+                ));
             }
             if is_official_token_contract(addr) {
-                return Err(format!("FUND-LOSS REJECTION: token contract '{addr}' cannot be used as deposit wallet"));
+                return Err(format!(
+                    "FUND-LOSS REJECTION: token contract '{addr}' cannot be used as deposit wallet"
+                ));
             }
         }
         if let Some(xpub) = &set.evm_xpub {
@@ -230,30 +266,57 @@ fn validate_manifest_text(text: &str) -> Result<WalletManifest, String> {
     // Zero-Contamination Check: Airlock intake addresses & xpubs MUST NEVER overlap Clean Cold Vault active wallets!
     for a in &manifest.airlock.evm_addresses {
         if let Ok(pa) = EvmAddress::parse(a)
-            && manifest.active.evm_addresses.iter().any(|c| EvmAddress::parse(c).ok() == Some(pa))
+            && manifest
+                .active
+                .evm_addresses
+                .iter()
+                .any(|c| EvmAddress::parse(c).ok() == Some(pa))
         {
-            return Err(format!("CONTAMINATION REJECTION: airlock EVM '{a}' overlaps active Cold Vault"));
+            return Err(format!(
+                "CONTAMINATION REJECTION: airlock EVM '{a}' overlaps active Cold Vault"
+            ));
         }
     }
     for a in &manifest.airlock.tron_addresses {
         if let Ok(pa) = TronAddress::parse_base58(a)
-            && manifest.active.tron_addresses.iter().any(|c| TronAddress::parse_base58(c).ok() == Some(pa))
+            && manifest
+                .active
+                .tron_addresses
+                .iter()
+                .any(|c| TronAddress::parse_base58(c).ok() == Some(pa))
         {
-            return Err(format!("CONTAMINATION REJECTION: airlock TRON '{a}' overlaps active Cold Vault"));
+            return Err(format!(
+                "CONTAMINATION REJECTION: airlock TRON '{a}' overlaps active Cold Vault"
+            ));
         }
     }
     for a in &manifest.airlock.ton_addresses {
         if let Ok(pa) = TonAddress::parse(a)
-            && manifest.active.ton_addresses.iter().any(|c| TonAddress::parse(c).ok() == Some(pa))
+            && manifest
+                .active
+                .ton_addresses
+                .iter()
+                .any(|c| TonAddress::parse(c).ok() == Some(pa))
         {
-            return Err(format!("CONTAMINATION REJECTION: airlock TON '{a}' overlaps active Cold Vault"));
+            return Err(format!(
+                "CONTAMINATION REJECTION: airlock TON '{a}' overlaps active Cold Vault"
+            ));
         }
     }
-    if manifest.airlock.evm_xpub.is_some() && manifest.airlock.evm_xpub == manifest.active.evm_xpub {
-        return Err("CONTAMINATION REJECTION: airlock evm_xpub overlaps active Cold Vault evm_xpub".to_owned());
+    if manifest.airlock.evm_xpub.is_some() && manifest.airlock.evm_xpub == manifest.active.evm_xpub
+    {
+        return Err(
+            "CONTAMINATION REJECTION: airlock evm_xpub overlaps active Cold Vault evm_xpub"
+                .to_owned(),
+        );
     }
-    if manifest.airlock.tron_xpub.is_some() && manifest.airlock.tron_xpub == manifest.active.tron_xpub {
-        return Err("CONTAMINATION REJECTION: airlock tron_xpub overlaps active Cold Vault tron_xpub".to_owned());
+    if manifest.airlock.tron_xpub.is_some()
+        && manifest.airlock.tron_xpub == manifest.active.tron_xpub
+    {
+        return Err(
+            "CONTAMINATION REJECTION: airlock tron_xpub overlaps active Cold Vault tron_xpub"
+                .to_owned(),
+        );
     }
     Ok(manifest)
 }
@@ -275,9 +338,19 @@ fn run_init_root(out_dir: &Path) -> Result<(), String> {
     write_secret_file(&ed_key_path, &format!("{}\n", hex::encode(*ed_seed)))?;
     write_secret_file(&x_key_path, &format!("{}\n", hex::encode(*x_seed)))?;
 
-    println!("OFFLINE_ROOT_ED25519_PUBKEY_HEX={}", hex::encode(root_pubkey));
-    println!("OFFLINE_METADATA_X25519_PUBKEY_HEX={}", hex::encode(meta_pubkey));
-    println!("Keep {} and {} strictly OFFLINE (never upload to VPS).", ed_key_path.display(), x_key_path.display());
+    println!(
+        "OFFLINE_ROOT_ED25519_PUBKEY_HEX={}",
+        hex::encode(root_pubkey)
+    );
+    println!(
+        "OFFLINE_METADATA_X25519_PUBKEY_HEX={}",
+        hex::encode(meta_pubkey)
+    );
+    println!(
+        "Keep {} and {} strictly OFFLINE (never upload to VPS).",
+        ed_key_path.display(),
+        x_key_path.display()
+    );
     Ok(())
 }
 
@@ -289,11 +362,13 @@ fn run_sign_wallets(root_key_path: &Path, input: &Path, output: &Path) -> Result
             .to_owned(),
     );
     let mut seed = Zeroizing::new([0_u8; 32]);
-    hex::decode_to_slice(&*key_hex, &mut *seed).map_err(|_| "root key must be 64 hex chars".to_owned())?;
+    hex::decode_to_slice(&*key_hex, &mut *seed)
+        .map_err(|_| "root key must be 64 hex chars".to_owned())?;
     let sk = SigningKey::from_bytes(&seed);
 
     let manifest_bytes = fs::read(input).map_err(|e| format!("read wallets.toml failed: {e}"))?;
-    let manifest_str = std::str::from_utf8(&manifest_bytes).map_err(|_| "wallets.toml must be UTF-8".to_owned())?;
+    let manifest_str = std::str::from_utf8(&manifest_bytes)
+        .map_err(|_| "wallets.toml must be UTF-8".to_owned())?;
     let parsed = validate_manifest_text(manifest_str)?;
 
     let sig = sign_wallet_manifest(&sk, &manifest_bytes);
@@ -312,14 +387,14 @@ fn run_verify_wallets(root_pubkey_hex: &str, input: &Path, sig_path: &Path) -> R
     let mut pubkey = [0_u8; 32];
     hex::decode_to_slice(root_pubkey_hex.trim(), &mut pubkey)
         .map_err(|_| "root_pubkey_hex must be 64 hex chars".to_owned())?;
-    let sig_hex = fs::read_to_string(sig_path)
-        .map_err(|e| format!("read sig failed: {e}"))?;
+    let sig_hex = fs::read_to_string(sig_path).map_err(|e| format!("read sig failed: {e}"))?;
     let mut sig = [0_u8; 64];
     hex::decode_to_slice(sig_hex.trim(), &mut sig)
         .map_err(|_| "sig must be 128 hex chars".to_owned())?;
 
     let manifest_bytes = fs::read(input).map_err(|e| format!("read wallets.toml failed: {e}"))?;
-    let manifest_str = std::str::from_utf8(&manifest_bytes).map_err(|_| "wallets.toml must be UTF-8".to_owned())?;
+    let manifest_str = std::str::from_utf8(&manifest_bytes)
+        .map_err(|_| "wallets.toml must be UTF-8".to_owned())?;
     validate_manifest_text(manifest_str)?;
     verify_wallet_manifest(&pubkey, &manifest_bytes, &sig)
         .map_err(|e| format!("SIGNATURE VERIFICATION FAILED: {e}"))?;
@@ -343,7 +418,11 @@ fn run_gen_ed25519(label: &str) -> Result<(), String> {
         .filter(|c| c.is_ascii_alphanumeric() || *c == '_')
         .collect::<String>()
         .to_ascii_uppercase();
-    let prefix = if clean.is_empty() { "KEY" } else { clean.as_str() };
+    let prefix = if clean.is_empty() {
+        "KEY"
+    } else {
+        clean.as_str()
+    };
     let mut seed = Zeroizing::new([0_u8; 32]);
     getrandom::fill(&mut *seed).map_err(|_| "OS CSPRNG failed".to_owned())?;
     let pubkey = SigningKey::from_bytes(&seed).verifying_key().to_bytes();
@@ -360,7 +439,12 @@ fn run_verify_sweep_manifest(
 ) -> Result<(), String> {
     let raw = fs::read_to_string(manifest_path)
         .map_err(|e| format!("failed to read sweep manifest: {e}"))?;
-    verify_sweep_manifest_json(expected_server_pubkey_hex, &raw, airlock_evm_xpub, airlock_tron_xpub)
+    verify_sweep_manifest_json(
+        expected_server_pubkey_hex,
+        &raw,
+        airlock_evm_xpub,
+        airlock_tron_xpub,
+    )
 }
 
 fn verify_sweep_manifest_json(
@@ -378,13 +462,16 @@ fn verify_sweep_manifest_json(
     hex::decode_to_slice(envelope.server_pubkey_hex.trim(), &mut file_pk)
         .map_err(|_| "manifest server_pubkey_hex invalid".to_owned())?;
     if file_pk != expected_pk {
-        return Err("SECURITY REJECTION: manifest server_pubkey_hex does not match pinned key".to_owned());
+        return Err(
+            "SECURITY REJECTION: manifest server_pubkey_hex does not match pinned key".to_owned(),
+        );
     }
 
     let mut sig_bytes = [0_u8; 64];
     hex::decode_to_slice(envelope.signature_hex.trim(), &mut sig_bytes)
         .map_err(|_| "manifest signature_hex must be 128 hex chars".to_owned())?;
-    let vk = VerifyingKey::from_bytes(&expected_pk).map_err(|_| "invalid Ed25519 pubkey".to_owned())?;
+    let vk =
+        VerifyingKey::from_bytes(&expected_pk).map_err(|_| "invalid Ed25519 pubkey".to_owned())?;
     let sig = Signature::from_bytes(&sig_bytes);
 
     let mut h = Sha256::new();
@@ -393,8 +480,9 @@ fn verify_sweep_manifest_json(
     h.update(len_u64.to_be_bytes());
     h.update(envelope.payload_json.as_bytes());
     let digest: [u8; 32] = h.finalize().into();
-    vk.verify(&digest, &sig)
-        .map_err(|_| "SIGNATURE VERIFICATION FAILED: sweep manifest tampered or wrong key".to_owned())?;
+    vk.verify(&digest, &sig).map_err(|_| {
+        "SIGNATURE VERIFICATION FAILED: sweep manifest tampered or wrong key".to_owned()
+    })?;
 
     let body: SweepManifestBody = serde_json::from_str(&envelope.payload_json)
         .map_err(|e| format!("invalid sweep manifest payload: {e}"))?;
@@ -416,22 +504,31 @@ fn verify_sweep_manifest_json(
             ));
         }
         let path_str = if let Some(idx) = item.hd_derivation_index {
-            let idx_u32 = u32::try_from(idx).map_err(|_| "negative hd_derivation_index".to_owned())?;
+            let idx_u32 =
+                u32::try_from(idx).map_err(|_| "negative hd_derivation_index".to_owned())?;
             if item.chain == "tron" {
                 if let Some(xpub) = airlock_tron_xpub {
                     let derived = derive_tron_child(xpub, idx_u32).map_err(|e| e.to_string())?;
-                    let actual = TronAddress::parse_base58(&item.deposit_address).map_err(|e| e.to_string())?;
+                    let actual = TronAddress::parse_base58(&item.deposit_address)
+                        .map_err(|e| e.to_string())?;
                     if derived != actual {
-                        return Err(format!("ADDRESS MISMATCH: invoice {} does not match airlock_tron_xpub/{idx_u32}", item.invoice_id));
+                        return Err(format!(
+                            "ADDRESS MISMATCH: invoice {} does not match airlock_tron_xpub/{idx_u32}",
+                            item.invoice_id
+                        ));
                     }
                 }
                 format!("m/44'/195'/0'/0/{idx_u32}")
             } else {
                 if let Some(xpub) = airlock_evm_xpub {
                     let derived = derive_evm_child(xpub, idx_u32).map_err(|e| e.to_string())?;
-                    let actual = EvmAddress::parse(&item.deposit_address).map_err(|e| e.to_string())?;
+                    let actual =
+                        EvmAddress::parse(&item.deposit_address).map_err(|e| e.to_string())?;
                     if derived != actual {
-                        return Err(format!("ADDRESS MISMATCH: invoice {} does not match airlock_evm_xpub/{idx_u32}", item.invoice_id));
+                        return Err(format!(
+                            "ADDRESS MISMATCH: invoice {} does not match airlock_evm_xpub/{idx_u32}",
+                            item.invoice_id
+                        ));
                     }
                 }
                 format!("m/44'/60'/0'/0/{idx_u32}")
@@ -441,7 +538,13 @@ fn verify_sweep_manifest_json(
         };
         println!(
             "CLEAN_SWEEP_ITEM merchant={} invoice={} chain={} asset={} path={} addr={} amount_atomic={}",
-            body.merchant_id, item.invoice_id, item.chain, item.asset, path_str, item.deposit_address, item.received_atomic
+            body.merchant_id,
+            item.invoice_id,
+            item.chain,
+            item.asset,
+            path_str,
+            item.deposit_address,
+            item.received_atomic
         );
     }
     println!("SWEEP_MANIFEST_VERIFIED_OK items={}", body.items.len());
@@ -487,17 +590,35 @@ ton_addresses = ["{non_zero_ton}"]
         assert!(run_verify_wallets(&root_pub_hex, &wpath, &spath).is_err());
 
         // Inject accidental xprv -> MUST FAIL validation before signing!
-        let bad_xprv = format!("{valid_toml}\nevm_xpub = \"xprv9s21ZrQH143K{}\"\n", "a".repeat(97));
+        let bad_xprv = format!(
+            "{valid_toml}\nevm_xpub = \"xprv9s21ZrQH143K{}\"\n",
+            "a".repeat(97)
+        );
         fs::write(&wpath, bad_xprv).unwrap();
         assert!(run_sign_wallets(&dir.join("root.ed25519.key"), &wpath, &spath).is_err());
 
         // Fund-loss guards: burn EVM, official USDT contract, EVM-in-TRON, zero TON, zero X25519 -> ALL REJECTED!
         let bad_cases = [
-            valid_toml.replace("0x9858EfFD232B4033E47d90003D41EC34EcaEda94", "0x000000000000000000000000000000000000dEaD"),
-            valid_toml.replace("TUEZSdKsoDHQMeZwihtdoBiN46zxhGWYdH", "TR7NHqjeKQxGTCi8q8ZY4pL8otSzgjLj6t"),
-            valid_toml.replace("TUEZSdKsoDHQMeZwihtdoBiN46zxhGWYdH", "0x9858EfFD232B4033E47d90003D41EC34EcaEda94"),
-            valid_toml.replace(&non_zero_ton, "UQAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAJKZ"),
-            valid_toml.replace("8520f0098930a754748b7ddcb43ef75a0dbf3a0d26381af4eba4a98eaa9b4e6a", &"00".repeat(32)),
+            valid_toml.replace(
+                "0x9858EfFD232B4033E47d90003D41EC34EcaEda94",
+                "0x000000000000000000000000000000000000dEaD",
+            ),
+            valid_toml.replace(
+                "TUEZSdKsoDHQMeZwihtdoBiN46zxhGWYdH",
+                "TR7NHqjeKQxGTCi8q8ZY4pL8otSzgjLj6t",
+            ),
+            valid_toml.replace(
+                "TUEZSdKsoDHQMeZwihtdoBiN46zxhGWYdH",
+                "0x9858EfFD232B4033E47d90003D41EC34EcaEda94",
+            ),
+            valid_toml.replace(
+                &non_zero_ton,
+                "UQAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAJKZ",
+            ),
+            valid_toml.replace(
+                "8520f0098930a754748b7ddcb43ef75a0dbf3a0d26381af4eba4a98eaa9b4e6a",
+                &"00".repeat(32),
+            ),
         ];
         for bad in bad_cases {
             fs::write(&wpath, bad).unwrap();
@@ -508,7 +629,8 @@ ton_addresses = ["{non_zero_ton}"]
     }
 
     #[test]
-    fn offline_sweep_manifest_verifier_accepts_clean_xpub_match_and_blocks_quarantined_or_tampered() {
+    fn offline_sweep_manifest_verifier_accepts_clean_xpub_match_and_blocks_quarantined_or_tampered()
+    {
         use ed25519_dalek::Signer as _;
         // Official BIP-32 public xpub (non-secret test vector)
         let evm_xpub = "xpub6BosfCnifzxcFwrSzQiqu2DBVTshkCXacvNsWGYJVVhhawA7d4R5WSWGFNbi8Aw6ZRc1brxMyWMzG3DSSSSoekkudhUd9yLb6qx39T9nMdj";
@@ -550,7 +672,8 @@ ton_addresses = ["{non_zero_ton}"]
         assert!(verify_sweep_manifest_json(&pk_hex, &env_dirty, Some(evm_xpub), None).is_err());
 
         // 3. Swapped address not matching airlock_evm_xpub/1 -> REJECTED!
-        let swapped_body = clean_body.replace(&child1, "0x71C7656EC7ab88b098defB751B7401B5f6d8976F");
+        let swapped_body =
+            clean_body.replace(&child1, "0x71C7656EC7ab88b098defB751B7401B5f6d8976F");
         let env_swapped = serde_json::json!({
             "payload_json": swapped_body,
             "server_pubkey_hex": pk_hex,

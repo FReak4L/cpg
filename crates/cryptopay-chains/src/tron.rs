@@ -11,7 +11,9 @@ use crate::ssrf::{MAX_RPC_RESPONSE_BYTES, read_bounded_json};
 pub fn validate_tron_tx_hash(tx_hash: &str) -> Result<String, ChainError> {
     let trimmed = tx_hash.trim();
     if trimmed.len() != 64 || !trimmed.bytes().all(|b| b.is_ascii_hexdigit()) {
-        return Err(ChainError::InvalidTxHash("TRON tx hash must be 64 hex chars without 0x"));
+        return Err(ChainError::InvalidTxHash(
+            "TRON tx hash must be 64 hex chars without 0x",
+        ));
     }
     Ok(trimmed.to_ascii_lowercase())
 }
@@ -81,7 +83,9 @@ pub fn verify_tron_trx_tx(
     let tx_hash = validate_tron_tx_hash(&tx.tx_id)?;
     check_tron_common_guards(tx, info, &tx_hash, invoice_created_unix)?;
     if tx.contract_type != "TransferContract" {
-        return Err(ChainError::InvalidAbiData("expected TRON TransferContract for native TRX"));
+        return Err(ChainError::InvalidAbiData(
+            "expected TRON TransferContract for native TRX",
+        ));
     }
 
     let to_str = tx.to_address.as_deref().ok_or(ChainError::WrongRecipient)?;
@@ -97,7 +101,9 @@ pub fn verify_tron_trx_tx(
     let amount = tx
         .amount_sun
         .filter(|&v| v > 0)
-        .ok_or(ChainError::InvalidAbiData("TRON TransferContract amount_sun must be > 0"))?;
+        .ok_or(ChainError::InvalidAbiData(
+            "TRON TransferContract amount_sun must be > 0",
+        ))?;
 
     Ok(VerifiedTronTransfer {
         asset: Asset::Trx,
@@ -126,10 +132,16 @@ pub fn verify_tron_trc20_tx(
     let tx_hash = validate_tron_tx_hash(&tx.tx_id)?;
     check_tron_common_guards(tx, info, &tx_hash, invoice_created_unix)?;
     if tx.contract_type != "TriggerSmartContract" {
-        return Err(ChainError::InvalidAbiData("expected TRON TriggerSmartContract for TRC-20"));
+        return Err(ChainError::InvalidAbiData(
+            "expected TRON TriggerSmartContract for TRC-20",
+        ));
     }
 
-    let spec = PaymentRail { chain: Chain::Tron, asset: Asset::Usdt }.spec()?;
+    let spec = PaymentRail {
+        chain: Chain::Tron,
+        asset: Asset::Usdt,
+    }
+    .spec()?;
     let official_contract = TronAddress::parse_base58(
         spec.contract
             .ok_or(ChainError::InvalidAbiData("missing TRC-20 contract spec"))?
@@ -161,7 +173,9 @@ pub fn verify_tron_trc20_tx(
         }
         let data_bytes = parse_hex_32_raw(&log.data)?;
         if data_bytes[..16].iter().any(|&b| b != 0) {
-            return Err(ChainError::InvalidAbiData("TRC-20 uint256 value exceeds u128"));
+            return Err(ChainError::InvalidAbiData(
+                "TRC-20 uint256 value exceeds u128",
+            ));
         }
         let mut amt_buf = [0_u8; 16];
         amt_buf.copy_from_slice(&data_bytes[16..32]);
@@ -203,10 +217,15 @@ fn check_tron_common_guards(
 ) -> Result<(), ChainError> {
     let info_id = validate_tron_tx_hash(&info.id)?;
     if info_id != expected_tx_hash {
-        return Err(ChainError::InvalidAbiData("TRON tx_id and info.id mismatch"));
+        return Err(ChainError::InvalidAbiData(
+            "TRON tx_id and info.id mismatch",
+        ));
     }
     if tx.contract_ret != "SUCCESS" {
-        return Err(ChainError::TxReverted(format!("TRON contractRet={}", tx.contract_ret)));
+        return Err(ChainError::TxReverted(format!(
+            "TRON contractRet={}",
+            tx.contract_ret
+        )));
     }
     if let Some(res) = &info.receipt_result
         && res != "SUCCESS"
@@ -241,7 +260,9 @@ fn parse_hex_32_raw(input: &str) -> Result<[u8; 32], ChainError> {
         .or_else(|| input.trim().strip_prefix("0X"))
         .unwrap_or(input.trim());
     if body.len() != 64 {
-        return Err(ChainError::InvalidAbiData("TRON ABI word must be 64 hex chars"));
+        return Err(ChainError::InvalidAbiData(
+            "TRON ABI word must be 64 hex chars",
+        ));
     }
     let mut out = [0_u8; 32];
     hex::decode_to_slice(body, &mut out)
@@ -252,7 +273,9 @@ fn parse_hex_32_raw(input: &str) -> Result<[u8; 32], ChainError> {
 fn parse_tron_topic_addr(topic: &str) -> Result<TronAddress, ChainError> {
     let raw = parse_hex_32_raw(topic)?;
     if raw[..12].iter().any(|&b| b != 0) {
-        return Err(ChainError::InvalidAbiData("TRON indexed address topic has non-zero upper 12 bytes"));
+        return Err(ChainError::InvalidAbiData(
+            "TRON indexed address topic has non-zero upper 12 bytes",
+        ));
     }
     let mut addr = [0_u8; 20];
     addr.copy_from_slice(&raw[12..32]);
@@ -270,7 +293,11 @@ pub async fn fetch_and_verify_tron_tx(
     invoice_created_unix: u64,
 ) -> Result<QuorumResult<Vec<VerifiedTronTransfer>>, ChainError> {
     let tx_hash = validate_tron_tx_hash(tx_hash_input)?;
-    let _ = PaymentRail { chain: Chain::Tron, asset }.spec()?;
+    let _ = PaymentRail {
+        chain: Chain::Tron,
+        asset,
+    }
+    .spec()?;
     let client_cloned = client.clone();
 
     run_quorum_2_of_n(providers, move |ep| {
@@ -278,12 +305,24 @@ pub async fn fetch_and_verify_tron_tx(
         let h = tx_hash.clone();
         async move {
             let base = ep.url.trim_end_matches('/');
-            let tx_json = tron_post(&c, &ep.name, &format!("{base}/walletsolidity/gettransactionbyid"), json!({"value": h})).await?;
+            let tx_json = tron_post(
+                &c,
+                &ep.name,
+                &format!("{base}/walletsolidity/gettransactionbyid"),
+                json!({"value": h}),
+            )
+            .await?;
             let tx_id = tx_json
                 .get("txID")
                 .and_then(serde_json::Value::as_str)
                 .ok_or(ChainError::TxNotFound)?;
-            let info_json = tron_post(&c, &ep.name, &format!("{base}/walletsolidity/gettransactioninfobyid"), json!({"value": tx_id})).await?;
+            let info_json = tron_post(
+                &c,
+                &ep.name,
+                &format!("{base}/walletsolidity/gettransactioninfobyid"),
+                json!({"value": tx_id}),
+            )
+            .await?;
             let block_number = info_json
                 .get("blockNumber")
                 .and_then(serde_json::Value::as_u64)
@@ -291,7 +330,9 @@ pub async fn fetch_and_verify_tron_tx(
             let block_timestamp_ms = info_json
                 .get("blockTimeStamp")
                 .and_then(serde_json::Value::as_u64)
-                .ok_or(ChainError::InvalidAbiData("TRON tx info missing blockTimeStamp"))?;
+                .ok_or(ChainError::InvalidAbiData(
+                    "TRON tx info missing blockTimeStamp",
+                ))?;
             let blk_json = tron_post(
                 &c,
                 &ep.name,
@@ -302,13 +343,29 @@ pub async fn fetch_and_verify_tron_tx(
             let block_hash = blk_json
                 .get("blockID")
                 .and_then(serde_json::Value::as_str)
-                .ok_or(ChainError::InvalidAbiData("TRON solidity block missing blockID"))?
+                .ok_or(ChainError::InvalidAbiData(
+                    "TRON solidity block missing blockID",
+                ))?
                 .to_ascii_lowercase();
 
-            let (record, info) = parse_tron_solidity_responses(tx_id, &tx_json, &info_json, block_number, block_hash, block_timestamp_ms);
+            let (record, info) = parse_tron_solidity_responses(
+                tx_id,
+                &tx_json,
+                &info_json,
+                block_number,
+                block_hash,
+                block_timestamp_ms,
+            );
             match asset {
-                Asset::Trx => Ok(vec![verify_tron_trx_tx(&record, &info, expected_recipient, invoice_created_unix)?]),
-                Asset::Usdt => verify_tron_trc20_tx(&record, &info, expected_recipient, invoice_created_unix),
+                Asset::Trx => Ok(vec![verify_tron_trx_tx(
+                    &record,
+                    &info,
+                    expected_recipient,
+                    invoice_created_unix,
+                )?]),
+                Asset::Usdt => {
+                    verify_tron_trc20_tx(&record, &info, expected_recipient, invoice_created_unix)
+                }
                 _ => Err(ChainError::InvalidAbiData("unsupported asset on TRON")),
             }
         }
@@ -371,7 +428,11 @@ fn parse_tron_solidity_responses(
                         .filter_map(|t| t.as_str().map(str::to_owned))
                         .collect();
                     let data = item.get("data")?.as_str()?.to_owned();
-                    Some(TronEventLog { address, topics, data })
+                    Some(TronEventLog {
+                        address,
+                        topics,
+                        data,
+                    })
                 })
                 .collect()
         })
@@ -395,12 +456,16 @@ async fn tron_post(
     url: &str,
     body: serde_json::Value,
 ) -> Result<serde_json::Value, ChainError> {
-    let mut raw = client
-        .post(url)
-        .json(&body)
-        .send()
-        .await
-        .map_err(|e| ChainError::RpcTransport { provider: provider.to_owned(), detail: e.to_string() })?;
+    let mut raw =
+        client
+            .post(url)
+            .json(&body)
+            .send()
+            .await
+            .map_err(|e| ChainError::RpcTransport {
+                provider: provider.to_owned(),
+                detail: e.to_string(),
+            })?;
     if matches!(
         raw.status(),
         reqwest::StatusCode::TOO_MANY_REQUESTS
@@ -413,10 +478,16 @@ async fn tron_post(
             .json(&body)
             .send()
             .await
-            .map_err(|e| ChainError::RpcTransport { provider: provider.to_owned(), detail: e.to_string() })?;
+            .map_err(|e| ChainError::RpcTransport {
+                provider: provider.to_owned(),
+                detail: e.to_string(),
+            })?;
     }
     let raw = raw
         .error_for_status()
-        .map_err(|e| ChainError::RpcTransport { provider: provider.to_owned(), detail: e.to_string() })?;
+        .map_err(|e| ChainError::RpcTransport {
+            provider: provider.to_owned(),
+            detail: e.to_string(),
+        })?;
     read_bounded_json(raw, provider, MAX_RPC_RESPONSE_BYTES).await
 }

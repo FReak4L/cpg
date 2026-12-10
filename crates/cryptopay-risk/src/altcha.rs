@@ -62,11 +62,16 @@ pub fn issue_altcha_challenge_scoped(
     let salt = if let Some(sc) = scope {
         if sc.is_empty()
             || sc.len() > 64
-            || !sc.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-' | b':'))
+            || !sc
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-' | b':'))
         {
             return Err(RiskError::InvalidPow("invalid ALTCHA scope"));
         }
-        format!("{}?expires={expires_unix}&scope={sc}", hex::encode(&rnd[4..16]))
+        format!(
+            "{}?expires={expires_unix}&scope={sc}",
+            hex::encode(&rnd[4..16])
+        )
     } else {
         format!("{}?expires={expires_unix}", hex::encode(&rnd[4..16]))
     };
@@ -116,7 +121,10 @@ pub fn verify_altcha_solution_scoped(
 
     // Verify HMAC FIRST so untrusted/tampered salt or forged expires can NEVER bypass auth or trigger SHA-256 work!
     let expected_sig = sign_altcha_envelope(hmac_secret, &sol.salt, &sol.challenge);
-    let sig_ok: bool = expected_sig.as_bytes().ct_eq(sol.signature.as_bytes()).into();
+    let sig_ok: bool = expected_sig
+        .as_bytes()
+        .ct_eq(sol.signature.as_bytes())
+        .into();
     if !sig_ok {
         return Err(RiskError::InvalidPow("ALTCHA HMAC signature mismatch"));
     }

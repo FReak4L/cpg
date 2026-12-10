@@ -10,15 +10,14 @@ use axum::http::header::{self, HeaderMap, HeaderName, HeaderValue};
 use axum::http::request::Parts;
 use axum::http::{Method, StatusCode};
 use axum::middleware::{self, Next};
-use axum::response::sse::{Event, KeepAlive, Sse};
 #[cfg(test)]
 use axum::response::Html;
+use axum::response::sse::{Event, KeepAlive, Sse};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
 use axum::{Json, Router};
 use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD as B64_STD;
-use time::OffsetDateTime;
 use cryptopay_chains::{
     ChainError, EvmInvoiceTarget, FeeSource, FeeStore, MAX_FEE_SAMPLE_AGE_SECS, build_eip681_uri,
     build_ton_jetton_deep_link, build_ton_native_deep_link, canonicalize_ton_hash,
@@ -42,6 +41,7 @@ use cryptopay_types::{
 use futures_util::stream::{self, Stream};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
+use time::OffsetDateTime;
 
 use crate::error::ServerError;
 use crate::guards::SseGuard;
@@ -83,11 +83,20 @@ pub fn build_router(state: Arc<AppState>) -> Router {
         // Public Checkout & SSE API
         .route("/v1/pow/challenge", get(routes_v54::get_pow_challenge))
         .route("/v1/checkout/{id}", get(get_checkout_snapshot))
-        .route("/v1/checkout/{id}/prescreen", post(routes_v54::prescreen_checkout_sender))
-        .route("/v1/checkout/{id}/renew", post(routes_v54::renew_checkout_invoice))
+        .route(
+            "/v1/checkout/{id}/prescreen",
+            post(routes_v54::prescreen_checkout_sender),
+        )
+        .route(
+            "/v1/checkout/{id}/renew",
+            post(routes_v54::renew_checkout_invoice),
+        )
         .route("/v1/checkout/{id}/select-rail", post(select_checkout_rail))
         .route("/v1/checkout/{id}/metadata", post(upload_checkout_metadata))
-        .route("/v1/checkout/{id}/email-receipt", post(crate::email_receipt::register_or_send_email_receipt))
+        .route(
+            "/v1/checkout/{id}/email-receipt",
+            post(crate::email_receipt::register_or_send_email_receipt),
+        )
         .route("/v1/checkout/{id}/txid", post(submit_checkout_txid))
         .route("/v1/sse/{id}", get(stream_invoice_sse))
         // Public Shareable Payment Links API
@@ -103,14 +112,32 @@ pub fn build_router(state: Arc<AppState>) -> Router {
         .route("/admin/login", post(admin_login))
         .route("/admin/api/overview", get(admin_overview))
         .route("/admin/api/links", post(admin_create_link))
-        .route("/admin/api/links/{id}/revoke", post(routes_v54::admin_revoke_link))
-        .route("/admin/api/quarantine", get(routes_v54::admin_list_quarantine))
-        .route("/admin/api/quarantine/{id}/decision", post(routes_v54::admin_decide_quarantine))
-        .route("/admin/api/sweep-manifest", get(routes_v54::admin_get_sweep_manifest))
-        .route("/admin/api/sweep-manifest/confirm", post(routes_v54::admin_confirm_sweep))
+        .route(
+            "/admin/api/links/{id}/revoke",
+            post(routes_v54::admin_revoke_link),
+        )
+        .route(
+            "/admin/api/quarantine",
+            get(routes_v54::admin_list_quarantine),
+        )
+        .route(
+            "/admin/api/quarantine/{id}/decision",
+            post(routes_v54::admin_decide_quarantine),
+        )
+        .route(
+            "/admin/api/sweep-manifest",
+            get(routes_v54::admin_get_sweep_manifest),
+        )
+        .route(
+            "/admin/api/sweep-manifest/confirm",
+            post(routes_v54::admin_confirm_sweep),
+        )
         .route("/admin/api/ledger.csv", get(admin_export_ledger_csv))
         .layer(DefaultBodyLimit::max(MAX_BODY_BYTES))
-        .layer(middleware::from_fn_with_state(state.clone(), routes_v54::host_lock_middleware))
+        .layer(middleware::from_fn_with_state(
+            state.clone(),
+            routes_v54::host_lock_middleware,
+        ))
         .layer(middleware::from_fn(security_headers_middleware))
         .with_state(state)
 }
@@ -125,8 +152,14 @@ async fn security_headers_middleware(request: Request, next: Next) -> Response {
             HeaderValue::from_static("default-src 'none'; frame-ancestors 'none'; base-uri 'none'"),
         );
     }
-    headers.insert(header::X_CONTENT_TYPE_OPTIONS, HeaderValue::from_static("nosniff"));
-    headers.insert(header::REFERRER_POLICY, HeaderValue::from_static("no-referrer"));
+    headers.insert(
+        header::X_CONTENT_TYPE_OPTIONS,
+        HeaderValue::from_static("nosniff"),
+    );
+    headers.insert(
+        header::REFERRER_POLICY,
+        HeaderValue::from_static("no-referrer"),
+    );
     headers.insert(header::X_FRAME_OPTIONS, HeaderValue::from_static("DENY"));
     headers.insert(
         HeaderName::from_static("cross-origin-opener-policy"),
@@ -158,8 +191,10 @@ fn sha256_csp_tag(html: &str, open_tag: &str, close_tag: &str) -> Option<String>
 }
 
 fn build_strict_csp_header(html: &'static str) -> Option<HeaderValue> {
-    let script_src = sha256_csp_tag(html, "<script>", "</script>").unwrap_or_else(|| "'none'".to_owned());
-    let style_src = sha256_csp_tag(html, "<style>", "</style>").unwrap_or_else(|| "'none'".to_owned());
+    let script_src =
+        sha256_csp_tag(html, "<script>", "</script>").unwrap_or_else(|| "'none'".to_owned());
+    let style_src =
+        sha256_csp_tag(html, "<style>", "</style>").unwrap_or_else(|| "'none'".to_owned());
     let csp = format!(
         "default-src 'none'; script-src {script_src}; style-src {style_src}; img-src 'self' data: https:; connect-src 'self'; font-src 'self'; object-src 'none'; frame-ancestors 'none'; base-uri 'none'; form-action 'self'"
     );
@@ -170,7 +205,8 @@ fn build_strict_csp_header(html: &'static str) -> Option<HeaderValue> {
 fn html_with_strict_csp(html: &'static str) -> Response {
     let mut resp = Html(html).into_response();
     if let Some(hv) = build_strict_csp_header(html) {
-        resp.headers_mut().insert(header::CONTENT_SECURITY_POLICY, hv);
+        resp.headers_mut()
+            .insert(header::CONTENT_SECURITY_POLICY, hv);
     }
     resp
 }
@@ -329,7 +365,8 @@ fn html_with_cached_csp(
             .insert(header::CONTENT_ENCODING, HeaderValue::from_static(enc));
     }
     if let Some(hv) = csp.as_ref() {
-        resp.headers_mut().insert(header::CONTENT_SECURITY_POLICY, hv.clone());
+        resp.headers_mut()
+            .insert(header::CONTENT_SECURITY_POLICY, hv.clone());
     }
     resp
 }
@@ -422,8 +459,12 @@ async fn serve_admin_html(headers: HeaderMap) -> Response {
     )
 }
 
-async fn healthz(State(state): State<Arc<AppState>>) -> Result<Json<serde_json::Value>, ServerError> {
-    let db_ok: i32 = sqlx::query_scalar("SELECT 1").fetch_one(&state.pool).await?;
+async fn healthz(
+    State(state): State<Arc<AppState>>,
+) -> Result<Json<serde_json::Value>, ServerError> {
+    let db_ok: i32 = sqlx::query_scalar("SELECT 1")
+        .fetch_one(&state.pool)
+        .await?;
     let oracle_snap = state.oracle.snapshot();
     Ok(Json(serde_json::json!({
         "status": "ok",
@@ -439,9 +480,17 @@ async fn metrics(State(state): State<Arc<AppState>>) -> Response {
     let breakers = state.breakers.read().await;
     let mut body = String::with_capacity(512);
     body.push_str("# TYPE cryptopay_sse_open_connections gauge\n");
-    let _ = writeln!(body, "cryptopay_sse_open_connections {}", state.sse_tracker.global_open());
+    let _ = writeln!(
+        body,
+        "cryptopay_sse_open_connections {}",
+        state.sse_tracker.global_open()
+    );
     body.push_str("# TYPE cryptopay_oracle_assets_loaded gauge\n");
-    let _ = writeln!(body, "cryptopay_oracle_assets_loaded {}", oracle_snap.quotes.len());
+    let _ = writeln!(
+        body,
+        "cryptopay_oracle_assets_loaded {}",
+        oracle_snap.quotes.len()
+    );
     body.push_str("# TYPE cryptopay_chain_healthy_rpcs gauge\n");
     for (chain, cb) in breakers.iter() {
         let _ = writeln!(
@@ -453,7 +502,10 @@ async fn metrics(State(state): State<Arc<AppState>>) -> Response {
     }
     (
         StatusCode::OK,
-        [(header::CONTENT_TYPE, "text/plain; version=0.0.4; charset=utf-8")],
+        [(
+            header::CONTENT_TYPE,
+            "text/plain; version=0.0.4; charset=utf-8",
+        )],
         body,
     )
         .into_response()
@@ -565,7 +617,10 @@ async fn select_checkout_rail(
 ) -> Result<Json<CheckoutSnapshotDto>, ServerError> {
     state.public_limiter.check(&format!("rail:{ip}")).await?;
 
-    let rail = PaymentRail { chain: payload.chain, asset: payload.asset };
+    let rail = PaymentRail {
+        chain: payload.chain,
+        asset: payload.asset,
+    };
     let _ = rail.spec()?;
     let now_unix = now_unix_u64();
     {
@@ -574,9 +629,12 @@ async fn select_checkout_rail(
             cb.ensure_quorum_available(now_unix)?;
         }
     }
-    let price_micros = state.oracle.get_fresh_price(rail.asset, now_unix, MAX_ORACLE_AGE_SECS)?;
+    let price_micros = state
+        .oracle
+        .get_fresh_price(rail.asset, now_unix, MAX_ORACLE_AGE_SECS)?;
     let wallets = state.wallets.load();
-    let (updated, _) = repo::select_rail_tx(&state.pool, &wallets, &invoice_id, rail, price_micros).await?;
+    let (updated, _) =
+        repo::select_rail_tx(&state.pool, &wallets, &invoice_id, rail, price_micros).await?;
     let snap = build_checkout_snapshot(&state, updated).await?;
     broadcast_snapshot(&state, &snap, false);
     Ok(Json(snap))
@@ -594,7 +652,9 @@ async fn upload_checkout_metadata(
         || envelope.nonce_hex.len() != 24
         || envelope.ciphertext_hex.len() > 8_192
     {
-        return Err(ServerError::BadRequest("invalid E2E customer metadata envelope"));
+        return Err(ServerError::BadRequest(
+            "invalid E2E customer metadata envelope",
+        ));
     }
     repo::save_customer_metadata(&state.pool, &invoice_id, &envelope).await?;
     Ok(StatusCode::NO_CONTENT)
@@ -624,7 +684,11 @@ async fn submit_checkout_txid(
     let now_unix = now_unix_u64();
 
     // 2. Bounded 60s Negative TXID Cache (0 RPC calls on repeated unfound TXID!)
-    if state.negative_txid_cache.is_cached_negative(&cache_key, now_unix).await {
+    if state
+        .negative_txid_cache
+        .is_cached_negative(&cache_key, now_unix)
+        .await
+    {
         return Err(ServerError::Chain(ChainError::TxNotFound));
     }
 
@@ -632,11 +696,8 @@ async fn submit_checkout_txid(
     let permit = match state.txid_singleflight.acquire_or_wait(&cache_key).await {
         Ok(leader) => leader,
         Err(mut done_rx) => {
-            let _ = tokio::time::timeout(
-                Duration::from_secs(12),
-                done_rx.wait_for(|&done| done),
-            )
-            .await;
+            let _ =
+                tokio::time::timeout(Duration::from_secs(12), done_rx.wait_for(|&done| done)).await;
             let reloaded = repo::get_invoice_by_id(&state.pool, &invoice_id)
                 .await?
                 .ok_or(ServerError::NotFound)?;
@@ -648,7 +709,8 @@ async fn submit_checkout_txid(
     };
 
     // 4. Execute live 2-of-N Quorum verification on the selected chain
-    let verify_result = verify_tx_on_quorum(&state, &inv, chain, asset, &deposit_addr, &canonical_hash).await;
+    let verify_result =
+        verify_tx_on_quorum(&state, &inv, chain, asset, &deposit_addr, &canonical_hash).await;
     let transfers = match verify_result {
         Ok(list) => list,
         Err(err) => {
@@ -659,7 +721,10 @@ async fn submit_checkout_txid(
                 )
             );
             if not_found_like {
-                state.negative_txid_cache.record_not_found(&cache_key, now_unix).await;
+                state
+                    .negative_txid_cache
+                    .record_not_found(&cache_key, now_unix)
+                    .await;
                 if chain.is_evm()
                     && let Some(other) = probe_wrong_evm_network_hint(
                         &state.http_client,
@@ -687,8 +752,8 @@ async fn submit_checkout_txid(
     permit.release().await;
 
     let final_state = final_row.parsed_state()?;
-    let is_terminal =
-        final_state.is_settled() || final_state == cryptopay_types::InvoiceState::QuarantinedAmlHold;
+    let is_terminal = final_state.is_settled()
+        || final_state == cryptopay_types::InvoiceState::QuarantinedAmlHold;
     let snap = build_checkout_snapshot(&state, final_row).await?;
     broadcast_snapshot(&state, &snap, is_terminal);
     if final_state.is_settled() {
@@ -747,8 +812,11 @@ async fn stream_invoice_sse(
         }
     });
 
-    Ok(Sse::new(event_stream)
-        .keep_alive(KeepAlive::new().interval(Duration::from_secs(15)).text("ping")))
+    Ok(Sse::new(event_stream).keep_alive(
+        KeepAlive::new()
+            .interval(Duration::from_secs(15))
+            .text("ping"),
+    ))
 }
 
 // ============================================================================
@@ -804,7 +872,9 @@ async fn start_link_checkout(
             OffsetDateTime::now_utc().unix_timestamp(),
             Some(&link_id),
         )?;
-        let fresh = repo::record_persisted_replay_nonce(&state.pool, &format!("pow:{challenge_hash}")).await?;
+        let fresh =
+            repo::record_persisted_replay_nonce(&state.pool, &format!("pow:{challenge_hash}"))
+                .await?;
         if !fresh {
             return Err(ServerError::PowRequired);
         }
@@ -812,8 +882,13 @@ async fn start_link_checkout(
 
     // 2. Hardened Link Validation (`paid_uses < max_uses`, active-unpaid caps, expiry, kill-switch)
     let creator_ip_hash = hash_client_ip(&state.keys.server_ed25519_pubkey, ip);
-    let (link, cents_raw) =
-        repo::validate_and_track_link_start(&state.pool, &link_id, payload.usd_cents, &creator_ip_hash).await?;
+    let (link, cents_raw) = repo::validate_and_track_link_start(
+        &state.pool,
+        &link_id,
+        payload.usd_cents,
+        &creator_ip_hash,
+    )
+    .await?;
     let base_usd_cents = UsdCents::new(cents_raw)?;
     let wallets = state.wallets.load();
     let (inv, _) = repo::create_invoice_tx(
@@ -834,10 +909,17 @@ async fn start_link_checkout(
     )
     .await?;
 
-    let checkout_url = format!("{}/pay/{}", state.keys.public_base_url.trim_end_matches('/'), inv.id);
+    let checkout_url = format!(
+        "{}/pay/{}",
+        state.keys.public_base_url.trim_end_matches('/'),
+        inv.id
+    );
     Ok((
         StatusCode::CREATED,
-        Json(StartLinkResponse { invoice_id: inv.id, checkout_url }),
+        Json(StartLinkResponse {
+            invoice_id: inv.id,
+            checkout_url,
+        }),
     ))
 }
 
@@ -874,6 +956,7 @@ struct BridgeCreateInvoiceResponse {
     attestation_sig_hex: String,
 }
 
+#[allow(clippy::too_many_lines)]
 async fn bridge_create_invoice(
     State(state): State<Arc<AppState>>,
     headers: HeaderMap,
@@ -894,7 +977,9 @@ async fn bridge_create_invoice(
     } else if let (Some(rials), Some(rate)) = (payload.amount_rials, payload.rial_per_usd) {
         rials_to_usd_cents_ceil(rials, rate)?
     } else {
-        return Err(ServerError::BadRequest("usd_cents or (amount_rials, rial_per_usd) required"));
+        return Err(ServerError::BadRequest(
+            "usd_cents or (amount_rials, rial_per_usd) required",
+        ));
     };
 
     let initial_rail = match (payload.chain, payload.asset) {
@@ -902,11 +987,17 @@ async fn bridge_create_invoice(
             let rail = PaymentRail { chain, asset };
             let _ = rail.spec()?;
             let now_unix = now_unix_u64();
-            let price = state.oracle.get_fresh_price(asset, now_unix, MAX_ORACLE_AGE_SECS)?;
+            let price = state
+                .oracle
+                .get_fresh_price(asset, now_unix, MAX_ORACLE_AGE_SECS)?;
             Some((rail, price))
         }
         (None, None) => None,
-        _ => return Err(ServerError::BadRequest("chain and asset must both be provided or both omitted")),
+        _ => {
+            return Err(ServerError::BadRequest(
+                "chain and asset must both be provided or both omitted",
+            ));
+        }
     };
 
     let safe_return_url = match payload.return_url {
@@ -953,7 +1044,11 @@ async fn bridge_create_invoice(
     .await?;
 
     let accsell_outcome = compute_accsell_outcome(&inv)?;
-    let checkout_url = format!("{}/pay/{}", state.keys.public_base_url.trim_end_matches('/'), inv.id);
+    let checkout_url = format!(
+        "{}/pay/{}",
+        state.keys.public_base_url.trim_end_matches('/'),
+        inv.id
+    );
     let root_hex = hex::encode(state.keys.merchant_root_ed25519_pubkey);
     let attestation_sig_hex = sign_create_attestation(
         &state.keys.server_ed25519_seed,
@@ -1078,7 +1173,9 @@ async fn bridge_recover_invoices(
 ) -> Result<Json<BridgeRecoverResponse>, ServerError> {
     verify_bridge_auth(&state, &Method::GET, "/v1/invoices/recover", &[], &headers).await?;
     let ids = repo::list_recent_settled_for_recovery(&state.pool).await?;
-    Ok(Json(BridgeRecoverResponse { settled_invoice_ids: ids }))
+    Ok(Json(BridgeRecoverResponse {
+        settled_invoice_ids: ids,
+    }))
 }
 
 #[derive(Debug, Deserialize)]
@@ -1186,8 +1283,12 @@ async fn admin_login(
     }
 
     let aad = format!("admin_totp:{}", user.username);
-    let totp_secret = decrypt_record(&state.keys.split_kek, aad.as_bytes(), &user.totp_secret_encrypted)
-        .map_err(|_| ServerError::Unauthorized)?;
+    let totp_secret = decrypt_record(
+        &state.keys.split_kek,
+        aad.as_bytes(),
+        &user.totp_secret_encrypted,
+    )
+    .map_err(|_| ServerError::Unauthorized)?;
     let now_unix = now_unix_u64();
 
     let mut steps = state.admin_last_totp_step.lock().await;
@@ -1210,7 +1311,11 @@ async fn admin_login(
     let cookie = format!(
         "__Host-cp_admin={session_token}; Path=/; HttpOnly; Secure; SameSite=Strict; Max-Age={ADMIN_SESSION_TTL_SECS}"
     );
-    let mut resp = (StatusCode::OK, Json(serde_json::json!({ "ok": true, "username": user.username }))).into_response();
+    let mut resp = (
+        StatusCode::OK,
+        Json(serde_json::json!({ "ok": true, "username": user.username })),
+    )
+        .into_response();
     if let Ok(hv) = HeaderValue::from_str(&cookie) {
         resp.headers_mut().insert(header::SET_COOKIE, hv);
     }
@@ -1260,7 +1365,10 @@ async fn admin_export_ledger_csv(
         StatusCode::OK,
         [
             (header::CONTENT_TYPE, "text/csv; charset=utf-8"),
-            (header::CONTENT_DISPOSITION, "attachment; filename=\"cryptopay-ledger.csv\""),
+            (
+                header::CONTENT_DISPOSITION,
+                "attachment; filename=\"cryptopay-ledger.csv\"",
+            ),
         ],
         csv,
     )
@@ -1311,7 +1419,11 @@ async fn verify_bridge_auth(
         .ok_or(ServerError::Unauthorized)?
         .to_owned();
 
-    let bridge_hdrs = BridgeHeaders { timestamp_unix, nonce_hex: nonce_hex.clone(), signature_hex };
+    let bridge_hdrs = BridgeHeaders {
+        timestamp_unix,
+        nonce_hex: nonce_hex.clone(),
+        signature_hex,
+    };
     let now_unix = OffsetDateTime::now_utc().unix_timestamp();
     {
         let mut cache = state.bridge_replay_cache.lock().await;
@@ -1327,12 +1439,17 @@ async fn verify_bridge_auth(
     }
     let fresh = repo::record_persisted_replay_nonce(&state.pool, &nonce_hex).await?;
     if !fresh {
-        return Err(ServerError::Crypto(cryptopay_crypto::CryptoError::ReplayDetected));
+        return Err(ServerError::Crypto(
+            cryptopay_crypto::CryptoError::ReplayDetected,
+        ));
     }
     Ok(())
 }
 
-pub(crate) fn require_admin_session(state: &AppState, headers: &HeaderMap) -> Result<String, ServerError> {
+pub(crate) fn require_admin_session(
+    state: &AppState,
+    headers: &HeaderMap,
+) -> Result<String, ServerError> {
     let cookie_hdr = headers
         .get(header::COOKIE)
         .and_then(|v| v.to_str().ok())
@@ -1539,29 +1656,63 @@ fn compute_invoice_display_fields(inv: &InvoiceRow) -> DisplayTuple {
     let contract_tail = spec.contract.map(|c| c.tail_6().to_owned());
 
     let (visual_chk, visual_chk_3z, deep_link) = if chain.is_evm() {
-        EvmAddress::parse(addr_s).ok().map_or((None, None, None), |evm| {
-            let ca = CanonicalAddress::Evm(evm);
-            let dl = build_eip681_uri(chain, asset, evm, AtomicAmount(exp_u128)).ok();
-            (Some(ca.visual_checksum_parts()), Some(ca.visual_checksum_3zone()), dl)
-        })
+        EvmAddress::parse(addr_s)
+            .ok()
+            .map_or((None, None, None), |evm| {
+                let ca = CanonicalAddress::Evm(evm);
+                let dl = build_eip681_uri(chain, asset, evm, AtomicAmount(exp_u128)).ok();
+                (
+                    Some(ca.visual_checksum_parts()),
+                    Some(ca.visual_checksum_3zone()),
+                    dl,
+                )
+            })
     } else if chain == Chain::Tron {
-        TronAddress::parse_base58(addr_s).ok().map_or((None, None, None), |tron_a| {
-            let ca = CanonicalAddress::Tron(tron_a);
-            (Some(ca.visual_checksum_parts()), Some(ca.visual_checksum_3zone()), None)
-        })
+        TronAddress::parse_base58(addr_s)
+            .ok()
+            .map_or((None, None, None), |tron_a| {
+                let ca = CanonicalAddress::Tron(tron_a);
+                (
+                    Some(ca.visual_checksum_parts()),
+                    Some(ca.visual_checksum_3zone()),
+                    None,
+                )
+            })
     } else {
-        TonAddress::parse(addr_s).ok().map_or((None, None, None), |ton_a| {
-            let ca = CanonicalAddress::Ton(ton_a);
-            let dl = if asset == Asset::Usdt {
-                build_ton_jetton_deep_link(ton_a, AtomicAmount(exp_u128), inv.ton_memo.as_deref()).ok()
-            } else {
-                Some(build_ton_native_deep_link(ton_a, AtomicAmount(exp_u128), inv.ton_memo.as_deref()))
-            };
-            (Some(ca.visual_checksum_parts()), Some(ca.visual_checksum_3zone()), dl)
-        })
+        TonAddress::parse(addr_s)
+            .ok()
+            .map_or((None, None, None), |ton_a| {
+                let ca = CanonicalAddress::Ton(ton_a);
+                let dl = if asset == Asset::Usdt {
+                    build_ton_jetton_deep_link(
+                        ton_a,
+                        AtomicAmount(exp_u128),
+                        inv.ton_memo.as_deref(),
+                    )
+                    .ok()
+                } else {
+                    Some(build_ton_native_deep_link(
+                        ton_a,
+                        AtomicAmount(exp_u128),
+                        inv.ton_memo.as_deref(),
+                    ))
+                };
+                (
+                    Some(ca.visual_checksum_parts()),
+                    Some(ca.visual_checksum_3zone()),
+                    dl,
+                )
+            })
     };
 
-    (Some(display_amount), Some(qr_svg), visual_chk, visual_chk_3z, contract_tail, deep_link)
+    (
+        Some(display_amount),
+        Some(qr_svg),
+        visual_chk,
+        visual_chk_3z,
+        contract_tail,
+        deep_link,
+    )
 }
 
 async fn verify_tx_on_quorum(
@@ -1579,12 +1730,38 @@ async fn verify_tx_on_quorum(
     let created_unix = u64::try_from(inv.created_at.unix_timestamp().max(0)).unwrap_or(0);
 
     if chain.is_evm() {
-        return verify_evm_quorum(state, inv, pool, chain, asset, deposit_addr, canonical_hash, created_unix).await;
+        return verify_evm_quorum(
+            state,
+            inv,
+            pool,
+            chain,
+            asset,
+            deposit_addr,
+            canonical_hash,
+            created_unix,
+        )
+        .await;
     }
     if chain == Chain::Tron {
-        return verify_tron_quorum(state, pool, asset, deposit_addr, canonical_hash, created_unix).await;
+        return verify_tron_quorum(
+            state,
+            pool,
+            asset,
+            deposit_addr,
+            canonical_hash,
+            created_unix,
+        )
+        .await;
     }
-    verify_ton_quorum(state, pool, asset, deposit_addr, canonical_hash, created_unix).await
+    verify_ton_quorum(
+        state,
+        pool,
+        asset,
+        deposit_addr,
+        canonical_hash,
+        created_unix,
+    )
+    .await
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1606,7 +1783,9 @@ async fn verify_evm_quorum(
         invoice_usd_cents: u64::try_from(inv.quoted_usd_cents.max(0)).unwrap_or(0),
         invoice_created_unix: created_unix,
     };
-    let quorum = fetch_and_verify_evm_tx(&state.http_client, &pool.providers, target, canonical_hash).await?;
+    let quorum =
+        fetch_and_verify_evm_tx(&state.http_client, &pool.providers, target, canonical_hash)
+            .await?;
     let providers = quorum.agreed_providers;
     Ok(quorum
         .value
@@ -1737,7 +1916,10 @@ async fn verify_ton_quorum(
         .unwrap_or_else(|_| OffsetDateTime::now_utc()),
         from_address: Some(t.from.to_non_bounceable_uq()),
         to_address: t.to.to_non_bounceable_uq(),
-        contract_address: t.jetton_master.as_ref().map(TonAddress::to_non_bounceable_uq),
+        contract_address: t
+            .jetton_master
+            .as_ref()
+            .map(TonAddress::to_non_bounceable_uq),
         amount_atomic: t.amount,
         quorum_providers: quorum.agreed_providers,
     }])
@@ -1764,9 +1946,18 @@ pub(crate) async fn broadcast_settled_parent_if_any(state: &AppState, child_invo
 }
 
 fn extract_invoice_rail(inv: &InvoiceRow) -> Result<(Chain, Asset, String), ServerError> {
-    let chain_s = inv.chain.as_deref().ok_or(ServerError::Conflict("select a payment rail first"))?;
-    let asset_s = inv.asset.as_deref().ok_or(ServerError::Conflict("select a payment rail first"))?;
-    let addr_s = inv.deposit_address.clone().ok_or(ServerError::Conflict("missing deposit address"))?;
+    let chain_s = inv
+        .chain
+        .as_deref()
+        .ok_or(ServerError::Conflict("select a payment rail first"))?;
+    let asset_s = inv
+        .asset
+        .as_deref()
+        .ok_or(ServerError::Conflict("select a payment rail first"))?;
+    let addr_s = inv
+        .deposit_address
+        .clone()
+        .ok_or(ServerError::Conflict("missing deposit address"))?;
     Ok((parse_chain_str(chain_s)?, parse_asset_str(asset_s)?, addr_s))
 }
 
@@ -1793,9 +1984,13 @@ async fn validate_safe_return_url(state: &AppState, raw: &str) -> Result<String,
     if trimmed.is_empty() || trimmed.len() > 512 {
         return Err(ServerError::BadRequest("invalid return_url length"));
     }
-    let parsed = url::Url::parse(trimmed).map_err(|_| ServerError::BadRequest("invalid return_url"))?;
+    let parsed =
+        url::Url::parse(trimmed).map_err(|_| ServerError::BadRequest("invalid return_url"))?;
     let is_local_http = parsed.scheme() == "http"
-        && matches!(parsed.host_str().unwrap_or_default(), "127.0.0.1" | "localhost" | "[::1]")
+        && matches!(
+            parsed.host_str().unwrap_or_default(),
+            "127.0.0.1" | "localhost" | "[::1]"
+        )
         && parsed.username().is_empty()
         && parsed.password().is_none();
 
@@ -1805,10 +2000,14 @@ async fn validate_safe_return_url(state: &AppState, raw: &str) -> Result<String,
         risk_validate_return_url(trimmed)?
     };
     if !is_local_http && !state.wallets.load().is_return_host_allowed(&domain) {
-        return Err(ServerError::BadRequest("return_url host is not in signed merchant allowlist"));
+        return Err(ServerError::BadRequest(
+            "return_url host is not in signed merchant allowlist",
+        ));
     }
     if repo::is_threat_domain(&state.pool, &domain).await? {
-        return Err(ServerError::BadRequest("return_url domain blocked by threat intelligence"));
+        return Err(ServerError::BadRequest(
+            "return_url domain blocked by threat intelligence",
+        ));
     }
     Ok(parsed.into())
 }
@@ -1827,7 +2026,10 @@ fn sanitize_checkout_return_url(
     }
     let mut parsed = url::Url::parse(trimmed).ok()?;
     let is_local_http = parsed.scheme() == "http"
-        && matches!(parsed.host_str().unwrap_or_default(), "127.0.0.1" | "localhost" | "[::1]")
+        && matches!(
+            parsed.host_str().unwrap_or_default(),
+            "127.0.0.1" | "localhost" | "[::1]"
+        )
         && parsed.username().is_empty()
         && parsed.password().is_none();
     let domain = if is_local_http {
@@ -1876,30 +2078,42 @@ fn validate_safe_image_url_syntax_with_anchors(
 ) -> Result<(String, Option<String>), ServerError> {
     let trimmed = raw.trim();
     if trimmed.is_empty() || trimmed.len() > 512 {
-        return Err(ServerError::BadRequest("invalid order_context_image_url length"));
+        return Err(ServerError::BadRequest(
+            "invalid order_context_image_url length",
+        ));
     }
     if trimmed.chars().any(|c| c.is_control() || c.is_whitespace()) {
-        return Err(ServerError::BadRequest("invalid characters in order_context_image_url"));
+        return Err(ServerError::BadRequest(
+            "invalid characters in order_context_image_url",
+        ));
     }
     if trimmed.starts_with('/') {
         if trimmed.starts_with("//") || trimmed.contains('\\') || trimmed.contains("..") {
-            return Err(ServerError::BadRequest("unsafe relative order_context_image_url"));
+            return Err(ServerError::BadRequest(
+                "unsafe relative order_context_image_url",
+            ));
         }
         return Ok((trimmed.to_owned(), None));
     }
     let parsed = url::Url::parse(trimmed)
         .map_err(|_| ServerError::BadRequest("invalid order_context_image_url"))?;
     if !parsed.username().is_empty() || parsed.password().is_some() {
-        return Err(ServerError::BadRequest("credentials not allowed in order_context_image_url"));
+        return Err(ServerError::BadRequest(
+            "credentials not allowed in order_context_image_url",
+        ));
     }
     let host = parsed
         .host_str()
         .map(str::to_ascii_lowercase)
-        .ok_or(ServerError::BadRequest("missing host in order_context_image_url"))?;
-    let is_local_http = parsed.scheme() == "http"
-        && matches!(host.as_str(), "127.0.0.1" | "localhost" | "[::1]");
+        .ok_or(ServerError::BadRequest(
+            "missing host in order_context_image_url",
+        ))?;
+    let is_local_http =
+        parsed.scheme() == "http" && matches!(host.as_str(), "127.0.0.1" | "localhost" | "[::1]");
     if parsed.scheme() != "https" && !is_local_http {
-        return Err(ServerError::BadRequest("order_context_image_url must use https"));
+        return Err(ServerError::BadRequest(
+            "order_context_image_url must use https",
+        ));
     }
     let mut anchors: Vec<String> = extra_allowed_hosts.to_vec();
     if let Some(ret) = return_url
@@ -1963,7 +2177,9 @@ impl<S: Send + Sync> FromRequestParts<S> for ClientIp {
 
 fn compute_accsell_outcome(inv: &InvoiceRow) -> Result<AccsellGatewayOutcome, ServerError> {
     let grace_unix = u64::try_from(inv.late_grace_until.unix_timestamp().max(0)).unwrap_or(0);
-    Ok(inv.parsed_state()?.to_accsell_outcome(now_unix_u64(), grace_unix))
+    Ok(inv
+        .parsed_state()?
+        .to_accsell_outcome(now_unix_u64(), grace_unix))
 }
 
 pub(crate) fn now_unix_u64() -> u64 {
@@ -1977,19 +2193,42 @@ mod webui_csp_tests {
     #[test]
     fn embedded_webui_enforces_strict_csp_zero_cdn_and_budget() {
         let total_raw = CHECKOUT_HTML.len() + LINK_HTML.len() + ADMIN_HTML.len();
-        assert!(total_raw < 64 * 1024, "total raw UI {total_raw}B must stay < 64KB");
-        assert!(WEBUI_FONT_WOFF2.starts_with(b"wOF2"), "embedded font must be valid WOFF2");
+        assert!(
+            total_raw < 64 * 1024,
+            "total raw UI {total_raw}B must stay < 64KB"
+        );
+        assert!(
+            WEBUI_FONT_WOFF2.starts_with(b"wOF2"),
+            "embedded font must be valid WOFF2"
+        );
 
         for (name, html) in [
             ("checkout.html", CHECKOUT_HTML),
             ("link.html", LINK_HTML),
             ("admin.html", ADMIN_HTML),
         ] {
-            assert!(!html.contains("http://") && !html.contains("https://"), "{name} must have zero external URLs");
-            assert_eq!(html.matches("<style>").count(), 1, "{name} must have exactly one <style>");
-            assert_eq!(html.matches("<script>").count(), 1, "{name} must have exactly one <script>");
-            assert!(!html.contains(" style="), "{name} must not use inline style=");
-            assert!(!html.contains(" onclick="), "{name} must not use inline onclick=");
+            assert!(
+                !html.contains("http://") && !html.contains("https://"),
+                "{name} must have zero external URLs"
+            );
+            assert_eq!(
+                html.matches("<style>").count(),
+                1,
+                "{name} must have exactly one <style>"
+            );
+            assert_eq!(
+                html.matches("<script>").count(),
+                1,
+                "{name} must have exactly one <script>"
+            );
+            assert!(
+                !html.contains(" style="),
+                "{name} must not use inline style="
+            );
+            assert!(
+                !html.contains(" onclick="),
+                "{name} must not use inline onclick="
+            );
 
             let resp = html_with_strict_csp(html);
             let csp = resp
@@ -1997,11 +2236,26 @@ mod webui_csp_tests {
                 .get(header::CONTENT_SECURITY_POLICY)
                 .and_then(|v| v.to_str().ok())
                 .unwrap_or("");
-            assert!(csp.contains("default-src 'none'"), "{name} missing default-src 'none'");
-            assert!(csp.contains("script-src 'sha256-"), "{name} missing sha256 script-src");
-            assert!(csp.contains("style-src 'sha256-"), "{name} missing sha256 style-src");
-            assert!(csp.contains("img-src 'self' data: https:"), "{name} missing safe img-src");
-            assert!(!csp.contains("unsafe-inline"), "{name} must not allow unsafe-inline");
+            assert!(
+                csp.contains("default-src 'none'"),
+                "{name} missing default-src 'none'"
+            );
+            assert!(
+                csp.contains("script-src 'sha256-"),
+                "{name} missing sha256 script-src"
+            );
+            assert!(
+                csp.contains("style-src 'sha256-"),
+                "{name} missing sha256 style-src"
+            );
+            assert!(
+                csp.contains("img-src 'self' data: https:"),
+                "{name} missing safe img-src"
+            );
+            assert!(
+                !csp.contains("unsafe-inline"),
+                "{name} must not allow unsafe-inline"
+            );
         }
     }
 
@@ -2009,12 +2263,20 @@ mod webui_csp_tests {
     fn safe_image_url_validator_blocks_untrusted_schemes_and_hosts() {
         let ret = Some("https://accsell.ir/api/payments/crypto/callback");
         assert!(validate_safe_image_url_syntax("/assets/product.png", ret).is_ok());
-        assert!(validate_safe_image_url_syntax("https://accsell.ir/images/chatgpt.webp", ret).is_ok());
-        assert!(validate_safe_image_url_syntax("https://cdn.accsell.ir/images/chatgpt.webp", ret).is_ok());
-        assert!(validate_safe_image_url_syntax(
-            "https://accsell.ir/images/chatgpt.webp",
-            Some("https://api.accsell.ir/api/payments/crypto/callback")
-        ).is_ok());
+        assert!(
+            validate_safe_image_url_syntax("https://accsell.ir/images/chatgpt.webp", ret).is_ok()
+        );
+        assert!(
+            validate_safe_image_url_syntax("https://cdn.accsell.ir/images/chatgpt.webp", ret)
+                .is_ok()
+        );
+        assert!(
+            validate_safe_image_url_syntax(
+                "https://accsell.ir/images/chatgpt.webp",
+                Some("https://api.accsell.ir/api/payments/crypto/callback")
+            )
+            .is_ok()
+        );
         assert!(validate_safe_image_url_syntax("http://127.0.0.1:8080/p.png", None).is_ok());
 
         for bad in [
@@ -2086,7 +2348,9 @@ mod webui_csp_tests {
         assert_eq!(u2.matches("invoice=").count(), 1);
 
         // Localhost dev HTTP allowed
-        assert!(sanitize_checkout_return_url("http://127.0.0.1:3000/done", "inv_1", &wallets).is_some());
+        assert!(
+            sanitize_checkout_return_url("http://127.0.0.1:3000/done", "inv_1", &wallets).is_some()
+        );
 
         for bad in [
             "javascript:alert(1)",
@@ -2216,9 +2480,18 @@ mod webui_csp_tests {
             "13 colored SVG flag symbols exceeded compact budget: {total_flag_bytes}B >= 2300B"
         );
         // Verify PR #15 + email-receipt + real Ed25519 trust status hardening (zero fake @keyframes qa loop!)
-        assert!(CHECKOUT_HTML.contains("!Array.isArray("), "checkout i18n loader must reject arrays/null");
-        assert!(CHECKOUT_HTML.contains("id=\"emF\""), "checkout security card must include email receipt form");
-        assert!(CHECKOUT_HTML.contains("/email-receipt"), "checkout must wire /email-receipt endpoint");
+        assert!(
+            CHECKOUT_HTML.contains("!Array.isArray("),
+            "checkout i18n loader must reject arrays/null"
+        );
+        assert!(
+            CHECKOUT_HTML.contains("id=\"emF\""),
+            "checkout security card must include email receipt form"
+        );
+        assert!(
+            CHECKOUT_HTML.contains("/email-receipt"),
+            "checkout must wire /email-receipt endpoint"
+        );
         assert!(
             CHECKOUT_HTML.contains("/v1/pow/challenge?scope=email:"),
             "checkout email receipt must require scoped ALTCHA PoW"
@@ -2239,12 +2512,20 @@ mod webui_csp_tests {
             CHECKOUT_HTML.contains(".d{fill:currentColor;fill-opacity:.15}"),
             "checkout must preserve H2-2026 duotone commerce icon styling"
         );
-        for (name, html) in [("checkout.html", CHECKOUT_HTML), ("link.html", LINK_HTML), ("admin.html", ADMIN_HTML)] {
-            assert!(html.contains("unicode-range:"), "{name} must gate Persian font via unicode-range");
+        for (name, html) in [
+            ("checkout.html", CHECKOUT_HTML),
+            ("link.html", LINK_HTML),
+            ("admin.html", ADMIN_HTML),
+        ] {
+            assert!(
+                html.contains("unicode-range:"),
+                "{name} must gate Persian font via unicode-range"
+            );
         }
     }
 
     #[test]
+    #[allow(clippy::too_many_lines)]
     fn precompressed_webui_and_i18n_enforce_tight_wire_budgets_and_encoding_negotiation() {
         // Verify compile-time Brotli-11 & Gzip-9 wire size budgets
         assert!(
@@ -2268,45 +2549,88 @@ mod webui_csp_tests {
             let code = locale.meta().code;
             let br = precompressed::locale_br(code).expect("missing br locale");
             let gz = precompressed::locale_gz(code).expect("missing gz locale");
-            assert!(br.len() < 1600, "locale {code} br exceeded 1.6KB: {}B", br.len());
+            assert!(
+                br.len() < 1600,
+                "locale {code} br exceeded 1.6KB: {}B",
+                br.len()
+            );
             assert!(br.len() <= gz.len(), "locale {code} br larger than gz");
         }
 
         // Verify full RFC 9110 §12.5.3 Accept-Encoding negotiation (*, q-weights, identity;q=0, 406)
         let mut h = HeaderMap::new();
         assert_eq!(negotiate_encoding(&h), Some(WireEncoding::Identity));
-        h.insert(header::ACCEPT_ENCODING, HeaderValue::from_static("gzip, deflate, br"));
+        h.insert(
+            header::ACCEPT_ENCODING,
+            HeaderValue::from_static("gzip, deflate, br"),
+        );
         assert_eq!(negotiate_encoding(&h), Some(WireEncoding::Brotli));
-        h.insert(header::ACCEPT_ENCODING, HeaderValue::from_static("br;q=0, gzip;q=1"));
+        h.insert(
+            header::ACCEPT_ENCODING,
+            HeaderValue::from_static("br;q=0, gzip;q=1"),
+        );
         assert_eq!(negotiate_encoding(&h), Some(WireEncoding::Gzip));
-        h.insert(header::ACCEPT_ENCODING, HeaderValue::from_static("br;q=0.5, gzip;q=0.9"));
+        h.insert(
+            header::ACCEPT_ENCODING,
+            HeaderValue::from_static("br;q=0.5, gzip;q=0.9"),
+        );
         assert_eq!(negotiate_encoding(&h), Some(WireEncoding::Gzip));
-        h.insert(header::ACCEPT_ENCODING, HeaderValue::from_static("x-gzip;q=0.8"));
+        h.insert(
+            header::ACCEPT_ENCODING,
+            HeaderValue::from_static("x-gzip;q=0.8"),
+        );
         assert_eq!(negotiate_encoding(&h), Some(WireEncoding::Gzip));
-        h.insert(header::ACCEPT_ENCODING, HeaderValue::from_static("br;q=0.0, gzip;q=0"));
+        h.insert(
+            header::ACCEPT_ENCODING,
+            HeaderValue::from_static("br;q=0.0, gzip;q=0"),
+        );
         assert_eq!(negotiate_encoding(&h), Some(WireEncoding::Identity));
         h.insert(header::ACCEPT_ENCODING, HeaderValue::from_static("*"));
         assert_eq!(negotiate_encoding(&h), Some(WireEncoding::Brotli));
-        h.insert(header::ACCEPT_ENCODING, HeaderValue::from_static("*;q=1, identity;q=0"));
+        h.insert(
+            header::ACCEPT_ENCODING,
+            HeaderValue::from_static("*;q=1, identity;q=0"),
+        );
         assert_eq!(negotiate_encoding(&h), Some(WireEncoding::Brotli));
-        h.insert(header::ACCEPT_ENCODING, HeaderValue::from_static("br;q=0, *"));
+        h.insert(
+            header::ACCEPT_ENCODING,
+            HeaderValue::from_static("br;q=0, *"),
+        );
         assert_eq!(negotiate_encoding(&h), Some(WireEncoding::Gzip));
-        h.insert(header::ACCEPT_ENCODING, HeaderValue::from_static("br;q=0, gzip;q=0, *"));
+        h.insert(
+            header::ACCEPT_ENCODING,
+            HeaderValue::from_static("br;q=0, gzip;q=0, *"),
+        );
         assert_eq!(negotiate_encoding(&h), Some(WireEncoding::Identity));
-        h.insert(header::ACCEPT_ENCODING, HeaderValue::from_static("gzip;q=0.5, identity;q=0.9"));
+        h.insert(
+            header::ACCEPT_ENCODING,
+            HeaderValue::from_static("gzip;q=0.5, identity;q=0.9"),
+        );
         assert_eq!(negotiate_encoding(&h), Some(WireEncoding::Identity));
-        h.insert(header::ACCEPT_ENCODING, HeaderValue::from_static("identity;q=0"));
+        h.insert(
+            header::ACCEPT_ENCODING,
+            HeaderValue::from_static("identity;q=0"),
+        );
         assert_eq!(negotiate_encoding(&h), None);
-        h.insert(header::ACCEPT_ENCODING, HeaderValue::from_static("br;q=0, gzip;q=0, identity;q=0"));
+        h.insert(
+            header::ACCEPT_ENCODING,
+            HeaderValue::from_static("br;q=0, gzip;q=0, identity;q=0"),
+        );
         assert_eq!(negotiate_encoding(&h), None);
-        h.insert(header::ACCEPT_ENCODING, HeaderValue::from_static("deflate, *;q=0"));
+        h.insert(
+            header::ACCEPT_ENCODING,
+            HeaderValue::from_static("deflate, *;q=0"),
+        );
         assert_eq!(negotiate_encoding(&h), None);
         h.insert(header::ACCEPT_ENCODING, HeaderValue::from_static("deflate"));
         assert_eq!(negotiate_encoding(&h), Some(WireEncoding::Identity));
 
         // Verify 406 Not Acceptable response when client excludes all available representations
         let mut na = HeaderMap::new();
-        na.insert(header::ACCEPT_ENCODING, HeaderValue::from_static("identity;q=0"));
+        na.insert(
+            header::ACCEPT_ENCODING,
+            HeaderValue::from_static("identity;q=0"),
+        );
         let na_resp = html_with_cached_csp(
             &na,
             CHECKOUT_HTML,
@@ -2315,11 +2639,20 @@ mod webui_csp_tests {
             &CHECKOUT_CSP,
         );
         assert_eq!(na_resp.status(), StatusCode::NOT_ACCEPTABLE);
-        assert_eq!(na_resp.headers().get(header::VARY).and_then(|v| v.to_str().ok()), Some("Accept-Encoding"));
+        assert_eq!(
+            na_resp
+                .headers()
+                .get(header::VARY)
+                .and_then(|v| v.to_str().ok()),
+            Some("Accept-Encoding")
+        );
 
         // Verify cached SHA-256 CSP + Content-Encoding + Vary headers stay intact
         let mut bh = HeaderMap::new();
-        bh.insert(header::ACCEPT_ENCODING, HeaderValue::from_static("br, gzip"));
+        bh.insert(
+            header::ACCEPT_ENCODING,
+            HeaderValue::from_static("br, gzip"),
+        );
         let resp = html_with_cached_csp(
             &bh,
             CHECKOUT_HTML,
@@ -2327,9 +2660,23 @@ mod webui_csp_tests {
             precompressed::CHECKOUT_HTML_GZ,
             &CHECKOUT_CSP,
         );
-        assert_eq!(resp.headers().get(header::CONTENT_ENCODING).and_then(|v| v.to_str().ok()), Some("br"));
-        assert_eq!(resp.headers().get(header::VARY).and_then(|v| v.to_str().ok()), Some("Accept-Encoding"));
-        assert!(resp.headers().get(header::CONTENT_SECURITY_POLICY).is_some());
+        assert_eq!(
+            resp.headers()
+                .get(header::CONTENT_ENCODING)
+                .and_then(|v| v.to_str().ok()),
+            Some("br")
+        );
+        assert_eq!(
+            resp.headers()
+                .get(header::VARY)
+                .and_then(|v| v.to_str().ok()),
+            Some("Accept-Encoding")
+        );
+        assert!(
+            resp.headers()
+                .get(header::CONTENT_SECURITY_POLICY)
+                .is_some()
+        );
     }
 
     #[test]

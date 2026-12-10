@@ -1,11 +1,11 @@
 use std::time::Duration as StdDuration;
 
 use arc_swap::ArcSwap;
-use time::{Duration, OffsetDateTime};
 use cryptopay_crypto::{generate_opaque_id, sign_bridge_request};
 use cryptopay_risk::{ThreatBloom, extract_ascii_domain};
 use ed25519_dalek::SigningKey;
 use sqlx::{PgPool, Row};
+use time::{Duration, OffsetDateTime};
 
 use crate::error::ServerError;
 use crate::repo;
@@ -119,7 +119,11 @@ pub async fn process_due_webhooks_guarded(
                 schedule_retry(pool, id, attempts + 1, Some(code), &format!("HTTP {code}")).await?;
             }
             Err(e) => {
-                let safe_err = if e.is_timeout() { "timeout" } else { "transport_or_ssrf_blocked" };
+                let safe_err = if e.is_timeout() {
+                    "timeout"
+                } else {
+                    "transport_or_ssrf_blocked"
+                };
                 schedule_retry(pool, id, attempts + 1, None, safe_err).await?;
             }
         }
@@ -164,7 +168,9 @@ async fn schedule_retry(
         .await?;
     } else {
         // Exponential backoff: 30s, 60s, 120s, 240s, 480s, 960s, 1920s
-        let shift = u32::try_from(next_attempt_num.saturating_sub(1).max(0)).unwrap_or(0).min(6);
+        let shift = u32::try_from(next_attempt_num.saturating_sub(1).max(0))
+            .unwrap_or(0)
+            .min(6);
         let delay_secs = 30_i64.saturating_mul(1_i64 << shift);
         let next_at = OffsetDateTime::now_utc() + Duration::seconds(delay_secs);
         sqlx::query(

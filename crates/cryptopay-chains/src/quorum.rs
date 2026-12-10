@@ -19,13 +19,19 @@ impl ProviderEndpoint {
     pub fn new_public(name: impl Into<String>, url: impl Into<String>) -> Result<Self, ChainError> {
         let u = url.into();
         validate_public_url(&u)?;
-        Ok(Self { name: name.into(), url: u })
+        Ok(Self {
+            name: name.into(),
+            url: u,
+        })
     }
 
     /// Creates an endpoint without URL scheme restriction — strictly for loopback mock servers in tests!
     #[cfg(test)]
     pub(crate) fn new_test_loopback(name: impl Into<String>, url: impl Into<String>) -> Self {
-        Self { name: name.into(), url: url.into() }
+        Self {
+            name: name.into(),
+            url: url.into(),
+        }
     }
 }
 
@@ -51,7 +57,10 @@ impl ChainRpcPool {
             distinct_hosts.insert(host);
         }
         if distinct_hosts.len() < 2 {
-            return Err(ChainError::CircuitOpen { chain, healthy: distinct_hosts.len() });
+            return Err(ChainError::CircuitOpen {
+                chain,
+                healthy: distinct_hosts.len(),
+            });
         }
         Ok(Self { chain, providers })
     }
@@ -150,7 +159,10 @@ where
     Fut: Future<Output = Result<T, ChainError>> + Send + 'static,
 {
     if providers.len() < 2 {
-        return Err(ChainError::QuorumNotReached { agreed: 0, errors: 0 });
+        return Err(ChainError::QuorumNotReached {
+            agreed: 0,
+            errors: 0,
+        });
     }
 
     let mut set: JoinSet<(String, Result<T, ChainError>)> = JoinSet::new();
@@ -171,20 +183,21 @@ where
         };
         match outcome {
             Ok(val) => {
-                if let Some((_, names)) = buckets.iter_mut().find(|(existing, _)| *existing == val) {
+                if let Some((_, names)) = buckets.iter_mut().find(|(existing, _)| *existing == val)
+                {
                     if !names.contains(&provider_name) {
                         names.push(provider_name);
                     }
                     if names.len() >= 2 {
                         // Early-exit quorum reached! Cancel remaining slow tail RPCs cleanly.
                         set.abort_all();
-                        let idx = buckets
-                            .iter()
-                            .position(|(_, n)| n.len() >= 2)
-                            .unwrap_or(0);
+                        let idx = buckets.iter().position(|(_, n)| n.len() >= 2).unwrap_or(0);
                         let (agreed_val, mut agreed_providers) = buckets.swap_remove(idx);
                         agreed_providers.sort();
-                        return Ok(QuorumResult { value: agreed_val, agreed_providers });
+                        return Ok(QuorumResult {
+                            value: agreed_val,
+                            agreed_providers,
+                        });
                     }
                 } else {
                     buckets.push((val, vec![provider_name]));
@@ -200,7 +213,10 @@ where
         return Err(ChainError::QuorumDisagreement);
     }
     let max_agreed = buckets.iter().map(|(_, n)| n.len()).max().unwrap_or(0);
-    Err(ChainError::QuorumNotReached { agreed: max_agreed, errors: error_count })
+    Err(ChainError::QuorumNotReached {
+        agreed: max_agreed,
+        errors: error_count,
+    })
 }
 
 /// Fail-closed per-chain circuit breaker tracking provider failures & cooldowns.
@@ -222,7 +238,12 @@ struct ProviderHealth {
 }
 
 impl ChainCircuitBreaker {
-    pub fn new(chain: Chain, providers: &[ProviderEndpoint], failure_threshold: u32, cooldown_secs: u64) -> Self {
+    pub fn new(
+        chain: Chain,
+        providers: &[ProviderEndpoint],
+        failure_threshold: u32,
+        cooldown_secs: u64,
+    ) -> Self {
         let mut provider_states = HashMap::with_capacity(providers.len());
         for p in providers {
             provider_states.insert(p.name.clone(), ProviderHealth::default());
@@ -276,7 +297,10 @@ impl ChainCircuitBreaker {
     pub fn ensure_quorum_available(&self, now_unix: u64) -> Result<(), ChainError> {
         let healthy = self.healthy_provider_count(now_unix);
         if healthy < 2 {
-            return Err(ChainError::CircuitOpen { chain: self.chain, healthy });
+            return Err(ChainError::CircuitOpen {
+                chain: self.chain,
+                healthy,
+            });
         }
         Ok(())
     }
@@ -299,7 +323,10 @@ mod tests {
             Chain::Ton,
         ] {
             let pool = pools.get(&chain).expect("missing mainnet pool");
-            assert!(pool.providers.len() >= 2, "{chain:?} must have >= 2 independent providers");
+            assert!(
+                pool.providers.len() >= 2,
+                "{chain:?} must have >= 2 independent providers"
+            );
         }
 
         // Duplicate hostnames collapsing quorum onto 1 operator MUST be rejected!
@@ -307,7 +334,10 @@ mod tests {
             ProviderEndpoint::new_public("a", "https://eth.drpc.org").unwrap(),
             ProviderEndpoint::new_public("b", "https://eth.drpc.org/v2").unwrap(),
         ];
-        assert!(matches!(ChainRpcPool::new(Chain::Ethereum, dup_host), Err(ChainError::CircuitOpen { healthy: 1, .. })));
+        assert!(matches!(
+            ChainRpcPool::new(Chain::Ethereum, dup_host),
+            Err(ChainError::CircuitOpen { healthy: 1, .. })
+        ));
     }
 
     #[tokio::test]
@@ -332,7 +362,11 @@ mod tests {
 
         // 2 providers return conflicting values (no majority) -> QuorumDisagreement!
         let split_res = run_quorum_2_of_n(&providers[..2], |ep| async move {
-            if ep.name == "rpc_a" { Ok(10_010_000_u128) } else { Ok(0_u128) }
+            if ep.name == "rpc_a" {
+                Ok(10_010_000_u128)
+            } else {
+                Ok(0_u128)
+            }
         })
         .await;
         assert!(matches!(split_res, Err(ChainError::QuorumDisagreement)));
@@ -350,7 +384,10 @@ mod tests {
         cb.record_failure("a", 1000);
         cb.ensure_quorum_available(1001).unwrap();
         cb.record_failure("a", 1002); // Threshold 2 reached -> open until 1062
-        assert!(matches!(cb.ensure_quorum_available(1010), Err(ChainError::CircuitOpen { healthy: 1, .. })));
+        assert!(matches!(
+            cb.ensure_quorum_available(1010),
+            Err(ChainError::CircuitOpen { healthy: 1, .. })
+        ));
         // After cooldown expires -> healthy again!
         cb.ensure_quorum_available(1062).unwrap();
     }

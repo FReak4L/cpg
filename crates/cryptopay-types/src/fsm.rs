@@ -44,7 +44,10 @@ impl AirlockStatus {
 impl InvoiceState {
     /// Whether this invoice holds an active unique-amount slot in `idx_active_amount_slot`.
     pub const fn holds_active_slot(self) -> bool {
-        matches!(self, Self::AwaitingPayment | Self::DetectedUnconfirmed | Self::Confirming)
+        matches!(
+            self,
+            Self::AwaitingPayment | Self::DetectedUnconfirmed | Self::Confirming
+        )
     }
 
     /// Whether the customer may safely switch coin/network before sending funds.
@@ -103,20 +106,32 @@ impl InvoiceState {
                     Self::Confirmed | Self::Overpaid | Self::Underpaid | Self::QuarantinedAmlHold,
                 )
                 | (Self::Confirmed | Self::Overpaid, Self::ReorgedHold)
-                | (Self::ReorgedHold, Self::Confirmed | Self::Overpaid | Self::Expired)
-                | (Self::QuarantinedAmlHold, Self::Confirmed | Self::Overpaid | Self::Underpaid)
+                | (
+                    Self::ReorgedHold,
+                    Self::Confirmed | Self::Overpaid | Self::Expired
+                )
+                | (
+                    Self::QuarantinedAmlHold,
+                    Self::Confirmed | Self::Overpaid | Self::Underpaid
+                )
         );
         if allowed {
             Ok(next)
         } else {
-            Err(TypesError::InvalidTransition { from: self, to: next })
+            Err(TypesError::InvalidTransition {
+                from: self,
+                to: next,
+            })
         }
     }
 
     /// Validates pre-payment rail switch count & state.
     pub fn check_rail_switch(self, current_switches: u8) -> Result<u8, TypesError> {
         if !self.allows_rail_switch() {
-            return Err(TypesError::InvalidTransition { from: self, to: Self::AwaitingPayment });
+            return Err(TypesError::InvalidTransition {
+                from: self,
+                to: Self::AwaitingPayment,
+            });
         }
         if current_switches >= MAX_RAIL_SWITCHES {
             return Err(TypesError::RailSwitchLimitExceeded(MAX_RAIL_SWITCHES));
@@ -188,22 +203,50 @@ mod tests {
 
     #[test]
     fn terminal_confirmed_cannot_regress_to_expired_or_awaiting() {
-        assert!(InvoiceState::Confirmed.transition_to(InvoiceState::Expired).is_err());
-        assert!(InvoiceState::Confirmed.transition_to(InvoiceState::AwaitingPayment).is_err());
-        assert!(InvoiceState::Confirmed.transition_to(InvoiceState::ReorgedHold).is_ok());
+        assert!(
+            InvoiceState::Confirmed
+                .transition_to(InvoiceState::Expired)
+                .is_err()
+        );
+        assert!(
+            InvoiceState::Confirmed
+                .transition_to(InvoiceState::AwaitingPayment)
+                .is_err()
+        );
+        assert!(
+            InvoiceState::Confirmed
+                .transition_to(InvoiceState::ReorgedHold)
+                .is_ok()
+        );
     }
 
     #[test]
     fn late_payment_recovery_from_expired_is_legal() {
-        let s = InvoiceState::Expired.transition_to(InvoiceState::LatePaymentDetected).unwrap();
-        assert_eq!(s.transition_to(InvoiceState::Confirmed).unwrap(), InvoiceState::Confirmed);
+        let s = InvoiceState::Expired
+            .transition_to(InvoiceState::LatePaymentDetected)
+            .unwrap();
+        assert_eq!(
+            s.transition_to(InvoiceState::Confirmed).unwrap(),
+            InvoiceState::Confirmed
+        );
     }
 
     #[test]
     fn rail_switch_enforces_state_and_cap() {
-        assert_eq!(InvoiceState::AwaitingPayment.check_rail_switch(0).unwrap(), 1);
-        assert!(InvoiceState::AwaitingPayment.check_rail_switch(MAX_RAIL_SWITCHES).is_err());
-        assert!(InvoiceState::DetectedUnconfirmed.check_rail_switch(0).is_err());
+        assert_eq!(
+            InvoiceState::AwaitingPayment.check_rail_switch(0).unwrap(),
+            1
+        );
+        assert!(
+            InvoiceState::AwaitingPayment
+                .check_rail_switch(MAX_RAIL_SWITCHES)
+                .is_err()
+        );
+        assert!(
+            InvoiceState::DetectedUnconfirmed
+                .check_rail_switch(0)
+                .is_err()
+        );
     }
 
     #[test]
@@ -213,9 +256,15 @@ mod tests {
             .unwrap();
         assert!(!q.is_settled());
         assert!(!q.holds_active_slot());
-        assert_eq!(q.to_accsell_outcome(1_000, 2_000), AccsellGatewayOutcome::Unresolved);
+        assert_eq!(
+            q.to_accsell_outcome(1_000, 2_000),
+            AccsellGatewayOutcome::Unresolved
+        );
         assert!(q.transition_to(InvoiceState::AwaitingPayment).is_err());
-        assert_eq!(q.transition_to(InvoiceState::Confirmed).unwrap(), InvoiceState::Confirmed);
+        assert_eq!(
+            q.transition_to(InvoiceState::Confirmed).unwrap(),
+            InvoiceState::Confirmed
+        );
         assert_eq!(
             serde_json::to_string(&AirlockStatus::QuarantinedBurned).unwrap(),
             "\"quarantined_burned\""

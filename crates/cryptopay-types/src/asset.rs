@@ -29,7 +29,10 @@ impl Chain {
     }
 
     pub const fn is_evm(self) -> bool {
-        matches!(self, Self::Bsc | Self::Arbitrum | Self::Base | Self::Polygon | Self::Ethereum)
+        matches!(
+            self,
+            Self::Bsc | Self::Arbitrum | Self::Base | Self::Polygon | Self::Ethereum
+        )
     }
 
     /// EVM chain ID (EIP-155) for EIP-681 payment URIs & RPC verification.
@@ -142,7 +145,11 @@ impl TokenContract {
     /// Last 6 characters of the official contract address for anti-phishing checkout UI display.
     pub fn tail_6(self) -> &'static str {
         let len = self.address.len();
-        if len <= 6 { self.address } else { &self.address[len - 6..] }
+        if len <= 6 {
+            self.address
+        } else {
+            &self.address[len - 6..]
+        }
     }
 }
 
@@ -172,97 +179,166 @@ pub struct RailSpec {
 pub const ALLOWED_RAILS: &[RailSpec] = &[
     // --- USDT (4 default low-fee networks + optional ETH L1) ---
     RailSpec {
-        rail: PaymentRail { chain: Chain::Tron, asset: Asset::Usdt },
+        rail: PaymentRail {
+            chain: Chain::Tron,
+            asset: Asset::Usdt,
+        },
         decimals: 6,
-        contract: Some(TokenContract { address: "TR7NHqjeKQxGTCi8q8ZY4pL8otSzgjLj6t", standard: "TRC-20" }),
+        contract: Some(TokenContract {
+            address: "TR7NHqjeKQxGTCi8q8ZY4pL8otSzgjLj6t",
+            standard: "TRC-20",
+        }),
         min_atomic_on_fresh_subwallet: 1_000_000,
         enabled_by_default: true,
         typical_eta_secs: 60,
     },
     RailSpec {
-        rail: PaymentRail { chain: Chain::Ton, asset: Asset::Usdt },
+        rail: PaymentRail {
+            chain: Chain::Ton,
+            asset: Asset::Usdt,
+        },
         decimals: 6,
-        contract: Some(TokenContract { address: "EQCxE6mUtQJKFnGfaROTKOt1lZbDiiX1kCixRv7Nw2Id_sDs", standard: "Jetton" }),
+        contract: Some(TokenContract {
+            address: "EQCxE6mUtQJKFnGfaROTKOt1lZbDiiX1kCixRv7Nw2Id_sDs",
+            standard: "Jetton",
+        }),
         min_atomic_on_fresh_subwallet: 1_000_000,
         enabled_by_default: true,
         typical_eta_secs: 6,
     },
     RailSpec {
-        rail: PaymentRail { chain: Chain::Bsc, asset: Asset::Usdt },
+        rail: PaymentRail {
+            chain: Chain::Bsc,
+            asset: Asset::Usdt,
+        },
         decimals: 18,
-        contract: Some(TokenContract { address: "0x55d398326f99059ff775485246999027b3197955", standard: "BEP-20" }),
+        contract: Some(TokenContract {
+            address: "0x55d398326f99059ff775485246999027b3197955",
+            standard: "BEP-20",
+        }),
         min_atomic_on_fresh_subwallet: 1_000_000_000_000_000_000,
         enabled_by_default: true,
         typical_eta_secs: 4,
     },
     RailSpec {
-        rail: PaymentRail { chain: Chain::Arbitrum, asset: Asset::Usdt },
+        rail: PaymentRail {
+            chain: Chain::Arbitrum,
+            asset: Asset::Usdt,
+        },
         decimals: 6,
-        contract: Some(TokenContract { address: "0xFd086bC7CD5C481DCC9C85ebE478A1C0b69FCbb9", standard: "ERC-20" }),
+        contract: Some(TokenContract {
+            address: "0xFd086bC7CD5C481DCC9C85ebE478A1C0b69FCbb9",
+            standard: "ERC-20",
+        }),
         min_atomic_on_fresh_subwallet: 1_000_000,
         enabled_by_default: true,
         typical_eta_secs: 3,
     },
     RailSpec {
-        rail: PaymentRail { chain: Chain::Polygon, asset: Asset::Usdt },
+        rail: PaymentRail {
+            chain: Chain::Polygon,
+            asset: Asset::Usdt,
+        },
         decimals: 6,
-        contract: Some(TokenContract { address: "0xc2132D05D31c914a87C6611C10748AEb04B58e8F", standard: "ERC-20" }),
+        contract: Some(TokenContract {
+            address: "0xc2132D05D31c914a87C6611C10748AEb04B58e8F",
+            standard: "ERC-20",
+        }),
         min_atomic_on_fresh_subwallet: 1_000_000,
         enabled_by_default: false,
         typical_eta_secs: 5,
     },
     RailSpec {
-        rail: PaymentRail { chain: Chain::Ethereum, asset: Asset::Usdt },
+        rail: PaymentRail {
+            chain: Chain::Ethereum,
+            asset: Asset::Usdt,
+        },
         decimals: 6,
-        contract: Some(TokenContract { address: "0xdAC17F958D2ee523a2206206994597C13D831ec7", standard: "ERC-20" }),
+        contract: Some(TokenContract {
+            address: "0xdAC17F958D2ee523a2206206994597C13D831ec7",
+            standard: "ERC-20",
+        }),
         min_atomic_on_fresh_subwallet: 10_000_000,
         enabled_by_default: false,
         typical_eta_secs: 150,
     },
     // --- USDC (3 default Native Circle L2/PoS networks + optional ETH L1 & BSC) ---
     RailSpec {
-        rail: PaymentRail { chain: Chain::Base, asset: Asset::Usdc },
+        rail: PaymentRail {
+            chain: Chain::Base,
+            asset: Asset::Usdc,
+        },
         decimals: 6,
-        contract: Some(TokenContract { address: "0x833589fCD6eDb6E08f4c7C32D4f71b54bdA02913", standard: "ERC-20" }),
+        contract: Some(TokenContract {
+            address: "0x833589fCD6eDb6E08f4c7C32D4f71b54bdA02913",
+            standard: "ERC-20",
+        }),
         min_atomic_on_fresh_subwallet: 1_000_000,
         enabled_by_default: true,
         typical_eta_secs: 4,
     },
     RailSpec {
-        rail: PaymentRail { chain: Chain::Arbitrum, asset: Asset::Usdc },
+        rail: PaymentRail {
+            chain: Chain::Arbitrum,
+            asset: Asset::Usdc,
+        },
         decimals: 6,
-        contract: Some(TokenContract { address: "0xaf88d065e77c8cC2239327C5EDb3A432268e5831", standard: "ERC-20" }),
+        contract: Some(TokenContract {
+            address: "0xaf88d065e77c8cC2239327C5EDb3A432268e5831",
+            standard: "ERC-20",
+        }),
         min_atomic_on_fresh_subwallet: 1_000_000,
         enabled_by_default: true,
         typical_eta_secs: 3,
     },
     RailSpec {
-        rail: PaymentRail { chain: Chain::Polygon, asset: Asset::Usdc },
+        rail: PaymentRail {
+            chain: Chain::Polygon,
+            asset: Asset::Usdc,
+        },
         decimals: 6,
-        contract: Some(TokenContract { address: "0x3c499c542cEF5E3811e1192ce70d8cC03d5c3359", standard: "ERC-20" }),
+        contract: Some(TokenContract {
+            address: "0x3c499c542cEF5E3811e1192ce70d8cC03d5c3359",
+            standard: "ERC-20",
+        }),
         min_atomic_on_fresh_subwallet: 1_000_000,
         enabled_by_default: true,
         typical_eta_secs: 5,
     },
     RailSpec {
-        rail: PaymentRail { chain: Chain::Ethereum, asset: Asset::Usdc },
+        rail: PaymentRail {
+            chain: Chain::Ethereum,
+            asset: Asset::Usdc,
+        },
         decimals: 6,
-        contract: Some(TokenContract { address: "0xA0b86991c6218b36c1d19D4a2e9Eb0cE3606eB48", standard: "ERC-20" }),
+        contract: Some(TokenContract {
+            address: "0xA0b86991c6218b36c1d19D4a2e9Eb0cE3606eB48",
+            standard: "ERC-20",
+        }),
         min_atomic_on_fresh_subwallet: 10_000_000,
         enabled_by_default: false,
         typical_eta_secs: 150,
     },
     RailSpec {
-        rail: PaymentRail { chain: Chain::Bsc, asset: Asset::Usdc },
+        rail: PaymentRail {
+            chain: Chain::Bsc,
+            asset: Asset::Usdc,
+        },
         decimals: 18,
-        contract: Some(TokenContract { address: "0x8ac76a51cc950d9822d68b83fe1ad97b32cd580d", standard: "BEP-20" }),
+        contract: Some(TokenContract {
+            address: "0x8ac76a51cc950d9822d68b83fe1ad97b32cd580d",
+            standard: "BEP-20",
+        }),
         min_atomic_on_fresh_subwallet: 1_000_000_000_000_000_000,
         enabled_by_default: false,
         typical_eta_secs: 4,
     },
     // --- Native Coins (TRX, TON, BNB, ETH) ---
     RailSpec {
-        rail: PaymentRail { chain: Chain::Tron, asset: Asset::Trx },
+        rail: PaymentRail {
+            chain: Chain::Tron,
+            asset: Asset::Trx,
+        },
         decimals: 6,
         contract: None,
         // Guard against 1 TRX unactivated account burn on fresh HD sub-wallets.
@@ -271,7 +347,10 @@ pub const ALLOWED_RAILS: &[RailSpec] = &[
         typical_eta_secs: 60,
     },
     RailSpec {
-        rail: PaymentRail { chain: Chain::Ton, asset: Asset::Ton },
+        rail: PaymentRail {
+            chain: Chain::Ton,
+            asset: Asset::Ton,
+        },
         decimals: 9,
         contract: None,
         min_atomic_on_fresh_subwallet: 500_000_000,
@@ -279,7 +358,10 @@ pub const ALLOWED_RAILS: &[RailSpec] = &[
         typical_eta_secs: 6,
     },
     RailSpec {
-        rail: PaymentRail { chain: Chain::Bsc, asset: Asset::Bnb },
+        rail: PaymentRail {
+            chain: Chain::Bsc,
+            asset: Asset::Bnb,
+        },
         decimals: 18,
         contract: None,
         min_atomic_on_fresh_subwallet: 2_000_000_000_000_000,
@@ -287,7 +369,10 @@ pub const ALLOWED_RAILS: &[RailSpec] = &[
         typical_eta_secs: 4,
     },
     RailSpec {
-        rail: PaymentRail { chain: Chain::Ethereum, asset: Asset::Eth },
+        rail: PaymentRail {
+            chain: Chain::Ethereum,
+            asset: Asset::Eth,
+        },
         decimals: 18,
         contract: None,
         min_atomic_on_fresh_subwallet: 1_000_000_000_000_000,
@@ -301,7 +386,10 @@ impl PaymentRail {
         ALLOWED_RAILS
             .iter()
             .find(|s| s.rail == self)
-            .ok_or(TypesError::UnsupportedRail { chain: self.chain, asset: self.asset })
+            .ok_or(TypesError::UnsupportedRail {
+                chain: self.chain,
+                asset: self.asset,
+            })
     }
 }
 
@@ -314,7 +402,9 @@ pub fn is_official_token_contract(candidate: &str) -> bool {
     let jetton_candidate = crate::TonAddress::parse(candidate).ok();
 
     for spec in ALLOWED_RAILS {
-        let Some(contract) = spec.contract else { continue };
+        let Some(contract) = spec.contract else {
+            continue;
+        };
         if spec.rail.chain.is_evm() {
             if let (Some(c), Ok(off)) = (evm_candidate, crate::EvmAddress::parse(contract.address))
                 && c == off
@@ -328,7 +418,8 @@ pub fn is_official_token_contract(candidate: &str) -> bool {
                 return true;
             }
         } else if spec.rail.chain == Chain::Ton
-            && let (Some(c), Ok(off)) = (jetton_candidate, crate::TonAddress::parse(contract.address))
+            && let (Some(c), Ok(off)) =
+                (jetton_candidate, crate::TonAddress::parse(contract.address))
             && c == off
         {
             return true;
@@ -357,23 +448,44 @@ mod tests {
     #[test]
     fn polygon_never_uses_unsupported_safe_tag() {
         for cents in [100_u64, 50_000, 1_000_000] {
-            assert_eq!(Chain::Polygon.finality_for_usd_cents(cents), FinalityPolicy::EvmFinalizedTag);
+            assert_eq!(
+                Chain::Polygon.finality_for_usd_cents(cents),
+                FinalityPolicy::EvmFinalizedTag
+            );
         }
     }
 
     #[test]
     fn trc20_usdc_is_explicitly_rejected() {
-        let rail = PaymentRail { chain: Chain::Tron, asset: Asset::Usdc };
+        let rail = PaymentRail {
+            chain: Chain::Tron,
+            asset: Asset::Usdc,
+        };
         assert!(rail.spec().is_err());
     }
 
     #[test]
     fn contract_tails_match_official_contracts() {
-        let trc20_usdt = PaymentRail { chain: Chain::Tron, asset: Asset::Usdt }.spec().unwrap();
+        let trc20_usdt = PaymentRail {
+            chain: Chain::Tron,
+            asset: Asset::Usdt,
+        }
+        .spec()
+        .unwrap();
         assert_eq!(trc20_usdt.contract.unwrap().tail_6(), "gjLj6t");
-        let jetton_usdt = PaymentRail { chain: Chain::Ton, asset: Asset::Usdt }.spec().unwrap();
+        let jetton_usdt = PaymentRail {
+            chain: Chain::Ton,
+            asset: Asset::Usdt,
+        }
+        .spec()
+        .unwrap();
         assert_eq!(jetton_usdt.contract.unwrap().tail_6(), "Id_sDs");
-        let bep20_usdt = PaymentRail { chain: Chain::Bsc, asset: Asset::Usdt }.spec().unwrap();
+        let bep20_usdt = PaymentRail {
+            chain: Chain::Bsc,
+            asset: Asset::Usdt,
+        }
+        .spec()
+        .unwrap();
         assert_eq!(bep20_usdt.contract.unwrap().tail_6(), "197955");
     }
 

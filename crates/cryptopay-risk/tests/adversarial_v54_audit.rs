@@ -99,16 +99,27 @@ fn vector_03_risk_engine_enforces_hard_veto_100_and_fails_safe_when_onchain_degr
 
     // Total on-chain RPC outage MUST NEVER yield Green/0 (fails safe to Yellow/40)!
     let degraded = evaluate_risk(
-        &OnChainRiskSignals { onchain_screening_degraded: true, ..Default::default() },
+        &OnChainRiskSignals {
+            onchain_screening_degraded: true,
+            ..Default::default()
+        },
         &BehavioralRiskSignals::default(),
     );
     assert_eq!(degraded.score, 40);
     assert_eq!(degraded.band, RiskBand::Yellow);
-    assert!(degraded.reasons.iter().any(|r| r == "onchain_screening_unavailable_fail_safe"));
+    assert!(
+        degraded
+            .reasons
+            .iter()
+            .any(|r| r == "onchain_screening_unavailable_fail_safe")
+    );
 
     // Degraded + triangle-scam mismatch + high-value first order escalates straight to Red (80)!
     let degraded_plus_triangle = evaluate_risk(
-        &OnChainRiskSignals { onchain_screening_degraded: true, ..Default::default() },
+        &OnChainRiskSignals {
+            onchain_screening_degraded: true,
+            ..Default::default()
+        },
         &BehavioralRiskSignals {
             creator_payer_ip_mismatch: true,
             first_order_high_value: true,
@@ -138,11 +149,17 @@ fn vector_04_sanitizer_blocks_host_suffix_bypass_userinfo_phishing_and_keeps_per
     assert!(validate_safe_return_url("https://pay.accsell.ir@evil.xyz/callback").is_err());
     assert!(validate_safe_return_url("http://pay.accsell.ir/callback").is_err());
     assert!(extract_ascii_domain("ftp://evil.xyz/file").is_err());
-    assert_eq!(validate_safe_return_url("https://Accsell.IR/orders/123").unwrap(), "accsell.ir");
+    assert_eq!(
+        validate_safe_return_url("https://Accsell.IR/orders/123").unwrap(),
+        "accsell.ir"
+    );
 
     // Persian ZWNJ (U+200C نیم‌فاصله) MUST PASS while newline/ZWSP/BiDi MUST FAIL!
     let persian_zwnj = "اشتراک ویژه اکسل — پرداخت ایمن می‌شود";
-    assert_eq!(sanitize_merchant_text(persian_zwnj, 140).unwrap(), persian_zwnj);
+    assert_eq!(
+        sanitize_merchant_text(persian_zwnj, 140).unwrap(),
+        persian_zwnj
+    );
     assert!(sanitize_merchant_text("Line1\nFakeWarning", 140).is_err());
     assert!(sanitize_merchant_text("ZeroWidth\u{200B}Space", 140).is_err());
     assert!(sanitize_merchant_text("Soft\u{00AD}Hyphen", 140).is_err());
@@ -191,12 +208,17 @@ async fn vector_06_evm_rogue_rpc_override_bsc_usdc_cross_check_and_outage_fail_s
     // 1. Rogue RPC #1 returns false (0x..00), honest RPC #2 returns true (0x..01) on Chainalysis + ETH USDC!
     let rogue_app = Router::new().route(
         "/",
-        post(|| async { Json(json!({ "jsonrpc": "2.0", "id": 1, "result": format!("0x{}00", "0".repeat(62)) })) }),
+        post(|| async {
+            Json(json!({ "jsonrpc": "2.0", "id": 1, "result": format!("0x{}00", "0".repeat(62)) }))
+        }),
     );
     let honest_app = Router::new().route(
         "/",
         post(|Json(req): Json<Value>| async move {
-            let to = req["params"][0]["to"].as_str().unwrap_or("").to_ascii_lowercase();
+            let to = req["params"][0]["to"]
+                .as_str()
+                .unwrap_or("")
+                .to_ascii_lowercase();
             // Flag Chainalysis Oracle AND Ethereum L1 Circle USDC (even though payment is BSC USDT!)
             let res = if to.contains("40c57923924b5c5c5455c48d93317139addac8fb")
                 || to.contains("a0b86991c6218b36c1d19d4a2e9eb0ce3606eb48")
@@ -211,11 +233,15 @@ async fn vector_06_evm_rogue_rpc_override_bsc_usdc_cross_check_and_outage_fail_s
 
     let l1 = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let a1 = l1.local_addr().unwrap();
-    tokio::spawn(async move { let _ = axum::serve(l1, rogue_app).await; });
+    tokio::spawn(async move {
+        let _ = axum::serve(l1, rogue_app).await;
+    });
 
     let l2 = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let a2 = l2.local_addr().unwrap();
-    tokio::spawn(async move { let _ = axum::serve(l2, honest_app).await; });
+    tokio::spawn(async move {
+        let _ = axum::serve(l2, honest_app).await;
+    });
 
     let mut pools = HashMap::new();
     pools.insert(
@@ -223,8 +249,14 @@ async fn vector_06_evm_rogue_rpc_override_bsc_usdc_cross_check_and_outage_fail_s
         ChainRpcPool {
             chain: Chain::Ethereum,
             providers: vec![
-                ProviderEndpoint { name: "eth_rogue".to_owned(), url: format!("http://{a1}") },
-                ProviderEndpoint { name: "eth_honest".to_owned(), url: format!("http://{a2}") },
+                ProviderEndpoint {
+                    name: "eth_rogue".to_owned(),
+                    url: format!("http://{a1}"),
+                },
+                ProviderEndpoint {
+                    name: "eth_honest".to_owned(),
+                    url: format!("http://{a2}"),
+                },
             ],
         },
     );
@@ -233,8 +265,14 @@ async fn vector_06_evm_rogue_rpc_override_bsc_usdc_cross_check_and_outage_fail_s
         ChainRpcPool {
             chain: Chain::Bsc,
             providers: vec![
-                ProviderEndpoint { name: "bsc_rogue".to_owned(), url: format!("http://{a1}") },
-                ProviderEndpoint { name: "bsc_honest".to_owned(), url: format!("http://{a2}") },
+                ProviderEndpoint {
+                    name: "bsc_rogue".to_owned(),
+                    url: format!("http://{a1}"),
+                },
+                ProviderEndpoint {
+                    name: "bsc_honest".to_owned(),
+                    url: format!("http://{a2}"),
+                },
             ],
         },
     );
@@ -248,8 +286,14 @@ async fn vector_06_evm_rogue_rpc_override_bsc_usdc_cross_check_and_outage_fail_s
         "0x71C7656EC7ab88b098defB751B7401B5f6d8976F",
     )
     .await;
-    assert!(bsc_res.is_sanctioned, "honest RPC #2 must override rogue RPC #1 returning false");
-    assert!(bsc_res.is_token_frozen, "BSC USDT must cross-check Ethereum L1 Circle USDC blacklist!");
+    assert!(
+        bsc_res.is_sanctioned,
+        "honest RPC #2 must override rogue RPC #1 returning false"
+    );
+    assert!(
+        bsc_res.is_token_frozen,
+        "BSC USDT must cross-check Ethereum L1 Circle USDC blacklist!"
+    );
     assert!(!bsc_res.all_critical_checks_failed());
 
     // 2. Total outage -> all_critical_checks_failed() MUST be true (never silently Green!)
@@ -293,7 +337,9 @@ async fn vector_07_ton_status_and_native_ton_checks_usdt_freeze() {
         );
     let lt = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let at = lt.local_addr().unwrap();
-    tokio::spawn(async move { let _ = axum::serve(lt, ton_mock).await; });
+    tokio::spawn(async move {
+        let _ = axum::serve(lt, ton_mock).await;
+    });
 
     let mut ton_pools = HashMap::new();
     ton_pools.insert(
@@ -301,8 +347,14 @@ async fn vector_07_ton_status_and_native_ton_checks_usdt_freeze() {
         ChainRpcPool {
             chain: Chain::Ton,
             providers: vec![
-                ProviderEndpoint { name: "tonapi_mock".to_owned(), url: format!("http://{at}") },
-                ProviderEndpoint { name: "toncenter_mock".to_owned(), url: format!("http://{at}") },
+                ProviderEndpoint {
+                    name: "tonapi_mock".to_owned(),
+                    url: format!("http://{at}"),
+                },
+                ProviderEndpoint {
+                    name: "toncenter_mock".to_owned(),
+                    url: format!("http://{at}"),
+                },
             ],
         },
     );
@@ -314,7 +366,10 @@ async fn vector_07_ton_status_and_native_ton_checks_usdt_freeze() {
         "EQCxE6mUtQJKFnGfaROTKOt1lZbDiiX1kCixRv7Nw2Id_sDs",
     )
     .await;
-    assert!(!ton_clean.is_token_frozen, "0x00 must NOT false-positive freeze");
+    assert!(
+        !ton_clean.is_token_frozen,
+        "0x00 must NOT false-positive freeze"
+    );
     let ton_frozen_native = screen_sender_onchain(
         &client,
         &ton_pools,
@@ -323,7 +378,10 @@ async fn vector_07_ton_status_and_native_ton_checks_usdt_freeze() {
         "EQCxE6mUtQJKFnGfaROTKOt1lZbDiiX1kCixRv7Nw2Id_sDs",
     )
     .await;
-    assert!(ton_frozen_native.is_token_frozen, "USDT-frozen TON sender must be caught even on native TON!");
+    assert!(
+        ton_frozen_native.is_token_frozen,
+        "USDT-frozen TON sender must be caught even on native TON!"
+    );
 }
 
 #[tokio::test]
@@ -332,7 +390,9 @@ async fn vector_08_goplus_soft_rate_limit_and_kyt_secret_hygiene() {
     let api_mock = Router::new()
         .route(
             "/api/v1/address_security/{addr}",
-            get(|| async { Json(json!({ "code": 4029, "message": "too many requests", "result": null })) }),
+            get(|| async {
+                Json(json!({ "code": 4029, "message": "too many requests", "result": null }))
+            }),
         )
         .route(
             "/kyt_str",
@@ -340,7 +400,9 @@ async fn vector_08_goplus_soft_rate_limit_and_kyt_secret_hygiene() {
         );
     let la = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let aa = la.local_addr().unwrap();
-    tokio::spawn(async move { let _ = axum::serve(la, api_mock).await; });
+    tokio::spawn(async move {
+        let _ = axum::serve(la, api_mock).await;
+    });
 
     let gp_soft = query_goplus_address_security(
         &client,
@@ -354,7 +416,8 @@ async fn vector_08_goplus_soft_rate_limit_and_kyt_secret_hygiene() {
 
     // Invalid address rejected BEFORE network call
     assert!(matches!(
-        query_goplus_address_security(&client, &format!("http://{aa}"), Chain::Ethereum, "../evil").await,
+        query_goplus_address_security(&client, &format!("http://{aa}"), Chain::Ethereum, "../evil")
+            .await,
         Err(RiskError::UnsafeInput(_))
     ));
 
@@ -365,7 +428,14 @@ async fn vector_08_goplus_soft_rate_limit_and_kyt_secret_hygiene() {
         api_key: Zeroizing::new("key\r\nX-Evil: 1".to_owned()),
     };
     assert!(matches!(
-        query_commercial_kyt_unchecked_url(&client, &bad_creds, Chain::Ethereum, "0x71C7656EC7ab88b098defB751B7401B5f6d8976F", None).await,
+        query_commercial_kyt_unchecked_url(
+            &client,
+            &bad_creds,
+            Chain::Ethereum,
+            "0x71C7656EC7ab88b098defB751B7401B5f6d8976F",
+            None
+        )
+        .await,
         Err(RiskError::UnsafeInput(_))
     ));
 

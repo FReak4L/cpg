@@ -21,7 +21,9 @@ pub fn canonicalize_ton_hash(input: &str) -> Result<String, ChainError> {
         .or_else(|_| URL_SAFE_NO_PAD.decode(s))
         .map_err(|_| ChainError::InvalidTxHash("TON hash must be 64-hex or 32-byte Base64"))?;
     if decoded.len() != 32 {
-        return Err(ChainError::InvalidTxHash("TON decoded hash must be exactly 32 bytes"));
+        return Err(ChainError::InvalidTxHash(
+            "TON decoded hash must be exactly 32 bytes",
+        ));
     }
     Ok(hex::encode(decoded))
 }
@@ -98,7 +100,14 @@ pub fn verify_ton_native_transfer(
     expected_recipient: TonAddress,
     invoice_created_unix: u64,
 ) -> Result<VerifiedTonTransfer, ChainError> {
-    check_ton_execution_guards(&ev.tx_hash, ev.lt, &ev.msg_hash, ev.utime, ev.state, invoice_created_unix)?;
+    check_ton_execution_guards(
+        &ev.tx_hash,
+        ev.lt,
+        &ev.msg_hash,
+        ev.utime,
+        ev.state,
+        invoice_created_unix,
+    )?;
     let to = TonAddress::parse(&ev.destination)?;
     if to != expected_recipient {
         return Err(ChainError::WrongRecipient);
@@ -108,8 +117,10 @@ pub fn verify_ton_native_transfer(
         return Err(ChainError::InvalidAbiData("TON native amount is zero"));
     }
 
-    let canonical_tx = canonicalize_ton_hash(&ev.tx_hash).unwrap_or_else(|_| ev.tx_hash.trim().to_owned());
-    let canonical_msg = canonicalize_ton_hash(&ev.msg_hash).unwrap_or_else(|_| ev.msg_hash.trim().to_owned());
+    let canonical_tx =
+        canonicalize_ton_hash(&ev.tx_hash).unwrap_or_else(|_| ev.tx_hash.trim().to_owned());
+    let canonical_msg =
+        canonicalize_ton_hash(&ev.msg_hash).unwrap_or_else(|_| ev.msg_hash.trim().to_owned());
     Ok(VerifiedTonTransfer {
         asset: Asset::Ton,
         tx_hash: canonical_tx,
@@ -120,7 +131,11 @@ pub fn verify_ton_native_transfer(
         to,
         jetton_master: None,
         amount: AtomicAmount(ev.amount_nanoton),
-        memo: ev.comment.as_deref().map(|s| s.trim().to_owned()).filter(|s| !s.is_empty()),
+        memo: ev
+            .comment
+            .as_deref()
+            .map(|s| s.trim().to_owned())
+            .filter(|s| !s.is_empty()),
     })
 }
 
@@ -133,16 +148,29 @@ pub fn verify_ton_jetton_transfer(
     expected_recipient: TonAddress,
     invoice_created_unix: u64,
 ) -> Result<VerifiedTonTransfer, ChainError> {
-    check_ton_execution_guards(&ev.tx_hash, ev.lt, &ev.msg_hash, ev.utime, ev.state, invoice_created_unix)?;
+    check_ton_execution_guards(
+        &ev.tx_hash,
+        ev.lt,
+        &ev.msg_hash,
+        ev.utime,
+        ev.state,
+        invoice_created_unix,
+    )?;
     if ev.opcode != JETTON_TRANSFER_NOTIFICATION_OPCODE {
         return Err(ChainError::InvalidAbiData(
             "TON Jetton transfer missing required 0x7362d09c transfer_notification opcode",
         ));
     }
-    let spec = PaymentRail { chain: Chain::Ton, asset: Asset::Usdt }.spec()?;
+    let spec = PaymentRail {
+        chain: Chain::Ton,
+        asset: Asset::Usdt,
+    }
+    .spec()?;
     let official_master = TonAddress::parse(
         spec.contract
-            .ok_or(ChainError::InvalidAbiData("missing TON USDT Jetton master spec"))?
+            .ok_or(ChainError::InvalidAbiData(
+                "missing TON USDT Jetton master spec",
+            ))?
             .address,
     )?;
     let actual_master = TonAddress::parse(&ev.jetton_master)?;
@@ -159,8 +187,10 @@ pub fn verify_ton_jetton_transfer(
         return Err(ChainError::InvalidAbiData("TON Jetton amount is zero"));
     }
 
-    let canonical_tx = canonicalize_ton_hash(&ev.tx_hash).unwrap_or_else(|_| ev.tx_hash.trim().to_owned());
-    let canonical_msg = canonicalize_ton_hash(&ev.msg_hash).unwrap_or_else(|_| ev.msg_hash.trim().to_owned());
+    let canonical_tx =
+        canonicalize_ton_hash(&ev.tx_hash).unwrap_or_else(|_| ev.tx_hash.trim().to_owned());
+    let canonical_msg =
+        canonicalize_ton_hash(&ev.msg_hash).unwrap_or_else(|_| ev.msg_hash.trim().to_owned());
     Ok(VerifiedTonTransfer {
         asset: Asset::Usdt,
         tx_hash: canonical_tx,
@@ -188,15 +218,22 @@ fn check_ton_execution_guards(
     invoice_created_unix: u64,
 ) -> Result<(), ChainError> {
     if tx_hash.trim().is_empty() || msg_hash.trim().is_empty() || lt <= 0 {
-        return Err(ChainError::InvalidAbiData("TON transfer missing tx_hash, msg_hash, or positive lt"));
+        return Err(ChainError::InvalidAbiData(
+            "TON transfer missing tx_hash, msg_hash, or positive lt",
+        ));
     }
     match state {
         TonExecutionState::ConfirmedFinalized => {}
         TonExecutionState::PendingUnfinalized => {
-            return Err(ChainError::FinalityNotReached { tx_block: 0, finalized_block: 0 });
+            return Err(ChainError::FinalityNotReached {
+                tx_block: 0,
+                finalized_block: 0,
+            });
         }
         TonExecutionState::Aborted | TonExecutionState::Bounced | TonExecutionState::Failed => {
-            return Err(ChainError::TxReverted(format!("TON execution failed: {state:?}")));
+            return Err(ChainError::TxReverted(format!(
+                "TON execution failed: {state:?}"
+            )));
         }
     }
     if utime < invoice_created_unix {
@@ -227,7 +264,11 @@ pub fn build_ton_jetton_deep_link(
     amount_micro_usdt: AtomicAmount,
     memo: Option<&str>,
 ) -> Result<String, ChainError> {
-    let spec = PaymentRail { chain: Chain::Ton, asset: Asset::Usdt }.spec()?;
+    let spec = PaymentRail {
+        chain: Chain::Ton,
+        asset: Asset::Usdt,
+    }
+    .spec()?;
     let master = spec
         .contract
         .ok_or(ChainError::InvalidAbiData("missing TON USDT Jetton master"))?
@@ -239,7 +280,10 @@ pub fn build_ton_jetton_deep_link(
     if let Some(m) = memo.map(str::trim).filter(|s| !s.is_empty()) {
         serializer.append_pair("text", m);
     }
-    Ok(format!("https://app.tonkeeper.com/transfer/{uq}?{}", serializer.finish()))
+    Ok(format!(
+        "https://app.tonkeeper.com/transfer/{uq}?{}",
+        serializer.finish()
+    ))
 }
 
 /// Live 2-of-2 Independent Operator Quorum verifier for **native TON** (`Asset::Ton`) transfers
@@ -282,6 +326,7 @@ pub async fn fetch_and_verify_ton_native_tx(
     .await
 }
 
+#[allow(clippy::too_many_lines)]
 async fn fetch_toncenter_native_event(
     client: &reqwest::Client,
     base: &str,
@@ -292,18 +337,27 @@ async fn fetch_toncenter_native_event(
         .get(&url)
         .send()
         .await
-        .map_err(|e| ChainError::RpcTransport { provider: "toncenter_v3".to_owned(), detail: e.to_string() })?;
+        .map_err(|e| ChainError::RpcTransport {
+            provider: "toncenter_v3".to_owned(),
+            detail: e.to_string(),
+        })?;
     if raw.status() == reqwest::StatusCode::TOO_MANY_REQUESTS {
         tokio::time::sleep(std::time::Duration::from_millis(1_150)).await;
         raw = client
             .get(&url)
             .send()
             .await
-            .map_err(|e| ChainError::RpcTransport { provider: "toncenter_v3".to_owned(), detail: e.to_string() })?;
+            .map_err(|e| ChainError::RpcTransport {
+                provider: "toncenter_v3".to_owned(),
+                detail: e.to_string(),
+            })?;
     }
     let raw = raw
         .error_for_status()
-        .map_err(|e| ChainError::RpcTransport { provider: "toncenter_v3".to_owned(), detail: e.to_string() })?;
+        .map_err(|e| ChainError::RpcTransport {
+            provider: "toncenter_v3".to_owned(),
+            detail: e.to_string(),
+        })?;
     let json = read_bounded_json(raw, "toncenter_v3", MAX_RPC_RESPONSE_BYTES).await?;
     let tx = json
         .get("transactions")
@@ -324,19 +378,29 @@ async fn fetch_toncenter_native_event(
         .get("now")
         .and_then(serde_json::Value::as_u64)
         .ok_or(ChainError::InvalidAbiData("Toncenter tx missing now"))?;
-    let emulated = tx.get("emulated").and_then(serde_json::Value::as_bool).unwrap_or(false);
+    let emulated = tx
+        .get("emulated")
+        .and_then(serde_json::Value::as_bool)
+        .unwrap_or(false);
     let finalized = !emulated
         && (tx.get("finality").and_then(serde_json::Value::as_str) == Some("finalized")
-            || tx.get("mc_block_seqno").and_then(serde_json::Value::as_u64).unwrap_or(0) > 0);
+            || tx
+                .get("mc_block_seqno")
+                .and_then(serde_json::Value::as_u64)
+                .unwrap_or(0)
+                > 0);
     let aborted = tx
         .pointer("/description/aborted")
         .and_then(serde_json::Value::as_bool)
         .unwrap_or(false);
 
-    let in_msg = tx
-        .get("in_msg")
-        .ok_or(ChainError::InvalidAbiData("Toncenter native tx missing in_msg"))?;
-    let bounced = in_msg.get("bounced").and_then(serde_json::Value::as_bool).unwrap_or(false);
+    let in_msg = tx.get("in_msg").ok_or(ChainError::InvalidAbiData(
+        "Toncenter native tx missing in_msg",
+    ))?;
+    let bounced = in_msg
+        .get("bounced")
+        .and_then(serde_json::Value::as_bool)
+        .unwrap_or(false);
     ensure_native_ton_zero_opcode(in_msg.get("opcode").and_then(serde_json::Value::as_str))?;
 
     let msg_hash_raw = in_msg
@@ -347,12 +411,16 @@ async fn fetch_toncenter_native_event(
     let source = in_msg
         .get("source")
         .and_then(serde_json::Value::as_str)
-        .ok_or(ChainError::InvalidAbiData("Toncenter in_msg missing source"))?
+        .ok_or(ChainError::InvalidAbiData(
+            "Toncenter in_msg missing source",
+        ))?
         .to_owned();
     let destination = in_msg
         .get("destination")
         .and_then(serde_json::Value::as_str)
-        .ok_or(ChainError::InvalidAbiData("Toncenter in_msg missing destination"))?
+        .ok_or(ChainError::InvalidAbiData(
+            "Toncenter in_msg missing destination",
+        ))?
         .to_owned();
     let amount_nanoton = parse_json_u128(in_msg.get("value"))
         .ok_or(ChainError::InvalidAbiData("Toncenter in_msg missing value"))?;
@@ -402,9 +470,15 @@ async fn fetch_tonapi_native_event(
         .get(&url)
         .send()
         .await
-        .map_err(|e| ChainError::RpcTransport { provider: "tonapi".to_owned(), detail: e.to_string() })?
+        .map_err(|e| ChainError::RpcTransport {
+            provider: "tonapi".to_owned(),
+            detail: e.to_string(),
+        })?
         .error_for_status()
-        .map_err(|e| ChainError::RpcTransport { provider: "tonapi".to_owned(), detail: e.to_string() })?;
+        .map_err(|e| ChainError::RpcTransport {
+            provider: "tonapi".to_owned(),
+            detail: e.to_string(),
+        })?;
     let tx = read_bounded_json(resp, "tonapi", MAX_RPC_RESPONSE_BYTES).await?;
 
     let raw_hash = tx
@@ -414,19 +488,31 @@ async fn fetch_tonapi_native_event(
     if canonicalize_ton_hash(raw_hash)? != tx_hex {
         return Err(ChainError::TxNotFound);
     }
-    let lt = parse_json_i64(tx.get("lt"))
-        .ok_or(ChainError::InvalidAbiData("TONAPI tx missing lt"))?;
+    let lt =
+        parse_json_i64(tx.get("lt")).ok_or(ChainError::InvalidAbiData("TONAPI tx missing lt"))?;
     let utime = tx
         .get("utime")
         .and_then(serde_json::Value::as_u64)
         .ok_or(ChainError::InvalidAbiData("TONAPI tx missing utime"))?;
-    let success = tx.get("success").and_then(serde_json::Value::as_bool).unwrap_or(false);
-    let aborted = tx.get("aborted").and_then(serde_json::Value::as_bool).unwrap_or(true);
-    let in_msg = tx
-        .get("in_msg")
-        .ok_or(ChainError::InvalidAbiData("TONAPI native tx missing in_msg"))?;
-    let bounced = tx.get("bounced").and_then(serde_json::Value::as_bool).unwrap_or(false)
-        || in_msg.get("bounced").and_then(serde_json::Value::as_bool).unwrap_or(false);
+    let success = tx
+        .get("success")
+        .and_then(serde_json::Value::as_bool)
+        .unwrap_or(false);
+    let aborted = tx
+        .get("aborted")
+        .and_then(serde_json::Value::as_bool)
+        .unwrap_or(true);
+    let in_msg = tx.get("in_msg").ok_or(ChainError::InvalidAbiData(
+        "TONAPI native tx missing in_msg",
+    ))?;
+    let bounced = tx
+        .get("bounced")
+        .and_then(serde_json::Value::as_bool)
+        .unwrap_or(false)
+        || in_msg
+            .get("bounced")
+            .and_then(serde_json::Value::as_bool)
+            .unwrap_or(false);
 
     ensure_native_ton_zero_opcode(in_msg.get("op_code").and_then(serde_json::Value::as_str))?;
 
@@ -445,7 +531,9 @@ async fn fetch_tonapi_native_event(
         .pointer("/destination/address")
         .or_else(|| in_msg.get("destination"))
         .and_then(serde_json::Value::as_str)
-        .ok_or(ChainError::InvalidAbiData("TONAPI in_msg missing destination"))?
+        .ok_or(ChainError::InvalidAbiData(
+            "TONAPI in_msg missing destination",
+        ))?
         .to_owned();
     let amount_nanoton = parse_json_u128(in_msg.get("value"))
         .ok_or(ChainError::InvalidAbiData("TONAPI in_msg missing value"))?;
@@ -485,7 +573,10 @@ fn ensure_native_ton_zero_opcode(raw: Option<&str>) -> Result<(), ChainError> {
     let Some(s) = raw.map(str::trim).filter(|v| !v.is_empty()) else {
         return Ok(());
     };
-    let body = s.strip_prefix("0x").or_else(|| s.strip_prefix("0X")).unwrap_or(s);
+    let body = s
+        .strip_prefix("0x")
+        .or_else(|| s.strip_prefix("0X"))
+        .unwrap_or(s);
     let op = u32::from_str_radix(body, 16)
         .map_err(|_| ChainError::InvalidAbiData("invalid TON in_msg opcode"))?;
     if op != 0 {
@@ -497,7 +588,10 @@ fn ensure_native_ton_zero_opcode(raw: Option<&str>) -> Result<(), ChainError> {
 }
 
 fn parse_json_i64(val: Option<&serde_json::Value>) -> Option<i64> {
-    val.and_then(|v| v.as_i64().or_else(|| v.as_str().and_then(|s| s.parse::<i64>().ok())))
+    val.and_then(|v| {
+        v.as_i64()
+            .or_else(|| v.as_str().and_then(|s| s.parse::<i64>().ok()))
+    })
 }
 
 fn parse_json_u128(val: Option<&serde_json::Value>) -> Option<u128> {
@@ -532,7 +626,11 @@ fn decode_simple_ton_comment_boc(b64: &str) -> Option<String> {
         return None;
     }
     let data_offset = 11;
-    let end = if has_crc { bytes.len().checked_sub(4)? } else { bytes.len() };
+    let end = if has_crc {
+        bytes.len().checked_sub(4)?
+    } else {
+        bytes.len()
+    };
     if data_offset + 2 >= end {
         return None;
     }
@@ -549,7 +647,11 @@ fn decode_simple_ton_comment_boc(b64: &str) -> Option<String> {
         return None;
     }
     let text = std::str::from_utf8(&payload[4..]).ok()?.trim();
-    if text.is_empty() { None } else { Some(text.to_owned()) }
+    if text.is_empty() {
+        None
+    } else {
+        Some(text.to_owned())
+    }
 }
 
 /// Live 2-of-2 Independent Operator Quorum verifier for **TON USDT Jetton** transfers
@@ -591,13 +693,18 @@ pub async fn fetch_and_verify_ton_jetton_tx(
     .await
 }
 
+#[allow(clippy::too_many_lines)]
 async fn fetch_toncenter_jetton_event(
     client: &reqwest::Client,
     base: &str,
     tx_hex: &str,
     recipient: TonAddress,
 ) -> Result<TonJettonTransferEvent, ChainError> {
-    let spec = PaymentRail { chain: Chain::Ton, asset: Asset::Usdt }.spec()?;
+    let spec = PaymentRail {
+        chain: Chain::Ton,
+        asset: Asset::Usdt,
+    }
+    .spec()?;
     let master = spec
         .contract
         .ok_or(ChainError::InvalidAbiData("missing TON USDT master"))?
@@ -610,7 +717,10 @@ async fn fetch_toncenter_jetton_event(
         .get(&url)
         .send()
         .await
-        .map_err(|e| ChainError::RpcTransport { provider: "toncenter_v3".to_owned(), detail: e.to_string() })?;
+        .map_err(|e| ChainError::RpcTransport {
+            provider: "toncenter_v3".to_owned(),
+            detail: e.to_string(),
+        })?;
     // Polite single backoff on Toncenter free-tier 1 req/s HTTP 429 burst limit
     if raw.status() == reqwest::StatusCode::TOO_MANY_REQUESTS {
         tokio::time::sleep(std::time::Duration::from_millis(1_150)).await;
@@ -618,11 +728,17 @@ async fn fetch_toncenter_jetton_event(
             .get(&url)
             .send()
             .await
-            .map_err(|e| ChainError::RpcTransport { provider: "toncenter_v3".to_owned(), detail: e.to_string() })?;
+            .map_err(|e| ChainError::RpcTransport {
+                provider: "toncenter_v3".to_owned(),
+                detail: e.to_string(),
+            })?;
     }
     let raw = raw
         .error_for_status()
-        .map_err(|e| ChainError::RpcTransport { provider: "toncenter_v3".to_owned(), detail: e.to_string() })?;
+        .map_err(|e| ChainError::RpcTransport {
+            provider: "toncenter_v3".to_owned(),
+            detail: e.to_string(),
+        })?;
     let json = read_bounded_json(raw, "toncenter_v3", MAX_RPC_RESPONSE_BYTES).await?;
     let list = json
         .get("jetton_transfers")
@@ -630,7 +746,10 @@ async fn fetch_toncenter_jetton_event(
         .ok_or(ChainError::TxNotFound)?;
 
     for item in list {
-        let Some(raw_hash) = item.get("transaction_hash").and_then(serde_json::Value::as_str) else {
+        let Some(raw_hash) = item
+            .get("transaction_hash")
+            .and_then(serde_json::Value::as_str)
+        else {
             continue;
         };
         if canonicalize_ton_hash(raw_hash).ok().as_deref() != Some(tx_hex) {
@@ -640,11 +759,15 @@ async fn fetch_toncenter_jetton_event(
             .get("transaction_lt")
             .and_then(serde_json::Value::as_str)
             .and_then(|s| s.parse().ok())
-            .ok_or(ChainError::InvalidAbiData("Toncenter missing transaction_lt"))?;
+            .ok_or(ChainError::InvalidAbiData(
+                "Toncenter missing transaction_lt",
+            ))?;
         let utime = item
             .get("transaction_now")
             .and_then(serde_json::Value::as_u64)
-            .ok_or(ChainError::InvalidAbiData("Toncenter missing transaction_now"))?;
+            .ok_or(ChainError::InvalidAbiData(
+                "Toncenter missing transaction_now",
+            ))?;
         let aborted = item
             .get("transaction_aborted")
             .and_then(serde_json::Value::as_bool)
@@ -667,7 +790,9 @@ async fn fetch_toncenter_jetton_event(
         let jetton_master = item
             .get("jetton_master")
             .and_then(serde_json::Value::as_str)
-            .ok_or(ChainError::InvalidAbiData("Toncenter missing jetton_master"))?
+            .ok_or(ChainError::InvalidAbiData(
+                "Toncenter missing jetton_master",
+            ))?
             .to_owned();
         let comment = item
             .pointer("/decoded_forward_payload/comment")
@@ -696,6 +821,7 @@ async fn fetch_toncenter_jetton_event(
     Err(ChainError::TxNotFound)
 }
 
+#[allow(clippy::too_many_lines)]
 async fn fetch_tonapi_jetton_event(
     client: &reqwest::Client,
     base: &str,
@@ -707,15 +833,27 @@ async fn fetch_tonapi_jetton_event(
     let (tx_res, ev_res) = tokio::join!(client.get(&tx_url).send(), client.get(&ev_url).send());
 
     let tx_http = tx_res
-        .map_err(|e| ChainError::RpcTransport { provider: "tonapi".to_owned(), detail: e.to_string() })?
+        .map_err(|e| ChainError::RpcTransport {
+            provider: "tonapi".to_owned(),
+            detail: e.to_string(),
+        })?
         .error_for_status()
-        .map_err(|e| ChainError::RpcTransport { provider: "tonapi".to_owned(), detail: e.to_string() })?;
+        .map_err(|e| ChainError::RpcTransport {
+            provider: "tonapi".to_owned(),
+            detail: e.to_string(),
+        })?;
     let tx_json = read_bounded_json(tx_http, "tonapi", MAX_RPC_RESPONSE_BYTES).await?;
 
     let ev_http = ev_res
-        .map_err(|e| ChainError::RpcTransport { provider: "tonapi".to_owned(), detail: e.to_string() })?
+        .map_err(|e| ChainError::RpcTransport {
+            provider: "tonapi".to_owned(),
+            detail: e.to_string(),
+        })?
         .error_for_status()
-        .map_err(|e| ChainError::RpcTransport { provider: "tonapi".to_owned(), detail: e.to_string() })?;
+        .map_err(|e| ChainError::RpcTransport {
+            provider: "tonapi".to_owned(),
+            detail: e.to_string(),
+        })?;
     let ev_json = read_bounded_json(ev_http, "tonapi", MAX_RPC_RESPONSE_BYTES).await?;
 
     let lt = tx_json
@@ -726,10 +864,22 @@ async fn fetch_tonapi_jetton_event(
         .get("utime")
         .and_then(serde_json::Value::as_u64)
         .ok_or(ChainError::InvalidAbiData("TONAPI tx missing utime"))?;
-    let success = tx_json.get("success").and_then(serde_json::Value::as_bool).unwrap_or(false);
-    let aborted = tx_json.get("aborted").and_then(serde_json::Value::as_bool).unwrap_or(true);
-    let bounced = tx_json.get("bounced").and_then(serde_json::Value::as_bool).unwrap_or(false)
-        || tx_json.pointer("/in_msg/bounced").and_then(serde_json::Value::as_bool).unwrap_or(false);
+    let success = tx_json
+        .get("success")
+        .and_then(serde_json::Value::as_bool)
+        .unwrap_or(false);
+    let aborted = tx_json
+        .get("aborted")
+        .and_then(serde_json::Value::as_bool)
+        .unwrap_or(true);
+    let bounced = tx_json
+        .get("bounced")
+        .and_then(serde_json::Value::as_bool)
+        .unwrap_or(false)
+        || tx_json
+            .pointer("/in_msg/bounced")
+            .and_then(serde_json::Value::as_bool)
+            .unwrap_or(false);
 
     let actions = ev_json
         .get("actions")
@@ -739,8 +889,13 @@ async fn fetch_tonapi_jetton_event(
         if act.get("type").and_then(serde_json::Value::as_str) != Some("JettonTransfer") {
             continue;
         }
-        let Some(jt) = act.get("JettonTransfer") else { continue };
-        let Some(rec_str) = jt.pointer("/recipient/address").and_then(serde_json::Value::as_str) else {
+        let Some(jt) = act.get("JettonTransfer") else {
+            continue;
+        };
+        let Some(rec_str) = jt
+            .pointer("/recipient/address")
+            .and_then(serde_json::Value::as_str)
+        else {
             continue;
         };
         if TonAddress::parse(rec_str).ok() != Some(expected_recipient) {
@@ -751,7 +906,9 @@ async fn fetch_tonapi_jetton_event(
             .get("amount")
             .and_then(serde_json::Value::as_str)
             .and_then(|s| s.parse().ok())
-            .ok_or(ChainError::InvalidAbiData("TONAPI JettonTransfer missing amount"))?;
+            .ok_or(ChainError::InvalidAbiData(
+                "TONAPI JettonTransfer missing amount",
+            ))?;
         let sender = jt
             .pointer("/sender/address")
             .and_then(serde_json::Value::as_str)
@@ -762,7 +919,10 @@ async fn fetch_tonapi_jetton_event(
             .and_then(serde_json::Value::as_str)
             .ok_or(ChainError::InvalidAbiData("TONAPI missing jetton address"))?
             .to_owned();
-        let comment = jt.get("comment").and_then(serde_json::Value::as_str).map(str::to_owned);
+        let comment = jt
+            .get("comment")
+            .and_then(serde_json::Value::as_str)
+            .map(str::to_owned);
 
         let state = if bounced {
             TonExecutionState::Bounced
@@ -803,7 +963,8 @@ mod tests {
         assert!(native.contains("amount=1500000000"));
         assert!(native.contains("text=INV-42"));
 
-        let jetton = build_ton_jetton_deep_link(addr, AtomicAmount(10_010_000), Some("INV-42")).unwrap();
+        let jetton =
+            build_ton_jetton_deep_link(addr, AtomicAmount(10_010_000), Some("INV-42")).unwrap();
         assert!(jetton.starts_with("https://app.tonkeeper.com/transfer/UQ"));
         assert!(jetton.contains("jetton=EQCxE6mUtQJKFnGfaROTKOt1lZbDiiX1kCixRv7Nw2Id_sDs"));
         assert!(jetton.contains("amount=10010000"));
