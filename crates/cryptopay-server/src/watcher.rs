@@ -149,9 +149,25 @@ pub async fn run_demand_poller_once(state: &AppState) -> Result<usize, ServerErr
             .await
             .ok()
             .flatten();
+        let ton_jetton_cursor_key = format!("{deposit_addr}#usdt");
+        let ton_jetton_cursor = if chain == Chain::Ton && active_assets.contains(&Asset::Usdt) {
+            repo::get_chain_scan_cursor(&state.pool, chain, &ton_jetton_cursor_key)
+                .await
+                .ok()
+                .flatten()
+        } else {
+            None
+        };
 
-        let (candidates, next_cursor) =
-            discover_address_candidates(state, chain, &deposit_addr, &active_assets, cursor.as_ref()).await;
+        let (candidates, next_cursor, next_ton_jetton_cursor) = discover_address_candidates(
+            state,
+            chain,
+            &deposit_addr,
+            &active_assets,
+            cursor.as_ref(),
+            ton_jetton_cursor.as_ref(),
+        )
+        .await;
 
         // Track whether every candidate either already settled, was permanently non-matching,
         // or verified & settled cleanly. Transient verification, finality, or settlement errors
@@ -168,7 +184,6 @@ pub async fn run_demand_poller_once(state: &AppState) -> Result<usize, ServerErr
 
         if !truncated
             && all_candidates_verified
-            && let Some(new_cur) = next_cursor
             && matches!(
                 repo::has_unseen_active_invoices_for_address(
                     &state.pool,
@@ -181,7 +196,12 @@ pub async fn run_demand_poller_once(state: &AppState) -> Result<usize, ServerErr
                 Ok(false)
             )
         {
-            let _ = repo::advance_chain_scan_cursor(&state.pool, chain, &deposit_addr, new_cur).await;
+            if let Some(new_cur) = next_cursor {
+                let _ = repo::advance_chain_scan_cursor(&state.pool, chain, &deposit_addr, new_cur).await;
+            }
+            if let Some(new_jcur) = next_ton_jetton_cursor {
+                let _ = repo::advance_chain_scan_cursor(&state.pool, chain, &ton_jetton_cursor_key, new_jcur).await;
+            }
         }
     }
     Ok(settled_count)
@@ -397,20 +417,17 @@ async fn discover_address_candidates(
     deposit_addr: &str,
     active_assets: &HashSet<Asset>,
     cursor: Option<&ChainScanCursor>,
-) -> (Vec<(Asset, String)>, Option<ChainScanCursor>) {
+    ton_jetton_cursor: Option<&ChainScanCursor>,
+) -> (Vec<(Asset, String)>, Option<ChainScanCursor>, Option<ChainScanCursor>) {
     if chain.is_evm() {
-        let stable_assets: Vec<Asset> = active_assets
-            .iter()
-            .copied()
-            .filter(|a| a.is_stablecoin())
-            .collect();
-        if stable_assets.is_empty() {
-            return (Vec::new(), None);
+        let evm_assets: Vec<Asset> = active_assets.iter().copied().collect();
+        if evm_assets.is_empty() {
+            return (Vec::new(), None, None);
         }
         let (cands, scanned_block) = discover_evm_erc20_tx_hashes(
             state,
             chain,
-            &stable_assets,
+            &evm_assets,
             deposit_addr,
             cursor.map(|c| c.last_block),
         )
@@ -420,7 +437,7 @@ async fn discover_address_candidates(
             last_ton_lt: cursor.map_or(0, |c| c.last_ton_lt),
             last_tron_ts_ms: cursor.map_or(0, |c| c.last_tron_ts_ms),
         });
-        return (cands, next_cur);
+        return (cands, next_cur, None);
     }
 
     if chain == Chain::Tron {
@@ -431,21 +448,28 @@ async fn discover_address_candidates(
             last_ton_lt: cursor.map_or(0, |c| c.last_ton_lt),
             last_tron_ts_ms: max_ts,
         });
-        return (cands, next_cur);
+        return (cands, next_cur, None);
     }
 
     if chain == Chain::Ton {
-        let prev_lt = cursor.map_or(0, |c| c.last_ton_lt);
-        let (cands, max_lt, all_ok) = discover_ton_tx_hashes(state, active_assets, deposit_addr, prev_lt).await;
-        let next_cur = (all_ok && max_lt > prev_lt).then(|| ChainScanCursor {
+        let prev_native_lt = cursor.map_or(0, |c| c.last_ton_lt);
+        let prev_jetton_lt = ton_jetton_cursor.map_or(prev_native_lt, |c| c.last_ton_lt);
+        let (cands, max_native_lt, native_ok, max_jetton_lt, jetton_ok) =
+            discover_ton_tx_hashes(state, active_assets, deposit_addr, prev_native_lt, prev_jetton_lt).await;
+        let next_native = (native_ok && max_native_lt > prev_native_lt).then(|| ChainScanCursor {
             last_block: cursor.map_or(0, |c| c.last_block),
-            last_ton_lt: max_lt,
+            last_ton_lt: max_native_lt,
             last_tron_ts_ms: cursor.map_or(0, |c| c.last_tron_ts_ms),
         });
-        return (cands, next_cur);
+        let next_jetton = (jetton_ok && max_jetton_lt > prev_jetton_lt).then(|| ChainScanCursor {
+            last_block: 0,
+            last_ton_lt: max_jetton_lt,
+            last_tron_ts_ms: 0,
+        });
+        return (cands, next_native, next_jetton);
     }
 
-    (Vec::new(), None)
+    (Vec::new(), None, None)
 }
 
 const fn evm_cold_start_lookback(chain: Chain) -> u64 {
@@ -503,12 +527,14 @@ async fn discover_evm_erc20_tx_hashes(
     };
 
     let cold_lookback = evm_cold_start_lookback(chain);
+    let has_native_asset = assets.iter().any(|a| !a.is_stablecoin());
+    let max_span = if has_native_asset { 16 } else { EVM_MAX_BLOCKS_PER_TICK };
     let start_block = match cursor_last_block {
-        // Never skip blocks if cursor lags behind head; bound end_block per tick instead.
-        Some(prev) if prev > 0 && prev <= head_num => prev.saturating_sub(EVM_CURSOR_OVERLAP_BLOCKS),
-        _ => head_num.saturating_sub(cold_lookback),
+        // Clamp to head_num when an RPC temporarily lags behind the persisted cursor so we never rewind 3,000 blocks.
+        Some(prev) if prev > 0 => prev.min(head_num).saturating_sub(EVM_CURSOR_OVERLAP_BLOCKS),
+        _ => head_num.saturating_sub(if has_native_asset { cold_lookback.min(16) } else { cold_lookback }),
     };
-    let end_block = head_num.min(start_block.saturating_add(EVM_MAX_BLOCKS_PER_TICK));
+    let end_block = head_num.min(start_block.saturating_add(max_span));
 
     // Prefer providers whose reported head covers `end_block` first, falling back to any other
     // provider in the pool for best-effort discovery (without counting under-head RPCs toward
@@ -528,7 +554,56 @@ async fn discover_evm_erc20_tx_hashes(
 
     for &asset in assets {
         let Ok(spec) = (PaymentRail { chain, asset }).spec() else { continue };
-        let Some(contract) = spec.contract else { continue };
+        let Some(contract) = spec.contract else {
+            // Bounded native ETH/BNB discovery via eth_getBlockByNumber(block, true) across [start_block..=end_block].
+            let mut blk = start_block;
+            while blk <= end_block {
+                let blk_req = json!({
+                    "jsonrpc": "2.0",
+                    "id": 3,
+                    "method": "eth_getBlockByNumber",
+                    "params": [format!("0x{blk:x}"), true]
+                });
+                let mut blk_ok = false;
+                for &idx in &ordered_indices {
+                    let ep = &pool.providers[idx];
+                    let Ok(b_resp) = state.http_client.post(&ep.url).json(&blk_req).send().await else { continue };
+                    let Ok(b_ok) = b_resp.error_for_status() else { continue };
+                    let Ok(b_val) = read_bounded_json(b_ok, &ep.name, MAX_RPC_RESPONSE_BYTES).await else { continue };
+                    if b_val.get("error").is_some() {
+                        continue;
+                    }
+                    if let Some(txs) = b_val.pointer("/result/transactions").and_then(serde_json::Value::as_array) {
+                        for tx in txs {
+                            let to_match = tx
+                                .get("to")
+                                .and_then(serde_json::Value::as_str)
+                                .and_then(|s| EvmAddress::parse(s).ok())
+                                .is_some_and(|to| to == recipient);
+                            let has_val = tx
+                                .get("value")
+                                .and_then(serde_json::Value::as_str)
+                                .and_then(|s| s.strip_prefix("0x"))
+                                .and_then(|h| u128::from_str_radix(h, 16).ok())
+                                .is_some_and(|v| v > 0);
+                            if to_match
+                                && has_val
+                                && let Some(txh) = tx.get("hash").and_then(serde_json::Value::as_str)
+                            {
+                                seen.insert((asset, txh.to_ascii_lowercase()));
+                            }
+                        }
+                        blk_ok = true;
+                        break;
+                    }
+                }
+                if !blk_ok {
+                    all_chunks_ok = false;
+                }
+                blk = blk.saturating_add(1);
+            }
+            continue;
+        };
 
         let mut chunk_from = start_block;
         while chunk_from <= end_block {
@@ -664,31 +739,38 @@ async fn discover_tron_tx_hashes(
     (seen.into_iter().collect(), max_ts, all_ok)
 }
 
+#[allow(clippy::too_many_lines)]
 async fn discover_ton_tx_hashes(
     state: &AppState,
     active_assets: &HashSet<Asset>,
     deposit_addr: &str,
-    prev_lt: i64,
-) -> (Vec<(Asset, String)>, i64, bool) {
-    let Some(pool) = state.rpc_pools.get(&Chain::Ton) else { return (Vec::new(), prev_lt, false) };
-    let Ok(recipient) = TonAddress::parse(deposit_addr) else { return (Vec::new(), prev_lt, false) };
+    prev_native_lt: i64,
+    prev_jetton_lt: i64,
+) -> (Vec<(Asset, String)>, i64, bool, i64, bool) {
+    let Some(pool) = state.rpc_pools.get(&Chain::Ton) else {
+        return (Vec::new(), prev_native_lt, false, prev_jetton_lt, false);
+    };
+    let Ok(recipient) = TonAddress::parse(deposit_addr) else {
+        return (Vec::new(), prev_native_lt, false, prev_jetton_lt, false);
+    };
     let Some(tc) = pool.providers.iter().find(|p| p.name.contains("toncenter")) else {
-        return (Vec::new(), prev_lt, false);
+        return (Vec::new(), prev_native_lt, false, prev_jetton_lt, false);
     };
     let uq = recipient.to_non_bounceable_uq();
     let base = tc.url.trim_end_matches('/');
-    let start_lt_q = if prev_lt > 0 {
-        format!("&start_lt={prev_lt}")
-    } else {
-        String::new()
-    };
 
     let mut seen: HashSet<(Asset, String)> = HashSet::new();
-    let mut max_lt = prev_lt;
-    let mut all_ok = true;
+    let mut max_native_lt = prev_native_lt;
+    let mut max_jetton_lt = prev_jetton_lt;
+    let mut native_ok = false;
+    let mut jetton_ok = false;
 
     if active_assets.contains(&Asset::Usdt) {
-        let mut usdt_ok = false;
+        let start_lt_q = if prev_jetton_lt > 0 {
+            format!("&start_lt={prev_jetton_lt}")
+        } else {
+            String::new()
+        };
         if let Ok(spec) = (PaymentRail { chain: Chain::Ton, asset: Asset::Usdt }).spec()
             && let Some(master) = spec.contract.map(|c| c.address)
         {
@@ -697,7 +779,12 @@ async fn discover_ton_tx_hashes(
                 let url = format!(
                     "{base}/jetton/transfers?owner_address={uq}&jetton_master={master}&direction=in&limit=50&offset={offset}{start_lt_q}"
                 );
-                let Ok(resp) = state.http_client.get(&url).send().await else { break };
+                let Ok(mut resp) = state.http_client.get(&url).send().await else { break };
+                if resp.status() == reqwest::StatusCode::TOO_MANY_REQUESTS {
+                    tokio::time::sleep(std::time::Duration::from_millis(1_150)).await;
+                    let Ok(retry) = state.http_client.get(&url).send().await else { break };
+                    resp = retry;
+                }
                 let Ok(ok) = resp.error_for_status() else { break };
                 let Ok(val) = read_bounded_json(ok, &tc.name, MAX_RPC_RESPONSE_BYTES).await else { break };
                 let Some(arr) = val.get("jetton_transfers").and_then(serde_json::Value::as_array) else { break };
@@ -706,7 +793,7 @@ async fn discover_ton_tx_hashes(
                         .get("transaction_lt")
                         .and_then(|v| v.as_i64().or_else(|| v.as_str().and_then(|s| s.parse().ok())))
                     {
-                        max_lt = max_lt.max(lt);
+                        max_jetton_lt = max_jetton_lt.max(lt);
                     }
                     if let Some(h) = item.get("transaction_hash").and_then(serde_json::Value::as_str)
                         && let Ok(ch) = canonicalize_ton_hash(h)
@@ -715,22 +802,28 @@ async fn discover_ton_tx_hashes(
                     }
                 }
                 if arr.len() < 50 {
-                    usdt_ok = true;
+                    jetton_ok = true;
                     break;
                 }
             }
         }
-        if !usdt_ok {
-            all_ok = false;
-        }
     }
 
     if active_assets.contains(&Asset::Ton) {
-        let mut ton_ok = false;
+        let start_lt_q = if prev_native_lt > 0 {
+            format!("&start_lt={prev_native_lt}")
+        } else {
+            String::new()
+        };
         for page in 0..4_usize {
             let offset = page * 50;
             let url = format!("{base}/transactions?account={uq}&limit=50&offset={offset}{start_lt_q}");
-            let Ok(resp) = state.http_client.get(&url).send().await else { break };
+            let Ok(mut resp) = state.http_client.get(&url).send().await else { break };
+            if resp.status() == reqwest::StatusCode::TOO_MANY_REQUESTS {
+                tokio::time::sleep(std::time::Duration::from_millis(1_150)).await;
+                let Ok(retry) = state.http_client.get(&url).send().await else { break };
+                resp = retry;
+            }
             let Ok(ok) = resp.error_for_status() else { break };
             let Ok(val) = read_bounded_json(ok, &tc.name, MAX_RPC_RESPONSE_BYTES).await else { break };
             let Some(arr) = val.get("transactions").and_then(serde_json::Value::as_array) else { break };
@@ -739,7 +832,7 @@ async fn discover_ton_tx_hashes(
                     .get("lt")
                     .and_then(|v| v.as_i64().or_else(|| v.as_str().and_then(|s| s.parse().ok())))
                 {
-                    max_lt = max_lt.max(lt);
+                    max_native_lt = max_native_lt.max(lt);
                 }
                 let has_incoming_value = item
                     .get("in_msg")
@@ -754,16 +847,13 @@ async fn discover_ton_tx_hashes(
                 }
             }
             if arr.len() < 50 {
-                ton_ok = true;
+                native_ok = true;
                 break;
             }
         }
-        if !ton_ok {
-            all_ok = false;
-        }
     }
 
-    (seen.into_iter().collect(), max_lt, all_ok)
+    (seen.into_iter().collect(), max_native_lt, native_ok, max_jetton_lt, jetton_ok)
 }
 
 pub(crate) fn matches_shared_pool_invoice(
@@ -773,15 +863,19 @@ pub(crate) fn matches_shared_pool_invoice(
     received_atomic: u128,
     ton_memo: Option<&str>,
 ) -> bool {
+    let Some(expected_atomic) = inv.expected_atomic.as_deref().and_then(|s| s.parse::<u128>().ok()) else {
+        return false;
+    };
     if chain == Chain::Ton
         && let Some(expected_memo) = inv.ton_memo.as_deref()
         && let Some(actual_memo) = ton_memo.map(str::trim).filter(|m| !m.is_empty())
     {
-        return actual_memo.eq_ignore_ascii_case(expected_memo);
+        // Reject dust griefing (e.g., 1 nanoton with stolen memo forcing invoice into underpaid):
+        // require at least 5% of expected_atomic (or 0.01 USDT / 0.01 TON minimum floor).
+        let asset_min_floor: u128 = if asset == Asset::Usdt { 10_000 } else { 10_000_000 };
+        let min_credit = (expected_atomic / 20).max(asset_min_floor).min(expected_atomic);
+        return actual_memo.eq_ignore_ascii_case(expected_memo) && received_atomic >= min_credit;
     }
-    let Some(expected_atomic) = inv.expected_atomic.as_deref().and_then(|s| s.parse::<u128>().ok()) else {
-        return false;
-    };
     let Ok(spec) = (PaymentRail { chain, asset }).spec() else { return false };
     let price = if asset.is_stablecoin() {
         1_000_000_u128
