@@ -10,9 +10,8 @@ use crate::ssrf::{MAX_RPC_RESPONSE_BYTES, read_bounded_json};
 
 /// Canonical `Keccak256("Transfer(address,address,uint256)")` topic0 hash.
 pub const ERC20_TRANSFER_TOPIC0: [u8; 32] = [
-    0xdd, 0xf2, 0x52, 0xad, 0x1b, 0xe2, 0xc8, 0x9b, 0x69, 0xc2, 0xb0, 0x68, 0xfc, 0x37, 0x8d,
-    0xaa, 0x95, 0x2b, 0xa7, 0xf1, 0x63, 0xc4, 0xa1, 0x16, 0x28, 0xf5, 0x5a, 0x4d, 0xf5, 0x23,
-    0xb3, 0xef,
+    0xdd, 0xf2, 0x52, 0xad, 0x1b, 0xe2, 0xc8, 0x9b, 0x69, 0xc2, 0xb0, 0x68, 0xfc, 0x37, 0x8d, 0xaa,
+    0x95, 0x2b, 0xa7, 0xf1, 0x63, 0xc4, 0xa1, 0x16, 0x28, 0xf5, 0x5a, 0x4d, 0xf5, 0x23, 0xb3, 0xef,
 ];
 
 /// Validates EVM transaction hash syntax (`0x` + 64 ASCII hex chars) **before** touching any RPC!
@@ -23,7 +22,9 @@ pub fn validate_evm_tx_hash(tx_hash: &str) -> Result<String, ChainError> {
         .or_else(|| trimmed.strip_prefix("0X"))
         .ok_or(ChainError::InvalidTxHash("EVM tx hash must start with 0x"))?;
     if hex_body.len() != 64 || !hex_body.bytes().all(|b| b.is_ascii_hexdigit()) {
-        return Err(ChainError::InvalidTxHash("EVM tx hash must be 64 hex chars"));
+        return Err(ChainError::InvalidTxHash(
+            "EVM tx hash must be 64 hex chars",
+        ));
     }
     Ok(format!("0x{}", hex_body.to_ascii_lowercase()))
 }
@@ -120,7 +121,9 @@ pub fn decode_erc20_transfer_log(log: &EvmLog) -> Result<DecodedErc20Transfer, C
         return Err(ChainError::LogRemoved);
     }
     if log.topics.len() != 3 {
-        return Err(ChainError::InvalidAbiData("ERC-20 Transfer must have exactly 3 topics"));
+        return Err(ChainError::InvalidAbiData(
+            "ERC-20 Transfer must have exactly 3 topics",
+        ));
     }
     let t0 = parse_hex_32(&log.topics[0])?;
     if t0 != ERC20_TRANSFER_TOPIC0 {
@@ -130,7 +133,9 @@ pub fn decode_erc20_transfer_log(log: &EvmLog) -> Result<DecodedErc20Transfer, C
     let to = parse_abi_address_topic(&log.topics[2])?;
     let data_bytes = parse_hex_32(&log.data)?;
     if data_bytes[..16].iter().any(|&b| b != 0) {
-        return Err(ChainError::InvalidAbiData("ERC-20 uint256 value exceeds u128 safe range"));
+        return Err(ChainError::InvalidAbiData(
+            "ERC-20 uint256 value exceeds u128 safe range",
+        ));
     }
     let mut amt_buf = [0_u8; 16];
     amt_buf.copy_from_slice(&data_bytes[16..32]);
@@ -140,7 +145,13 @@ pub fn decode_erc20_transfer_log(log: &EvmLog) -> Result<DecodedErc20Transfer, C
     let log_index = u32::try_from(log_index_u64)
         .map_err(|_| ChainError::InvalidAbiData("logIndex exceeds u32"))?;
 
-    Ok(DecodedErc20Transfer { contract, from, to, amount, log_index })
+    Ok(DecodedErc20Transfer {
+        contract,
+        from,
+        to,
+        amount,
+        log_index,
+    })
 }
 
 /// Cryptographically & protocol-strictly verifies an EVM receipt + tx against:
@@ -164,14 +175,18 @@ pub fn verify_evm_receipt(
         invoice_usd_cents,
     } = target;
     if !chain.is_evm() {
-        return Err(ChainError::InvalidAbiData("verify_evm_receipt called with non-EVM chain"));
+        return Err(ChainError::InvalidAbiData(
+            "verify_evm_receipt called with non-EVM chain",
+        ));
     }
     let rail_spec = PaymentRail { chain, asset }.spec()?;
     let tx_hash = validate_evm_tx_hash(&receipt.transaction_hash)?;
 
     let status = parse_hex_u64(&receipt.status)?;
     if status != 1 {
-        return Err(ChainError::TxReverted(format!("EVM receipt status={status}")));
+        return Err(ChainError::TxReverted(format!(
+            "EVM receipt status={status}"
+        )));
     }
     if head.tx_block_timestamp_unix < invoice_created_unix {
         return Err(ChainError::PreInvoiceTx);
@@ -266,9 +281,13 @@ fn verify_evm_native_transfer(
     block_hash: String,
     block_timestamp_unix: u64,
 ) -> Result<Vec<VerifiedEvmTransfer>, ChainError> {
-    let tx = tx_obj.ok_or(ChainError::InvalidAbiData("missing tx object for native EVM coin"))?;
+    let tx = tx_obj.ok_or(ChainError::InvalidAbiData(
+        "missing tx object for native EVM coin",
+    ))?;
     if validate_evm_tx_hash(&tx.hash)? != tx_hash {
-        return Err(ChainError::InvalidAbiData("EVM tx.hash does not match receipt.transactionHash"));
+        return Err(ChainError::InvalidAbiData(
+            "EVM tx.hash does not match receipt.transactionHash",
+        ));
     }
     let to_str = tx.to.as_deref().ok_or(ChainError::WrongRecipient)?;
     let to = EvmAddress::parse(to_str)?;
@@ -278,7 +297,9 @@ fn verify_evm_native_transfer(
     let from = EvmAddress::parse(&tx.from)?;
     let value_u128 = parse_hex_u128(&tx.value)?;
     if value_u128 == 0 {
-        return Err(ChainError::InvalidAbiData("native EVM transfer value is zero"));
+        return Err(ChainError::InvalidAbiData(
+            "native EVM transfer value is zero",
+        ));
     }
 
     Ok(vec![VerifiedEvmTransfer {
@@ -310,7 +331,10 @@ fn enforce_evm_finality(
                 finalized_block: 0,
             })?;
             if tx_block > fin {
-                return Err(ChainError::FinalityNotReached { tx_block, finalized_block: fin });
+                return Err(ChainError::FinalityNotReached {
+                    tx_block,
+                    finalized_block: fin,
+                });
             }
         }
         FinalityPolicy::EvmSafeTag => {
@@ -319,7 +343,10 @@ fn enforce_evm_finality(
                 finalized_block: 0,
             })?;
             if tx_block > safe {
-                return Err(ChainError::FinalityNotReached { tx_block, finalized_block: safe });
+                return Err(ChainError::FinalityNotReached {
+                    tx_block,
+                    finalized_block: safe,
+                });
             }
         }
         FinalityPolicy::EvmBlockConfirmations(req) | FinalityPolicy::EvmQuorumSoftBlocks(req) => {
@@ -348,9 +375,15 @@ pub async fn fetch_and_verify_evm_tx(
     tx_hash_input: &str,
 ) -> Result<QuorumResult<Vec<VerifiedEvmTransfer>>, ChainError> {
     let tx_hash = validate_evm_tx_hash(tx_hash_input)?;
-    let rail_spec = PaymentRail { chain: target.chain, asset: target.asset }.spec()?;
+    let rail_spec = PaymentRail {
+        chain: target.chain,
+        asset: target.asset,
+    }
+    .spec()?;
     let need_tx_obj = rail_spec.contract.is_none();
-    let finality = target.chain.finality_for_usd_cents(target.invoice_usd_cents);
+    let finality = target
+        .chain
+        .finality_for_usd_cents(target.invoice_usd_cents);
     let client_cloned = client.clone();
 
     run_quorum_2_of_n(providers, move |ep| {
@@ -375,7 +408,8 @@ pub async fn fetch_and_verify_evm_tx(
                 });
             }
 
-            let receipt_val = evm_rpc_call(&c, &ep, "eth_getTransactionReceipt", json!([h])).await?;
+            let receipt_val =
+                evm_rpc_call(&c, &ep, "eth_getTransactionReceipt", json!([h])).await?;
             if receipt_val.is_null() {
                 return Err(ChainError::TxNotFound);
             }
@@ -396,14 +430,22 @@ pub async fn fetch_and_verify_evm_tx(
             };
 
             // Pin timestamp lookup strictly by `receipt.block_hash` (eliminates TOCTOU reorg race!)
-            let tx_blk = evm_rpc_call(&c, &ep, "eth_getBlockByHash", json!([receipt.block_hash, false])).await?;
+            let tx_blk = evm_rpc_call(
+                &c,
+                &ep,
+                "eth_getBlockByHash",
+                json!([receipt.block_hash, false]),
+            )
+            .await?;
             if tx_blk.is_null() {
                 return Err(ChainError::LogRemoved);
             }
             let blk_num = tx_blk
                 .get("number")
                 .and_then(serde_json::Value::as_str)
-                .ok_or(ChainError::InvalidAbiData("missing block number on pinned block hash"))?;
+                .ok_or(ChainError::InvalidAbiData(
+                    "missing block number on pinned block hash",
+                ))?;
             if parse_hex_u64(blk_num)? != parse_hex_u64(&receipt.block_number)? {
                 return Err(ChainError::LogRemoved);
             }
@@ -421,7 +463,8 @@ pub async fn fetch_and_verify_evm_tx(
             )?;
 
             let safe_block = if matches!(finality, FinalityPolicy::EvmSafeTag) {
-                let blk = evm_rpc_call(&c, &ep, "eth_getBlockByNumber", json!(["safe", false])).await?;
+                let blk =
+                    evm_rpc_call(&c, &ep, "eth_getBlockByNumber", json!(["safe", false])).await?;
                 Some(parse_hex_u64(
                     blk.get("number")
                         .and_then(serde_json::Value::as_str)
@@ -432,7 +475,9 @@ pub async fn fetch_and_verify_evm_tx(
             };
 
             let finalized_block = if matches!(finality, FinalityPolicy::EvmFinalizedTag) {
-                let blk = evm_rpc_call(&c, &ep, "eth_getBlockByNumber", json!(["finalized", false])).await?;
+                let blk =
+                    evm_rpc_call(&c, &ep, "eth_getBlockByNumber", json!(["finalized", false]))
+                        .await?;
                 Some(parse_hex_u64(
                     blk.get("number")
                         .and_then(serde_json::Value::as_str)
@@ -466,13 +511,29 @@ pub async fn probe_wrong_evm_network_hint<S: std::hash::BuildHasher>(
     tx_hash_input: &str,
 ) -> Option<Chain> {
     let tx_hash = validate_evm_tx_hash(tx_hash_input).ok()?;
-    for chain in [Chain::Bsc, Chain::Arbitrum, Chain::Base, Chain::Polygon, Chain::Ethereum] {
+    for chain in [
+        Chain::Bsc,
+        Chain::Arbitrum,
+        Chain::Base,
+        Chain::Polygon,
+        Chain::Ethereum,
+    ] {
         if chain == expected_chain {
             continue;
         }
-        let Some(pool) = pools.get(&chain) else { continue };
-        let Some(first_ep) = pool.providers.first() else { continue };
-        if let Ok(val) = evm_rpc_call(client, first_ep, "eth_getTransactionReceipt", json!([tx_hash])).await
+        let Some(pool) = pools.get(&chain) else {
+            continue;
+        };
+        let Some(first_ep) = pool.providers.first() else {
+            continue;
+        };
+        if let Ok(val) = evm_rpc_call(
+            client,
+            first_ep,
+            "eth_getTransactionReceipt",
+            json!([tx_hash]),
+        )
+        .await
             && !val.is_null()
         {
             return Some(chain);
@@ -521,9 +582,15 @@ async fn evm_rpc_call(
         .json(&json!({"jsonrpc": "2.0", "id": 1, "method": method, "params": params}))
         .send()
         .await
-        .map_err(|e| ChainError::RpcTransport { provider: ep.name.clone(), detail: e.to_string() })?
+        .map_err(|e| ChainError::RpcTransport {
+            provider: ep.name.clone(),
+            detail: e.to_string(),
+        })?
         .error_for_status()
-        .map_err(|e| ChainError::RpcTransport { provider: ep.name.clone(), detail: e.to_string() })?;
+        .map_err(|e| ChainError::RpcTransport {
+            provider: ep.name.clone(),
+            detail: e.to_string(),
+        })?;
     let resp = read_bounded_json(raw_resp, &ep.name, MAX_RPC_RESPONSE_BYTES).await?;
     if let Some(err) = resp.get("error") {
         return Err(ChainError::RpcTransport {
@@ -533,7 +600,9 @@ async fn evm_rpc_call(
     }
     resp.get("result")
         .cloned()
-        .ok_or(ChainError::InvalidAbiData("JSON-RPC response missing result"))
+        .ok_or(ChainError::InvalidAbiData(
+            "JSON-RPC response missing result",
+        ))
 }
 
 fn parse_hex_32(input: &str) -> Result<[u8; 32], ChainError> {
@@ -543,7 +612,9 @@ fn parse_hex_32(input: &str) -> Result<[u8; 32], ChainError> {
         .or_else(|| input.trim().strip_prefix("0X"))
         .unwrap_or(input.trim());
     if body.len() != 64 {
-        return Err(ChainError::InvalidAbiData("expected 32-byte (64-hex) ABI word"));
+        return Err(ChainError::InvalidAbiData(
+            "expected 32-byte (64-hex) ABI word",
+        ));
     }
     let mut out = [0_u8; 32];
     hex::decode_to_slice(body, &mut out)
@@ -554,7 +625,9 @@ fn parse_hex_32(input: &str) -> Result<[u8; 32], ChainError> {
 fn parse_abi_address_topic(topic: &str) -> Result<EvmAddress, ChainError> {
     let raw = parse_hex_32(topic)?;
     if raw[..12].iter().any(|&b| b != 0) {
-        return Err(ChainError::InvalidAbiData("indexed address topic has non-zero upper 12 bytes"));
+        return Err(ChainError::InvalidAbiData(
+            "indexed address topic has non-zero upper 12 bytes",
+        ));
     }
     let mut addr = [0_u8; 20];
     addr.copy_from_slice(&raw[12..32]);
@@ -597,12 +670,24 @@ mod tests {
     #[test]
     fn eip681_uri_builder_formats_erc20_and_native() {
         let recipient = EvmAddress::parse("0x9858EfFD232B4033E47d90003D41EC34EcaEda94").unwrap();
-        let usdt_bsc = build_eip681_uri(Chain::Bsc, Asset::Usdt, recipient, AtomicAmount(10_010_000_000_000_000_000)).unwrap();
+        let usdt_bsc = build_eip681_uri(
+            Chain::Bsc,
+            Asset::Usdt,
+            recipient,
+            AtomicAmount(10_010_000_000_000_000_000),
+        )
+        .unwrap();
         assert_eq!(
             usdt_bsc,
             "ethereum:0x55d398326f99059ff775485246999027b3197955@56/transfer?address=0x9858EfFD232B4033E47d90003D41EC34EcaEda94&uint256=10010000000000000000"
         );
-        let native_eth = build_eip681_uri(Chain::Ethereum, Asset::Eth, recipient, AtomicAmount(500_000_000_000_000)).unwrap();
+        let native_eth = build_eip681_uri(
+            Chain::Ethereum,
+            Asset::Eth,
+            recipient,
+            AtomicAmount(500_000_000_000_000),
+        )
+        .unwrap();
         assert_eq!(
             native_eth,
             "ethereum:0x9858EfFD232B4033E47d90003D41EC34EcaEda94@1?value=500000000000000"
@@ -626,7 +711,12 @@ mod tests {
                 // Unrelated ERC-721 Transfer (same topic0, 4 topics, empty data!)
                 EvmLog {
                     address: "0xBC4CA0EdA7647A8aB7C2061c2E118A18a936f13D".to_owned(),
-                    topics: vec![topic0.clone(), topic_from.clone(), topic_to.clone(), token_id],
+                    topics: vec![
+                        topic0.clone(),
+                        topic_from.clone(),
+                        topic_to.clone(),
+                        token_id,
+                    ],
                     data: "0x".to_owned(),
                     log_index: "0x0".to_owned(),
                     removed: false,

@@ -96,9 +96,13 @@ async fn screen_evm_sender<S: BuildHasher>(
     let oracle_fut = async {
         for cand in oracle_candidates {
             if let Some(pool) = pools.get(&cand)
-                && let Some(hit) =
-                    evm_call_bool_fail_safe(client, &pool.providers, CHAINALYSIS_SANCTIONS_ORACLE, &oracle_data)
-                        .await
+                && let Some(hit) = evm_call_bool_fail_safe(
+                    client,
+                    &pool.providers,
+                    CHAINALYSIS_SANCTIONS_ORACLE,
+                    &oracle_data,
+                )
+                .await
             {
                 return Some((cand, hit));
             }
@@ -123,7 +127,12 @@ async fn screen_evm_sender<S: BuildHasher>(
         if matches!(chain, Chain::Ethereum | Chain::Bsc) {
             return None;
         }
-        let usdc_spec = (PaymentRail { chain, asset: Asset::Usdc }).spec().ok()?;
+        let usdc_spec = (PaymentRail {
+            chain,
+            asset: Asset::Usdc,
+        })
+        .spec()
+        .ok()?;
         let contract = usdc_spec.contract?;
         let pool = pools.get(&chain)?;
         evm_call_bool_fail_safe(client, &pool.providers, contract.address, &circle_calldata).await
@@ -135,11 +144,17 @@ async fn screen_evm_sender<S: BuildHasher>(
         evm_tx_count_failover(client, &pool.providers, &eip55).await
     };
 
-    let (oracle_res, tether_l1_res, circle_l1_res, native_circle_res, nonce_res) =
-        tokio::join!(oracle_fut, tether_l1_fut, circle_l1_fut, native_circle_fut, nonce_fut);
+    let (oracle_res, tether_l1_res, circle_l1_res, native_circle_res, nonce_res) = tokio::join!(
+        oracle_fut,
+        tether_l1_fut,
+        circle_l1_fut,
+        native_circle_fut,
+        nonce_fut
+    );
 
     if let Some((used_chain, hit)) = oracle_res {
-        out.checked_sources.push(format!("chainalysis_oracle:{}", used_chain.as_str()));
+        out.checked_sources
+            .push(format!("chainalysis_oracle:{}", used_chain.as_str()));
         if hit {
             out.is_sanctioned = true;
         }
@@ -157,7 +172,8 @@ async fn screen_evm_sender<S: BuildHasher>(
         }
     }
     if let Some(hit) = native_circle_res {
-        out.checked_sources.push(format!("{}_usdc_blacklist", chain.as_str()));
+        out.checked_sources
+            .push(format!("{}_usdc_blacklist", chain.as_str()));
         if hit {
             out.is_token_frozen = true;
         }
@@ -198,7 +214,8 @@ async fn screen_tron_sender<S: BuildHasher>(
         for (ep, res) in [(&pool.providers[0], r1), (&pool.providers[1], r2)] {
             if let Some(is_bl) = res {
                 any_ok = true;
-                out.checked_sources.push(format!("tron_usdt_blacklist:{}", ep.name));
+                out.checked_sources
+                    .push(format!("tron_usdt_blacklist:{}", ep.name));
                 if is_bl {
                     any_true = true;
                 }
@@ -208,7 +225,8 @@ async fn screen_tron_sender<S: BuildHasher>(
             for ep in &pool.providers[2..] {
                 if let Some(is_bl) = tron_blacklist_once(client, ep, &payload).await {
                     any_ok = true;
-                    out.checked_sources.push(format!("tron_usdt_blacklist:{}", ep.name));
+                    out.checked_sources
+                        .push(format!("tron_usdt_blacklist:{}", ep.name));
                     if is_bl {
                         any_true = true;
                     }
@@ -220,7 +238,8 @@ async fn screen_tron_sender<S: BuildHasher>(
         && let Some(is_bl) = tron_blacklist_once(client, ep, &payload).await
     {
         any_ok = true;
-        out.checked_sources.push(format!("tron_usdt_blacklist:{}", ep.name));
+        out.checked_sources
+            .push(format!("tron_usdt_blacklist:{}", ep.name));
         if is_bl {
             any_true = true;
         }
@@ -236,10 +255,15 @@ async fn tron_blacklist_once(
     ep: &ProviderEndpoint,
     payload: &serde_json::Value,
 ) -> Option<bool> {
-    let url = format!("{}/wallet/triggerconstantcontract", ep.url.trim_end_matches('/'));
+    let url = format!(
+        "{}/wallet/triggerconstantcontract",
+        ep.url.trim_end_matches('/')
+    );
     let resp = client.post(&url).json(payload).send().await.ok()?;
     let resp_ok = resp.error_for_status().ok()?;
-    let val = read_bounded_json(resp_ok, &ep.name, MAX_RPC_RESPONSE_BYTES).await.ok()?;
+    let val = read_bounded_json(resp_ok, &ep.name, MAX_RPC_RESPONSE_BYTES)
+        .await
+        .ok()?;
     let hex_word = val
         .get("constant_result")
         .and_then(serde_json::Value::as_array)
@@ -266,9 +290,15 @@ async fn screen_ton_sender<S: BuildHasher>(
     let tonapi_fut = async {
         for ta in pool.providers.iter().filter(|p| p.name.contains("tonapi")) {
             let url = format!("{}/accounts/{uq}", ta.url.trim_end_matches('/'));
-            let Ok(resp) = client.get(&url).send().await else { continue };
-            let Ok(resp_ok) = resp.error_for_status() else { continue };
-            let Ok(val) = read_bounded_json(resp_ok, &ta.name, MAX_RPC_RESPONSE_BYTES).await else { continue };
+            let Ok(resp) = client.get(&url).send().await else {
+                continue;
+            };
+            let Ok(resp_ok) = resp.error_for_status() else {
+                continue;
+            };
+            let Ok(val) = read_bounded_json(resp_ok, &ta.name, MAX_RPC_RESPONSE_BYTES).await else {
+                continue;
+            };
             let is_scam = val.get("is_scam").and_then(serde_json::Value::as_bool) == Some(true);
             return Some(is_scam);
         }
@@ -277,12 +307,24 @@ async fn screen_ton_sender<S: BuildHasher>(
 
     // 2. Toncenter v3 TON USDT JettonWallet `get_status` (checked for BOTH USDT & native TON senders!)
     let toncenter_fut = async {
-        for tc in pool.providers.iter().filter(|p| p.name.contains("toncenter")) {
+        for tc in pool
+            .providers
+            .iter()
+            .filter(|p| p.name.contains("toncenter"))
+        {
             let base = tc.url.trim_end_matches('/');
-            let jw_url = format!("{base}/jetton/wallets?owner_address={uq}&jetton_address={TON_USDT_MASTER}&limit=1");
-            let Ok(resp) = client.get(&jw_url).send().await else { continue };
-            let Ok(resp_ok) = resp.error_for_status() else { continue };
-            let Ok(val) = read_bounded_json(resp_ok, &tc.name, MAX_RPC_RESPONSE_BYTES).await else { continue };
+            let jw_url = format!(
+                "{base}/jetton/wallets?owner_address={uq}&jetton_address={TON_USDT_MASTER}&limit=1"
+            );
+            let Ok(resp) = client.get(&jw_url).send().await else {
+                continue;
+            };
+            let Ok(resp_ok) = resp.error_for_status() else {
+                continue;
+            };
+            let Ok(val) = read_bounded_json(resp_ok, &tc.name, MAX_RPC_RESPONSE_BYTES).await else {
+                continue;
+            };
             let Some(jw_addr) = val
                 .get("jetton_wallets")
                 .and_then(serde_json::Value::as_array)
@@ -295,9 +337,16 @@ async fn screen_ton_sender<S: BuildHasher>(
             };
             let run_url = format!("{base}/runGetMethod");
             let body = json!({ "address": jw_addr, "method": "get_status", "stack": [] });
-            let Ok(st_resp) = client.post(&run_url).json(&body).send().await else { continue };
-            let Ok(st_ok) = st_resp.error_for_status() else { continue };
-            let Ok(st_val) = read_bounded_json(st_ok, &tc.name, MAX_RPC_RESPONSE_BYTES).await else { continue };
+            let Ok(st_resp) = client.post(&run_url).json(&body).send().await else {
+                continue;
+            };
+            let Ok(st_ok) = st_resp.error_for_status() else {
+                continue;
+            };
+            let Ok(st_val) = read_bounded_json(st_ok, &tc.name, MAX_RPC_RESPONSE_BYTES).await
+            else {
+                continue;
+            };
             if st_val.get("exit_code").and_then(serde_json::Value::as_i64) != Some(0) {
                 continue;
             }
@@ -317,13 +366,15 @@ async fn screen_ton_sender<S: BuildHasher>(
 
     let (tonapi_res, toncenter_res) = tokio::join!(tonapi_fut, toncenter_fut);
     if let Some(is_scam) = tonapi_res {
-        out.checked_sources.push("tonapi_account_reputation".to_owned());
+        out.checked_sources
+            .push("tonapi_account_reputation".to_owned());
         if is_scam {
             out.is_ton_scam = true;
         }
     }
     if let Some(is_frozen) = toncenter_res {
-        out.checked_sources.push("ton_usdt_jetton_get_status".to_owned());
+        out.checked_sources
+            .push("ton_usdt_jetton_get_status".to_owned());
         if is_frozen {
             out.is_token_frozen = true;
         }
@@ -378,7 +429,9 @@ async fn evm_call_bool_once(
 ) -> Option<bool> {
     let resp = client.post(&ep.url).json(payload).send().await.ok()?;
     let resp_ok = resp.error_for_status().ok()?;
-    let val = read_bounded_json(resp_ok, &ep.name, MAX_RPC_RESPONSE_BYTES).await.ok()?;
+    let val = read_bounded_json(resp_ok, &ep.name, MAX_RPC_RESPONSE_BYTES)
+        .await
+        .ok()?;
     let hex_res = val.get("result").and_then(serde_json::Value::as_str)?;
     decode_abi_bool(hex_res)
 }
@@ -386,7 +439,10 @@ async fn evm_call_bool_once(
 /// Parses a `Toncenter v3` `runGetMethod` numeric stack value (`"0x0"`, `"0x00"`, `"0"`, `"0x3"`, `"3"`).
 pub fn parse_ton_stack_num(raw: &str) -> Option<u64> {
     let trimmed = raw.trim();
-    if let Some(hex_body) = trimmed.strip_prefix("0x").or_else(|| trimmed.strip_prefix("0X")) {
+    if let Some(hex_body) = trimmed
+        .strip_prefix("0x")
+        .or_else(|| trimmed.strip_prefix("0X"))
+    {
         u64::from_str_radix(hex_body, 16).ok()
     } else {
         trimmed.parse::<u64>().ok()
@@ -405,11 +461,19 @@ async fn evm_tx_count_failover(
         "params": [eip55_addr, "latest"]
     });
     for ep in providers {
-        let Ok(resp) = client.post(&ep.url).json(&payload).send().await else { continue };
-        let Ok(resp_ok) = resp.error_for_status() else { continue };
-        let Ok(val) = read_bounded_json(resp_ok, &ep.name, MAX_RPC_RESPONSE_BYTES).await else { continue };
+        let Ok(resp) = client.post(&ep.url).json(&payload).send().await else {
+            continue;
+        };
+        let Ok(resp_ok) = resp.error_for_status() else {
+            continue;
+        };
+        let Ok(val) = read_bounded_json(resp_ok, &ep.name, MAX_RPC_RESPONSE_BYTES).await else {
+            continue;
+        };
         if let Some(hex_str) = val.get("result").and_then(serde_json::Value::as_str)
-            && let Some(body) = hex_str.strip_prefix("0x").or_else(|| hex_str.strip_prefix("0X"))
+            && let Some(body) = hex_str
+                .strip_prefix("0x")
+                .or_else(|| hex_str.strip_prefix("0X"))
             && let Ok(n) = u64::from_str_radix(body, 16)
         {
             return Some(n);
@@ -446,8 +510,14 @@ mod tests {
     #[test]
     fn abi_bool_decoder_rejects_empty_undeployed_base_result() {
         assert_eq!(decode_abi_bool("0x"), None);
-        assert_eq!(decode_abi_bool(&format!("0x{}00", "0".repeat(62))), Some(false));
-        assert_eq!(decode_abi_bool(&format!("0x{}01", "0".repeat(62))), Some(true));
+        assert_eq!(
+            decode_abi_bool(&format!("0x{}00", "0".repeat(62))),
+            Some(false)
+        );
+        assert_eq!(
+            decode_abi_bool(&format!("0x{}01", "0".repeat(62))),
+            Some(true)
+        );
         assert_eq!(decode_abi_bool(&format!("0x{}02", "0".repeat(62))), None);
     }
 }

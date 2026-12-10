@@ -75,7 +75,10 @@ pub fn allocate_unique_slot(
             .checked_mul(step)
             .and_then(|v| v.checked_add(1))
             .ok_or(TypesError::ArithmeticOverflow)?;
-        let candidate = base.raw().checked_add(offset).ok_or(TypesError::ArithmeticOverflow)?;
+        let candidate = base
+            .raw()
+            .checked_add(offset)
+            .ok_or(TypesError::ArithmeticOverflow)?;
         if candidate > MAX_USD_CENTS {
             return Err(TypesError::AmountOutOfRange);
         }
@@ -95,7 +98,9 @@ pub fn micro_step_atomic(decimals: u8, display_decimals: u8) -> Result<u128, Typ
         return Err(TypesError::ArithmeticOverflow);
     }
     let shift = u32::from(decimals - display_decimals);
-    10_u128.checked_pow(shift).ok_or(TypesError::ArithmeticOverflow)
+    10_u128
+        .checked_pow(shift)
+        .ok_or(TypesError::ArithmeticOverflow)
 }
 
 /// Allocates a collision-free sub-cent micro-amount (`0.0001` step for 4-decimal stablecoins/TRX/TON,
@@ -117,7 +122,9 @@ pub fn allocate_unique_micro_slot_with_bands(
 
     for k in 1_u128..=u128::from(MAX_MICRO_SLOTS_PER_ADDRESS) {
         let delta = k.checked_mul(step).ok_or(TypesError::ArithmeticOverflow)?;
-        let candidate = quantized_base.checked_add(delta).ok_or(TypesError::ArithmeticOverflow)?;
+        let candidate = quantized_base
+            .checked_add(delta)
+            .ok_or(TypesError::ArithmeticOverflow)?;
         let collides = active_bands.iter().any(|&(existing, existing_tol)| {
             existing.abs_diff(candidate) <= existing_tol.saturating_add(my_tol)
         });
@@ -154,11 +161,17 @@ pub fn allocate_unique_micro_slot(
 pub enum PaymentMatch {
     Exact,
     /// Within `±tolerance_cents` (`±$0.02`); `diff_cents` is positive for slight overpay, negative for slight underpay.
-    WithinTolerance { diff_cents: i64 },
+    WithinTolerance {
+        diff_cents: i64,
+    },
     /// Strictly below `expected - tolerance`; triggers Delta Top-Up Recovery UI.
-    Underpaid { shortfall_cents: u64 },
+    Underpaid {
+        shortfall_cents: u64,
+    },
     /// Strictly above `expected + tolerance`; settles invoice & records `OVERPAID_CREDIT_DUE` ledger entry.
-    Overpaid { excess_cents: u64 },
+    Overpaid {
+        excess_cents: u64,
+    },
 }
 
 pub fn evaluate_usd_payment(
@@ -180,9 +193,13 @@ pub fn evaluate_usd_payment(
         return PaymentMatch::WithinTolerance { diff_cents: signed };
     }
     if received_cents < exp {
-        PaymentMatch::Underpaid { shortfall_cents: exp - received_cents }
+        PaymentMatch::Underpaid {
+            shortfall_cents: exp - received_cents,
+        }
     } else {
-        PaymentMatch::Overpaid { excess_cents: received_cents - exp }
+        PaymentMatch::Overpaid {
+            excess_cents: received_cents - exp,
+        }
     }
 }
 
@@ -203,7 +220,9 @@ pub fn usd_cents_to_atomic(
     // atomic = ceil((usd_cents * 10_000 * 10^decimals) / price_usd_micros).
     // Split 10^decimals to avoid u128 overflow for 18 decimals when usd_cents is large:
     // Notice 10_000 * 10^18 = 10^22, and MAX_USD_CENTS = 10^8 => max numerator = 10^30 < u128::MAX (~3.4e38)!
-    let scale = 10_u128.checked_pow(u32::from(decimals)).ok_or(TypesError::ArithmeticOverflow)?;
+    let scale = 10_u128
+        .checked_pow(u32::from(decimals))
+        .ok_or(TypesError::ArithmeticOverflow)?;
     let numerator = u128::from(usd_cents.raw())
         .checked_mul(10_000)
         .and_then(|v| v.checked_mul(scale))
@@ -211,7 +230,9 @@ pub fn usd_cents_to_atomic(
     let quotient = numerator / price_usd_micros;
     let remainder = numerator % price_usd_micros;
     let rounded_up = if remainder > 0 {
-        quotient.checked_add(1).ok_or(TypesError::ArithmeticOverflow)?
+        quotient
+            .checked_add(1)
+            .ok_or(TypesError::ArithmeticOverflow)?
     } else {
         quotient
     };
@@ -234,7 +255,9 @@ pub fn quantize_atomic_ceil(
     if drop_digits == 0 {
         return Ok(amount);
     }
-    let step = 10_u128.checked_pow(u32::from(drop_digits)).ok_or(TypesError::ArithmeticOverflow)?;
+    let step = 10_u128
+        .checked_pow(u32::from(drop_digits))
+        .ok_or(TypesError::ArithmeticOverflow)?;
     let rem = amount.0 % step;
     if rem == 0 {
         return Ok(amount);
@@ -273,9 +296,13 @@ pub fn evaluate_atomic_payment(
         };
     }
     if received.0 < expected.0 {
-        AtomicPaymentMatch::Underpaid { shortfall_atomic: diff }
+        AtomicPaymentMatch::Underpaid {
+            shortfall_atomic: diff,
+        }
     } else {
-        AtomicPaymentMatch::Overpaid { excess_atomic: diff }
+        AtomicPaymentMatch::Overpaid {
+            excess_atomic: diff,
+        }
     }
 }
 
@@ -292,7 +319,9 @@ pub fn usd_cents_to_tolerance_atomic(
     if tolerance_cents == 0 {
         return Ok(AtomicAmount(0));
     }
-    let scale = 10_u128.checked_pow(u32::from(decimals)).ok_or(TypesError::ArithmeticOverflow)?;
+    let scale = 10_u128
+        .checked_pow(u32::from(decimals))
+        .ok_or(TypesError::ArithmeticOverflow)?;
     let numerator = u128::from(tolerance_cents)
         .checked_mul(10_000)
         .and_then(|v| v.checked_mul(scale))
@@ -308,7 +337,8 @@ pub fn format_atomic(amount: AtomicAmount, decimals: u8, max_display_decimals: u
         return amount.0.to_string();
     }
     let safe_decimals = decimals.min(18);
-    let rounded = quantize_atomic_ceil(amount, safe_decimals, max_display_decimals).unwrap_or(amount);
+    let rounded =
+        quantize_atomic_ceil(amount, safe_decimals, max_display_decimals).unwrap_or(amount);
     let scale = 10_u128.pow(u32::from(safe_decimals));
     let whole = rounded.0 / scale;
     let frac = rounded.0 % scale;
@@ -356,18 +386,28 @@ mod tests {
         // Atomic evaluation matches exact / tolerance / underpaid / overpaid cleanly
         let tol = usd_cents_to_tolerance_atomic(2, 1_000_000, 6).unwrap(); // 20_000 micro-USDT
         assert_eq!(tol.raw(), 20_000);
-        assert_eq!(evaluate_atomic_payment(AtomicAmount(10_010_000), AtomicAmount(10_010_000), tol), AtomicPaymentMatch::Exact);
+        assert_eq!(
+            evaluate_atomic_payment(AtomicAmount(10_010_000), AtomicAmount(10_010_000), tol),
+            AtomicPaymentMatch::Exact
+        );
         assert_eq!(
             evaluate_atomic_payment(AtomicAmount(10_010_000), AtomicAmount(9_990_000), tol),
-            AtomicPaymentMatch::WithinTolerance { diff_atomic: 20_000, underpaid: true }
+            AtomicPaymentMatch::WithinTolerance {
+                diff_atomic: 20_000,
+                underpaid: true
+            }
         );
         assert_eq!(
             evaluate_atomic_payment(AtomicAmount(10_010_000), AtomicAmount(9_989_999), tol),
-            AtomicPaymentMatch::Underpaid { shortfall_atomic: 20_001 }
+            AtomicPaymentMatch::Underpaid {
+                shortfall_atomic: 20_001
+            }
         );
         assert_eq!(
             evaluate_atomic_payment(AtomicAmount(10_010_000), AtomicAmount(10_030_001), tol),
-            AtomicPaymentMatch::Overpaid { excess_atomic: 20_001 }
+            AtomicPaymentMatch::Overpaid {
+                excess_atomic: 20_001
+            }
         );
     }
 
@@ -400,19 +440,30 @@ mod tests {
 
         // 100 concurrent $1.00 payers -> 1.0001 ..= 1.0100 (max +$0.01 overhead!)
         for i in 1..=100_u128 {
-            let slot = allocate_unique_micro_slot(base, &active, 1_000_000, decimals, display_dec).unwrap();
+            let slot = allocate_unique_micro_slot(base, &active, 1_000_000, decimals, display_dec)
+                .unwrap();
             assert_eq!(slot.raw(), 1_000_000_000_000_000_000_u128 + i * step);
             for &prev in &active {
-                assert!(prev.abs_diff(slot.raw()) > tol * 2, "micro-slot tolerance overlap!");
+                assert!(
+                    prev.abs_diff(slot.raw()) > tol * 2,
+                    "micro-slot tolerance overlap!"
+                );
             }
             active.push(slot.raw());
         }
-        assert_eq!(format_atomic(AtomicAmount(active[0]), decimals, display_dec), "1.0001");
-        assert_eq!(format_atomic(AtomicAmount(active[99]), decimals, display_dec), "1.01");
+        assert_eq!(
+            format_atomic(AtomicAmount(active[0]), decimals, display_dec),
+            "1.0001"
+        );
+        assert_eq!(
+            format_atomic(AtomicAmount(active[99]), decimals, display_dec),
+            "1.01"
+        );
 
         // Scale up to full 999 concurrent slots on 1 shared address
         for _ in 100..usize::from(MAX_MICRO_SLOTS_PER_ADDRESS) {
-            let slot = allocate_unique_micro_slot(base, &active, 1_000_000, decimals, display_dec).unwrap();
+            let slot = allocate_unique_micro_slot(base, &active, 1_000_000, decimals, display_dec)
+                .unwrap();
             active.push(slot.raw());
         }
         assert_eq!(active.len(), usize::from(MAX_MICRO_SLOTS_PER_ADDRESS));

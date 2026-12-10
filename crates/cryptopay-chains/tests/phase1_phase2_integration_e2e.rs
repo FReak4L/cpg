@@ -45,11 +45,15 @@ where
     let handler = std::sync::Arc::new(handler);
     tokio::spawn(async move {
         loop {
-            let Ok((mut sock, _)) = listener.accept().await else { break };
+            let Ok((mut sock, _)) = listener.accept().await else {
+                break;
+            };
             let h = handler.clone();
             tokio::spawn(async move {
                 let mut buf = vec![0_u8; 8192];
-                let Ok(n) = sock.read(&mut buf).await else { return };
+                let Ok(n) = sock.read(&mut buf).await else {
+                    return;
+                };
                 let req = String::from_utf8_lossy(&buf[..n]);
                 let body = req.split("\r\n\r\n").nth(1).unwrap_or("");
                 let resp_body = h(body);
@@ -70,11 +74,21 @@ fn parse_decimal_to_atomic_exact(display: &str, decimals: u8) -> u128 {
     let mut parts = display.split('.');
     let whole: u128 = parts.next().unwrap().parse().unwrap();
     let frac_str = parts.next().unwrap_or("");
-    assert!(parts.next().is_none(), "display string had multiple dots: {display}");
-    assert!(frac_str.len() <= usize::from(decimals), "display exceeded asset decimals");
+    assert!(
+        parts.next().is_none(),
+        "display string had multiple dots: {display}"
+    );
+    assert!(
+        frac_str.len() <= usize::from(decimals),
+        "display exceeded asset decimals"
+    );
     let scale = 10_u128.pow(u32::from(decimals));
     let padded = format!("{frac_str:0<width$}", width = usize::from(decimals));
-    let frac: u128 = if padded.is_empty() { 0 } else { padded.parse().unwrap() };
+    let frac: u128 = if padded.is_empty() {
+        0
+    } else {
+        padded.parse().unwrap()
+    };
     whole * scale + frac
 }
 
@@ -87,8 +101,14 @@ async fn spawn_honest_bsc_mock(
     ts: u64,
 ) -> String {
     let t0 = format!("0x{}", hex::encode(ERC20_TRANSFER_TOPIC0));
-    let t1 = format!("0x000000000000000000000000{}", hex::encode(sender.as_bytes()));
-    let t2 = format!("0x000000000000000000000000{}", hex::encode(recipient.as_bytes()));
+    let t1 = format!(
+        "0x000000000000000000000000{}",
+        hex::encode(sender.as_bytes())
+    );
+    let t2 = format!(
+        "0x000000000000000000000000{}",
+        hex::encode(recipient.as_bytes())
+    );
     let data = format!("0x{amount_atomic:064x}");
     spawn_mock_http_rpc(move |body: &str| {
         let v: Value = serde_json::from_str(body).unwrap_or_default();
@@ -119,7 +139,9 @@ async fn spawn_honest_bsc_mock(
             })
             .to_string(),
             "eth_blockNumber" => json!({"jsonrpc":"2.0","id":1,"result":"0x205"}).to_string(),
-            "eth_getBlockByNumber" => json!({"jsonrpc":"2.0","id":1,"result":{"number":"0x204"}}).to_string(),
+            "eth_getBlockByNumber" => {
+                json!({"jsonrpc":"2.0","id":1,"result":{"number":"0x204"}}).to_string()
+            }
             _ => json!({"jsonrpc":"2.0","id":1,"result":null}).to_string(),
         }
     })
@@ -150,9 +172,17 @@ async fn standalone_full_lifecycle_phase1_plus_phase2_with_real_http_quorum() {
     let mut quotes = HashMap::new();
     quotes.insert(
         Asset::Usdt,
-        OracleQuote { asset: Asset::Usdt, price_usd_micros: 999_500, updated_at_unix: now - 10, source: "chainlink".to_owned() },
+        OracleQuote {
+            asset: Asset::Usdt,
+            price_usd_micros: 999_500,
+            updated_at_unix: now - 10,
+            source: "chainlink".to_owned(),
+        },
     );
-    oracle_store.update(OracleSnapshot { quotes, refreshed_at_unix: now });
+    oracle_store.update(OracleSnapshot {
+        quotes,
+        refreshed_at_unix: now,
+    });
 
     let bsc_eps = vec![
         ProviderEndpoint::new_public("p1", "https://bsc-rpc.publicnode.com").unwrap(),
@@ -171,15 +201,34 @@ async fn standalone_full_lifecycle_phase1_plus_phase2_with_real_http_quorum() {
     breakers.insert(Chain::Bsc, cb_bsc);
     breakers.insert(Chain::Ethereum, cb_eth);
 
-    let bsc_usdt_spec = PaymentRail { chain: Chain::Bsc, asset: Asset::Usdt }.spec().unwrap();
-    let eth_usdt_spec = PaymentRail { chain: Chain::Ethereum, asset: Asset::Usdt }.spec().unwrap();
-    let ranked = rank_healthy_rails(&[eth_usdt_spec, bsc_usdt_spec], &oracle_store, &breakers, now, 120);
+    let bsc_usdt_spec = PaymentRail {
+        chain: Chain::Bsc,
+        asset: Asset::Usdt,
+    }
+    .spec()
+    .unwrap();
+    let eth_usdt_spec = PaymentRail {
+        chain: Chain::Ethereum,
+        asset: Asset::Usdt,
+    }
+    .spec()
+    .unwrap();
+    let ranked = rank_healthy_rails(
+        &[eth_usdt_spec, bsc_usdt_spec],
+        &oracle_store,
+        &breakers,
+        now,
+        120,
+    );
     assert_eq!(ranked.len(), 1);
     assert_eq!(ranked[0].spec.rail.chain, Chain::Bsc);
     assert!(ranked[0].recommended);
 
     let quote = build_checkout_quote(
-        PaymentRail { chain: Chain::Bsc, asset: Asset::Usdt },
+        PaymentRail {
+            chain: Chain::Bsc,
+            asset: Asset::Usdt,
+        },
         UsdCents::new(2_500).unwrap(),
         &[2_501],
         oracle_store.get_fresh_price(Asset::Usdt, now, 120).unwrap(),
@@ -193,21 +242,55 @@ async fn standalone_full_lifecycle_phase1_plus_phase2_with_real_http_quorum() {
     assert_eq!(quote.visual_checksum.0, "0x9858");
     assert_eq!(quote.visual_checksum.2, "aEda94");
 
-    let env = encrypt_customer_metadata(&meta_pub, "inv_standalone_001", b"email:buyer@example.com").unwrap();
-    assert_eq!(&*decrypt_customer_metadata(&meta_sec, "inv_standalone_001", &env).unwrap(), b"email:buyer@example.com");
+    let env =
+        encrypt_customer_metadata(&meta_pub, "inv_standalone_001", b"email:buyer@example.com")
+            .unwrap();
+    assert_eq!(
+        &*decrypt_customer_metadata(&meta_sec, "inv_standalone_001", &env).unwrap(),
+        b"email:buyer@example.com"
+    );
 
     let tx_hash = format!("0x{}", "ab".repeat(32));
     let blk_hash = format!("0x{}", "cd".repeat(32));
     let sender = derive_evm_child(BIP44_EVM_XPUB, 1).unwrap();
-    let url1 = spawn_honest_bsc_mock(tx_hash.clone(), blk_hash.clone(), sender, merchant_evm, quote.expected_atomic.raw(), now + 15).await;
-    let url2 = spawn_honest_bsc_mock(tx_hash.clone(), blk_hash, sender, merchant_evm, quote.expected_atomic.raw(), now + 15).await;
-    let url_rogue = spawn_mock_http_rpc(|_| json!({"jsonrpc":"2.0","id":1,"result":"0x61"}).to_string()).await;
+    let url1 = spawn_honest_bsc_mock(
+        tx_hash.clone(),
+        blk_hash.clone(),
+        sender,
+        merchant_evm,
+        quote.expected_atomic.raw(),
+        now + 15,
+    )
+    .await;
+    let url2 = spawn_honest_bsc_mock(
+        tx_hash.clone(),
+        blk_hash,
+        sender,
+        merchant_evm,
+        quote.expected_atomic.raw(),
+        now + 15,
+    )
+    .await;
+    let url_rogue =
+        spawn_mock_http_rpc(|_| json!({"jsonrpc":"2.0","id":1,"result":"0x61"}).to_string()).await;
 
-    let test_client = reqwest::Client::builder().timeout(Duration::from_secs(5)).build().unwrap();
+    let test_client = reqwest::Client::builder()
+        .timeout(Duration::from_secs(5))
+        .build()
+        .unwrap();
     let mock_providers = vec![
-        ProviderEndpoint { name: "honest_1".to_owned(), url: url1 },
-        ProviderEndpoint { name: "honest_2".to_owned(), url: url2 },
-        ProviderEndpoint { name: "rogue_testnet".to_owned(), url: url_rogue },
+        ProviderEndpoint {
+            name: "honest_1".to_owned(),
+            url: url1,
+        },
+        ProviderEndpoint {
+            name: "honest_2".to_owned(),
+            url: url2,
+        },
+        ProviderEndpoint {
+            name: "rogue_testnet".to_owned(),
+            url: url_rogue,
+        },
     ];
     let target = EvmInvoiceTarget {
         chain: Chain::Bsc,
@@ -216,13 +299,24 @@ async fn standalone_full_lifecycle_phase1_plus_phase2_with_real_http_quorum() {
         invoice_created_unix: now,
         invoice_usd_cents: quote.quoted_usd_cents.raw(),
     };
-    let quorum = fetch_and_verify_evm_tx(&test_client, &mock_providers, target, &tx_hash).await.unwrap();
+    let quorum = fetch_and_verify_evm_tx(&test_client, &mock_providers, target, &tx_hash)
+        .await
+        .unwrap();
     assert_eq!(quorum.agreed_providers, vec!["honest_1", "honest_2"]);
-    assert_eq!(evaluate_atomic_payment(quote.expected_atomic, quorum.value[0].amount, quote.tolerance_atomic), AtomicPaymentMatch::Exact);
+    assert_eq!(
+        evaluate_atomic_payment(
+            quote.expected_atomic,
+            quorum.value[0].amount,
+            quote.tolerance_atomic
+        ),
+        AtomicPaymentMatch::Exact
+    );
 
     let state = InvoiceState::Created
-        .transition_to(InvoiceState::AwaitingPayment).unwrap()
-        .transition_to(InvoiceState::Confirmed).unwrap();
+        .transition_to(InvoiceState::AwaitingPayment)
+        .unwrap()
+        .transition_to(InvoiceState::Confirmed)
+        .unwrap();
     assert!(state.is_settled());
 
     let receipt_claims = PaymentReceiptClaims {
@@ -236,32 +330,63 @@ async fn standalone_full_lifecycle_phase1_plus_phase2_with_real_http_quorum() {
         confirmed_at_unix: i64::try_from(now + 20).unwrap(),
     };
     let paseto = issue_signed_receipt(&root_seed, &root_verifying, &receipt_claims).unwrap();
-    assert_eq!(verify_signed_receipt(&root_verifying, &paseto).unwrap(), receipt_claims);
+    assert_eq!(
+        verify_signed_receipt(&root_verifying, &paseto).unwrap(),
+        receipt_claims
+    );
 }
 
 #[tokio::test]
 async fn standalone_oom_response_cap_and_wrong_chain_rescue_over_real_http() {
     // 1. Malicious RPC sending a 600 KiB JSON bomb (> 512 KiB limit) MUST be aborted cleanly!
     let bomb_url = spawn_mock_http_rpc(|_| {
-        format!("{{\"result\":\"{}\"}}", "A".repeat(MAX_RPC_RESPONSE_BYTES + 10_000))
-    }).await;
-    let client = reqwest::Client::builder().timeout(Duration::from_secs(5)).build().unwrap();
+        format!(
+            "{{\"result\":\"{}\"}}",
+            "A".repeat(MAX_RPC_RESPONSE_BYTES + 10_000)
+        )
+    })
+    .await;
+    let client = reqwest::Client::builder()
+        .timeout(Duration::from_secs(5))
+        .build()
+        .unwrap();
     let resp = client.post(&bomb_url).body("{}").send().await.unwrap();
     let err = read_bounded_json(resp, "evil_oom_rpc", MAX_RPC_RESPONSE_BYTES).await;
-    assert!(matches!(err, Err(ChainError::ResponseTooLarge { max_bytes: MAX_RPC_RESPONSE_BYTES })));
+    assert!(matches!(
+        err,
+        Err(ChainError::ResponseTooLarge {
+            max_bytes: MAX_RPC_RESPONSE_BYTES
+        })
+    ));
 
     // 2. Wrong-network rescue probe: user paid on BSC instead of Arbitrum -> returns Some(Chain::Bsc)!
-    let arb_null = spawn_mock_http_rpc(|_| json!({"jsonrpc":"2.0","id":1,"result":null}).to_string()).await;
-    let bsc_hit = spawn_mock_http_rpc(|_| json!({"jsonrpc":"2.0","id":1,"result":{"status":"0x1"}}).to_string()).await;
+    let arb_null =
+        spawn_mock_http_rpc(|_| json!({"jsonrpc":"2.0","id":1,"result":null}).to_string()).await;
+    let bsc_hit = spawn_mock_http_rpc(|_| {
+        json!({"jsonrpc":"2.0","id":1,"result":{"status":"0x1"}}).to_string()
+    })
+    .await;
     let mut pools = HashMap::new();
-    pools.insert(Chain::Arbitrum, ChainRpcPool {
-        chain: Chain::Arbitrum,
-        providers: vec![ProviderEndpoint { name: "arb_a".to_owned(), url: arb_null }],
-    });
-    pools.insert(Chain::Bsc, ChainRpcPool {
-        chain: Chain::Bsc,
-        providers: vec![ProviderEndpoint { name: "bsc_a".to_owned(), url: bsc_hit }],
-    });
+    pools.insert(
+        Chain::Arbitrum,
+        ChainRpcPool {
+            chain: Chain::Arbitrum,
+            providers: vec![ProviderEndpoint {
+                name: "arb_a".to_owned(),
+                url: arb_null,
+            }],
+        },
+    );
+    pools.insert(
+        Chain::Bsc,
+        ChainRpcPool {
+            chain: Chain::Bsc,
+            providers: vec![ProviderEndpoint {
+                name: "bsc_a".to_owned(),
+                url: bsc_hit,
+            }],
+        },
+    );
     let tx_h = format!("0x{}", "ef".repeat(32));
     let hint = probe_wrong_evm_network_hint(&client, &pools, Chain::Arbitrum, &tx_h).await;
     assert_eq!(hint, Some(Chain::Bsc));
@@ -280,50 +405,120 @@ fn accsell_step_by_step_integration_contract_and_zero_fund_loss_proof() {
     let created_at = 1_795_979_000_i64;
     let body = br#"{"external_order_id":"accsell_ord_42","usd_cents":1072}"#;
     let nonce = cryptopay_crypto::generate_random_nonce_hex().unwrap();
-    let hdrs = sign_bridge_request(&bridge_signing, "POST", "/v1/invoices", body, created_at, &nonce);
+    let hdrs = sign_bridge_request(
+        &bridge_signing,
+        "POST",
+        "/v1/invoices",
+        body,
+        created_at,
+        &nonce,
+    );
     let mut replay = NonceReplayCache::new();
-    verify_bridge_request(&bridge_verifying, "POST", "/v1/invoices", body, &hdrs, created_at + 2, &mut replay).unwrap();
-    assert!(verify_bridge_request(&bridge_verifying, "POST", "/v1/invoices", body, &hdrs, created_at + 3, &mut replay).is_err());
+    verify_bridge_request(
+        &bridge_verifying,
+        "POST",
+        "/v1/invoices",
+        body,
+        &hdrs,
+        created_at + 2,
+        &mut replay,
+    )
+    .unwrap();
+    assert!(
+        verify_bridge_request(
+            &bridge_verifying,
+            "POST",
+            "/v1/invoices",
+            body,
+            &hdrs,
+            created_at + 3,
+            &mut replay
+        )
+        .is_err()
+    );
 
     // Step 3: Accsell PaymentFlow.cs GatewayOutcome mapping — ZERO FUND LOSS on late CEX withdrawals!
     let grace_until = 1_795_979_000_u64 + 86_400; // 24h late-payment grace
     // During active window -> CurrentlyUnpaid (Accsell VerifyRetry keeps Pending!)
-    assert_eq!(InvoiceState::AwaitingPayment.to_accsell_outcome(1_795_979_300, grace_until), AccsellGatewayOutcome::CurrentlyUnpaid);
+    assert_eq!(
+        InvoiceState::AwaitingPayment.to_accsell_outcome(1_795_979_300, grace_until),
+        AccsellGatewayOutcome::CurrentlyUnpaid
+    );
     // Seen unconfirmed / confirming -> PaidAwaitingVerification
-    assert_eq!(InvoiceState::Confirming.to_accsell_outcome(1_795_979_350, grace_until), AccsellGatewayOutcome::PaidAwaitingVerification);
+    assert_eq!(
+        InvoiceState::Confirming.to_accsell_outcome(1_795_979_350, grace_until),
+        AccsellGatewayOutcome::PaidAwaitingVerification
+    );
     // Underpaid (CEX fee deducted) -> AmountMismatch (Accsell logs & keeps Pending for Delta Top-Up!)
-    assert_eq!(InvoiceState::Underpaid.to_accsell_outcome(1_795_979_400, grace_until), AccsellGatewayOutcome::AmountMismatch);
+    assert_eq!(
+        InvoiceState::Underpaid.to_accsell_outcome(1_795_979_400, grace_until),
+        AccsellGatewayOutcome::AmountMismatch
+    );
     // CRITICAL: Expired INSIDE 24h late-payment grace -> CurrentlyUnpaid (NEVER CannotCollect/Failed!)
-    assert_eq!(InvoiceState::Expired.to_accsell_outcome(1_795_979_999, grace_until), AccsellGatewayOutcome::CurrentlyUnpaid);
+    assert_eq!(
+        InvoiceState::Expired.to_accsell_outcome(1_795_979_999, grace_until),
+        AccsellGatewayOutcome::CurrentlyUnpaid
+    );
     // Late CEX withdrawal arrives at T+45m -> LatePaymentDetected -> Confirmed -> VerifiedMoney (OrderReturn credits Wallet!)
     let recovered = InvoiceState::Expired
-        .transition_to(InvoiceState::LatePaymentDetected).unwrap()
-        .transition_to(InvoiceState::Confirmed).unwrap();
-    assert_eq!(recovered.to_accsell_outcome(1_795_981_700, grace_until), AccsellGatewayOutcome::VerifiedMoney);
+        .transition_to(InvoiceState::LatePaymentDetected)
+        .unwrap()
+        .transition_to(InvoiceState::Confirmed)
+        .unwrap();
+    assert_eq!(
+        recovered.to_accsell_outcome(1_795_981_700, grace_until),
+        AccsellGatewayOutcome::VerifiedMoney
+    );
     // Only AFTER full 24h grace elapses with zero payment -> CannotCollect (Accsell safely fails PaymentRow!)
-    assert_eq!(InvoiceState::Expired.to_accsell_outcome(grace_until, grace_until), AccsellGatewayOutcome::CannotCollect);
+    assert_eq!(
+        InvoiceState::Expired.to_accsell_outcome(grace_until, grace_until),
+        AccsellGatewayOutcome::CannotCollect
+    );
     // Deep reorg hold -> Unresolved (safe manual/re-confirm hold)
-    assert_eq!(InvoiceState::ReorgedHold.to_accsell_outcome(1_795_979_500, grace_until), AccsellGatewayOutcome::Unresolved);
+    assert_eq!(
+        InvoiceState::ReorgedHold.to_accsell_outcome(1_795_979_500, grace_until),
+        AccsellGatewayOutcome::Unresolved
+    );
 
     // Step 4: UX Error Hygiene — EVERY ChainError maps to leak-free Persian message_fa()!
     let sample_errors = [
         ChainError::SsrfBlocked("http://169.254.169.254/secret".to_owned()),
-        ChainError::RpcTransport { provider: "secret_rpc".to_owned(), detail: "https://internal:8545 refused".to_owned() },
+        ChainError::RpcTransport {
+            provider: "secret_rpc".to_owned(),
+            detail: "https://internal:8545 refused".to_owned(),
+        },
         ChainError::QuorumDisagreement,
-        ChainError::CircuitOpen { chain: Chain::Tron, healthy: 1 },
+        ChainError::CircuitOpen {
+            chain: Chain::Tron,
+            healthy: 1,
+        },
         ChainError::TxReverted("OUT_OF_ENERGY".to_owned()),
         ChainError::FakeContract,
         ChainError::PreInvoiceTx,
-        ChainError::FinalityNotReached { tx_block: 10, finalized_block: 5 },
-        ChainError::OracleStale { age_secs: 9999, max_secs: 3900 },
+        ChainError::FinalityNotReached {
+            tx_block: 10,
+            finalized_block: 5,
+        },
+        ChainError::OracleStale {
+            age_secs: 9999,
+            max_secs: 3900,
+        },
         ChainError::ResponseTooLarge { max_bytes: 524_288 },
-        ChainError::WrongChainRpc { expected: 56, actual: 97 },
+        ChainError::WrongChainRpc {
+            expected: 56,
+            actual: 97,
+        },
         ChainError::BelowChainMinimum,
     ];
     for e in sample_errors {
         let msg = e.problem_code().message_fa();
         assert_ne!(msg, "");
-        assert!(!msg.contains("http://") && !msg.contains("https://") && !msg.contains("169.254") && !msg.contains("secret_rpc"));
+        assert!(
+            !msg.contains("http://")
+                && !msg.contains("https://")
+                && !msg.contains("169.254")
+                && !msg.contains("secret_rpc")
+        );
     }
 }
 
@@ -351,7 +546,11 @@ fn fund_safety_invariants_across_all_15_rails_zero_display_truncation_and_ton_ha
         } else {
             jetton_wallet
         };
-        let price = prices.iter().find(|(a, _)| *a == spec.rail.asset).unwrap().1;
+        let price = prices
+            .iter()
+            .find(|(a, _)| *a == spec.rail.asset)
+            .unwrap()
+            .1;
         let quote = build_checkout_quote(
             spec.rail,
             UsdCents::new(2_500).unwrap(), // $25.00 clears every fresh sub-wallet floor
@@ -385,7 +584,10 @@ fn fund_safety_invariants_across_all_15_rails_zero_display_truncation_and_ton_ha
 
     // Fresh TRON sub-wallet floor guard: $1.00 = ~3.35 TRX < 5 TRX activation floor -> MUST reject!
     let tiny_trx = build_checkout_quote(
-        PaymentRail { chain: Chain::Tron, asset: Asset::Trx },
+        PaymentRail {
+            chain: Chain::Tron,
+            asset: Asset::Trx,
+        },
         UsdCents::new(100).unwrap(),
         &[],
         299_111,
@@ -399,8 +601,14 @@ fn fund_safety_invariants_across_all_15_rails_zero_display_truncation_and_ton_ha
     let ta_hex = "6f2cac59f228ddd4eb9ea70cb6f6a0b0016096534d56e8e744407810c64d8ca9";
     let raw_bytes = hex::decode(ta_hex).unwrap();
     let tc_b64 = base64::Engine::encode(&base64::engine::general_purpose::STANDARD, &raw_bytes);
-    let tc_b64url = base64::Engine::encode(&base64::engine::general_purpose::URL_SAFE_NO_PAD, &raw_bytes);
+    let tc_b64url = base64::Engine::encode(
+        &base64::engine::general_purpose::URL_SAFE_NO_PAD,
+        &raw_bytes,
+    );
     assert_eq!(canonicalize_ton_hash(&tc_b64).unwrap(), ta_hex);
     assert_eq!(canonicalize_ton_hash(&tc_b64url).unwrap(), ta_hex);
-    assert_eq!(canonicalize_ton_hash(&ta_hex.to_ascii_uppercase()).unwrap(), ta_hex);
+    assert_eq!(
+        canonicalize_ton_hash(&ta_hex.to_ascii_uppercase()).unwrap(),
+        ta_hex
+    );
 }

@@ -94,11 +94,15 @@ fn main() {
         );
     }
 
-    code.push_str("pub(super) fn locale_br(code: &str) -> Option<&'static [u8]> {\n    match code {\n");
+    code.push_str(
+        "pub(super) fn locale_br(code: &str) -> Option<&'static [u8]> {\n    match code {\n",
+    );
     code.push_str(&br_arms);
     code.push_str("        _ => None,\n    }\n}\n");
 
-    code.push_str("pub(super) fn locale_gz(code: &str) -> Option<&'static [u8]> {\n    match code {\n");
+    code.push_str(
+        "pub(super) fn locale_gz(code: &str) -> Option<&'static [u8]> {\n    match code {\n",
+    );
     code.push_str(&gz_arms);
     code.push_str("        _ => None,\n    }\n}\n");
 

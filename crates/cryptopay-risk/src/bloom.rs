@@ -55,25 +55,39 @@ impl ThreatBloom {
 
     /// Inserts a normalized blockchain address under its chain family (`"evm"`, `"tron"`, `"ton"`).
     pub fn insert_address(&mut self, chain_family: &str, address: &str) {
-        let key = format!("addr:{}:{}", chain_family.trim().to_ascii_lowercase(), normalize_addr(chain_family, address));
+        let key = format!(
+            "addr:{}:{}",
+            chain_family.trim().to_ascii_lowercase(),
+            normalize_addr(chain_family, address)
+        );
         self.insert_raw(key.as_bytes());
     }
 
     /// Checks whether `(chain_family, address)` might exist in PG16 `threat_addresses`.
     /// `false` is a **100% mathematical proof** of absence; `true` triggers an indexed PG16 lookup.
     pub fn might_contain_address(&self, chain_family: &str, address: &str) -> bool {
-        let key = format!("addr:{}:{}", chain_family.trim().to_ascii_lowercase(), normalize_addr(chain_family, address));
+        let key = format!(
+            "addr:{}:{}",
+            chain_family.trim().to_ascii_lowercase(),
+            normalize_addr(chain_family, address)
+        );
         self.might_contain_raw(key.as_bytes())
     }
 
     /// Inserts a normalized ASCII lowercase domain into the phishing/drainer namespace.
     pub fn insert_domain(&mut self, domain: &str) {
-        let key = format!("dom:{}", domain.trim().trim_end_matches('.').to_ascii_lowercase());
+        let key = format!(
+            "dom:{}",
+            domain.trim().trim_end_matches('.').to_ascii_lowercase()
+        );
         self.insert_raw(key.as_bytes());
     }
 
     pub fn might_contain_domain(&self, domain: &str) -> bool {
-        let key = format!("dom:{}", domain.trim().trim_end_matches('.').to_ascii_lowercase());
+        let key = format!(
+            "dom:{}",
+            domain.trim().trim_end_matches('.').to_ascii_lowercase()
+        );
         self.might_contain_raw(key.as_bytes())
     }
 
@@ -191,7 +205,10 @@ mod tests {
                 fp += 1;
             }
         }
-        assert!(fp < 10, "Bloom false-positive count {fp}/10000 exceeded 0.1% bound");
+        assert!(
+            fp < 10,
+            "Bloom false-positive count {fp}/10000 exceeded 0.1% bound"
+        );
         // Namespace isolation: EVM address does not collide with domain namespace
         bloom.insert_domain("Evil-Phish.Example.");
         assert!(bloom.might_contain_domain("evil-phish.example"));

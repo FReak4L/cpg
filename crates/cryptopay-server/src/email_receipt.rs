@@ -102,7 +102,8 @@ impl EmailReceiptConfig {
     }
 }
 
-static EMAIL_CONFIG: LazyLock<Option<EmailReceiptConfig>> = LazyLock::new(EmailReceiptConfig::from_env);
+static EMAIL_CONFIG: LazyLock<Option<EmailReceiptConfig>> =
+    LazyLock::new(EmailReceiptConfig::from_env);
 
 /// Dedicated per-IP limiter (`2/min`, burst `3`) completely isolated from `AppState::public_limiter`.
 static EMAIL_IP_LIMITER: LazyLock<GcraRateLimiter> = LazyLock::new(|| GcraRateLimiter::new(2, 3));
@@ -137,7 +138,10 @@ pub fn is_email_receipt_configured() -> bool {
 /// Rejects display names, angle brackets, quotes, whitespace, CRLF/control bytes,
 /// non-ASCII homographs, IP literals, and reserved internal/local TLDs.
 pub fn validate_strict_email(raw: &str) -> Result<String, &'static str> {
-    if raw.bytes().any(|b| matches!(b, b'\r' | b'\n' | b'\0' | b'\t')) {
+    if raw
+        .bytes()
+        .any(|b| matches!(b, b'\r' | b'\n' | b'\0' | b'\t'))
+    {
         return Err("control characters forbidden in email");
     }
     let trimmed = raw.trim_matches(' ');
@@ -180,7 +184,10 @@ pub fn validate_strict_email(raw: &str) -> Result<String, &'static str> {
         if !bytes[0].is_ascii_alphanumeric() || !bytes[bytes.len() - 1].is_ascii_alphanumeric() {
             return Err("domain label must start and end with alphanumeric");
         }
-        if !bytes.iter().all(|b| b.is_ascii_alphanumeric() || *b == b'-') {
+        if !bytes
+            .iter()
+            .all(|b| b.is_ascii_alphanumeric() || *b == b'-')
+        {
             return Err("invalid character in email domain");
         }
     }
@@ -286,26 +293,35 @@ fn check_and_record_recipient_budget(
     now_unix: i64,
 ) -> Result<(), ServerError> {
     history.retain(|_, q| {
-        while q.front().is_some_and(|&ts| now_unix - ts >= RECIPIENT_WINDOW_SECS) {
+        while q
+            .front()
+            .is_some_and(|&ts| now_unix - ts >= RECIPIENT_WINDOW_SECS)
+        {
             q.pop_front();
         }
         !q.is_empty()
     });
     if !history.contains_key(recipient_hash) && history.len() >= MAX_RECIPIENT_BUCKETS {
-        return Err(ServerError::RateLimited { retry_after_secs: 60 });
+        return Err(ServerError::RateLimited {
+            retry_after_secs: 60,
+        });
     }
     let entry = history.entry(recipient_hash.to_owned()).or_default();
     if let Some(&last_ts) = entry.back() {
         let elapsed = now_unix.saturating_sub(last_ts);
         if elapsed < RECIPIENT_MIN_INTERVAL_SECS {
             let wait = u64::try_from(RECIPIENT_MIN_INTERVAL_SECS - elapsed).unwrap_or(60);
-            return Err(ServerError::RateLimited { retry_after_secs: wait });
+            return Err(ServerError::RateLimited {
+                retry_after_secs: wait,
+            });
         }
     }
     if entry.len() >= RECIPIENT_MAX_PER_HOUR {
         let oldest = entry.front().copied().unwrap_or(now_unix);
         let wait = u64::try_from((oldest + RECIPIENT_WINDOW_SECS - now_unix).max(60)).unwrap_or(60);
-        return Err(ServerError::RateLimited { retry_after_secs: wait });
+        return Err(ServerError::RateLimited {
+            retry_after_secs: wait,
+        });
     }
     entry.push_back(now_unix);
     Ok(())
@@ -339,7 +355,9 @@ async fn consume_pow_once(challenge: &str, now_unix: i64) -> Result<(), ServerEr
         return Err(ServerError::PowRequired);
     }
     if reg.used_pow.len() >= MAX_USED_POW_CHALLENGES {
-        return Err(ServerError::RateLimited { retry_after_secs: 30 });
+        return Err(ServerError::RateLimited {
+            retry_after_secs: 30,
+        });
     }
     reg.used_pow
         .insert(challenge.to_owned(), now_unix + POW_REPLAY_TTL_SECS);
@@ -362,9 +380,9 @@ pub async fn register_or_send_email_receipt(
     let canonical_origin = state.keys.public_base_url.trim_end_matches('/');
     verify_same_origin(&headers, canonical_origin)?;
 
-    let cfg = EMAIL_CONFIG
-        .as_ref()
-        .ok_or(ServerError::Overloaded("email receipt relay is not configured"))?;
+    let cfg = EMAIL_CONFIG.as_ref().ok_or(ServerError::Overloaded(
+        "email receipt relay is not configured",
+    ))?;
 
     let validated_email = validate_strict_email(&payload.email).map_err(ServerError::BadRequest)?;
     let lang = payload
@@ -389,7 +407,9 @@ pub async fn register_or_send_email_receipt(
         .ok_or(ServerError::NotFound)?;
     let snap = build_checkout_snapshot(&state, inv).await?;
     if matches!(snap.status.as_str(), "expired" | "quarantined_aml_hold") {
-        return Err(ServerError::Conflict("invoice cannot issue an email receipt in this state"));
+        return Err(ServerError::Conflict(
+            "invoice cannot issue an email receipt in this state",
+        ));
     }
 
     let masked = mask_email(&validated_email);
@@ -408,8 +428,14 @@ pub async fn register_or_send_email_receipt(
         validated_email.to_ascii_lowercase().as_bytes(),
     );
     if matches!(snap.status.as_str(), "confirmed" | "overpaid") {
-        if snap.signed_receipt_paseto.as_deref().is_none_or(str::is_empty) {
-            return Err(ServerError::Conflict("signed receipt token not yet available"));
+        if snap
+            .signed_receipt_paseto
+            .as_deref()
+            .is_none_or(str::is_empty)
+        {
+            return Err(ServerError::Conflict(
+                "signed receipt token not yet available",
+            ));
         }
         return dispatch_paid_now(
             &state.pool,
@@ -429,7 +455,9 @@ pub async fn register_or_send_email_receipt(
         let mut reg = REGISTRY.lock().await;
         prune_registry(&mut reg, now_unix);
         if reg.armed.contains_key(&invoice_id) {
-            return Err(ServerError::Conflict("email receipt already armed for this invoice"));
+            return Err(ServerError::Conflict(
+                "email receipt already armed for this invoice",
+            ));
         }
         if reg.armed.len() >= MAX_ARMED_INVOICES {
             return Err(ServerError::Overloaded("email receipt queue at capacity"));
@@ -505,12 +533,16 @@ async fn dispatch_paid_now(
         EmailReceiptClaim::InProgress => {
             let mut reg = REGISTRY.lock().await;
             undo_recipient_budget_tick(&mut reg.recipient_history, &recipient_hash, now_unix);
-            return Err(ServerError::Conflict("email receipt delivery already in progress"));
+            return Err(ServerError::Conflict(
+                "email receipt delivery already in progress",
+            ));
         }
         EmailReceiptClaim::NotPaid => {
             let mut reg = REGISTRY.lock().await;
             undo_recipient_budget_tick(&mut reg.recipient_history, &recipient_hash, now_unix);
-            return Err(ServerError::Conflict("invoice is no longer in a confirmed paid state"));
+            return Err(ServerError::Conflict(
+                "invoice is no longer in a confirmed paid state",
+            ));
         }
     }
 
@@ -543,7 +575,10 @@ async fn finalize_sent_with_retry(pool: &PgPool, invoice_id: &str) {
         if delay_ms > 0 {
             tokio::time::sleep(Duration::from_millis(delay_ms)).await;
         }
-        if repo::mark_email_receipt_sent(pool, invoice_id).await.is_ok() {
+        if repo::mark_email_receipt_sent(pool, invoice_id)
+            .await
+            .is_ok()
+        {
             return;
         }
     }
@@ -556,7 +591,10 @@ async fn finalize_sent_with_retry(pool: &PgPool, invoice_id: &str) {
 /// key strictly from the HMAC-authenticated `invoice_id`.
 pub(crate) fn trigger_armed_receipt_if_present(pool: PgPool, snap: &CheckoutSnapshotDto) {
     if !matches!(snap.status.as_str(), "confirmed" | "overpaid")
-        || snap.signed_receipt_paseto.as_deref().is_none_or(str::is_empty)
+        || snap
+            .signed_receipt_paseto
+            .as_deref()
+            .is_none_or(str::is_empty)
     {
         return;
     }
@@ -667,7 +705,10 @@ async fn dispatch_to_cloudflare_worker(
 ) -> Result<(), ServerError> {
     let confirmed_at = snap
         .confirmed_at
-        .and_then(|dt| dt.format(&time::format_description::well_known::Rfc3339).ok())
+        .and_then(|dt| {
+            dt.format(&time::format_description::well_known::Rfc3339)
+                .ok()
+        })
         .unwrap_or_default();
     let payload = CloudflareEmailReceiptPayload {
         schema_version: 1,
@@ -702,7 +743,9 @@ async fn dispatch_to_cloudflare_worker(
         .map_err(|_| ServerError::Overloaded("cloudflare email relay unreachable"))?;
 
     if !resp.status().is_success() {
-        return Err(ServerError::Overloaded("cloudflare email relay rejected receipt"));
+        return Err(ServerError::Overloaded(
+            "cloudflare email relay rejected receipt",
+        ));
     }
     Ok(())
 }

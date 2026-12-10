@@ -1,7 +1,5 @@
 use std::fmt::Write as _;
 
-use time::format_description::well_known::Rfc3339;
-use time::{Duration, OffsetDateTime};
 use cryptopay_chains::{CheckoutQuote, build_checkout_quote, build_checkout_quote_micro};
 use cryptopay_crypto::{
     CustomerMetadataEnvelope, PaymentReceiptClaims, generate_opaque_id, issue_signed_receipt,
@@ -14,6 +12,8 @@ use cryptopay_types::{
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use sqlx::{PgPool, Postgres, Row, Transaction};
+use time::format_description::well_known::Rfc3339;
+use time::{Duration, OffsetDateTime};
 use uuid::Uuid;
 
 use crate::config::{RuntimeKeys, WalletRegistry};
@@ -92,7 +92,9 @@ pub async fn ensure_schema(pool: &PgPool) -> Result<(), ServerError> {
     .fetch_one(pool)
     .await?;
     if !img_applied {
-        sqlx::raw_sql(ORDER_IMAGE_MIGRATION_SQL).execute(pool).await?;
+        sqlx::raw_sql(ORDER_IMAGE_MIGRATION_SQL)
+            .execute(pool)
+            .await?;
     }
     let em_applied: bool = sqlx::query_scalar(
         "SELECT EXISTS (SELECT 1 FROM schema_migrations WHERE version = '0004_email_receipt_sent_marker')",
@@ -170,12 +172,11 @@ pub async fn try_claim_email_receipt_lease(
 
 /// Returns `true` if the durable zero-PII email receipt marker is already finalized on `invoice_id`.
 pub async fn is_email_receipt_sent(pool: &PgPool, invoice_id: &str) -> Result<bool, ServerError> {
-    let sent: Option<bool> = sqlx::query_scalar(
-        "SELECT email_receipt_sent_at IS NOT NULL FROM invoices WHERE id = $1",
-    )
-    .bind(invoice_id)
-    .fetch_optional(pool)
-    .await?;
+    let sent: Option<bool> =
+        sqlx::query_scalar("SELECT email_receipt_sent_at IS NOT NULL FROM invoices WHERE id = $1")
+            .bind(invoice_id)
+            .fetch_optional(pool)
+            .await?;
     Ok(sent.unwrap_or(false))
 }
 
@@ -194,7 +195,10 @@ pub async fn mark_email_receipt_sent(pool: &PgPool, invoice_id: &str) -> Result<
 }
 
 /// Releases an active in-progress lease on clean pre-delivery rejection (never clears a finalized sent marker).
-pub async fn release_email_receipt_lease(pool: &PgPool, invoice_id: &str) -> Result<(), ServerError> {
+pub async fn release_email_receipt_lease(
+    pool: &PgPool,
+    invoice_id: &str,
+) -> Result<(), ServerError> {
     sqlx::query(
         "UPDATE invoices
          SET email_receipt_claimed_at = NULL
@@ -411,7 +415,15 @@ pub async fn create_invoice_tx(
             built_quote = Some(q);
             out
         } else {
-            ("created", i64::try_from(params.base_usd_cents.raw()).unwrap_or(i64::MAX), None, None, None, None, None)
+            (
+                "created",
+                i64::try_from(params.base_usd_cents.raw()).unwrap_or(i64::MAX),
+                None,
+                None,
+                None,
+                None,
+                None,
+            )
         };
 
     let base_i64 = i64::try_from(params.base_usd_cents.raw()).unwrap_or(i64::MAX);
@@ -467,7 +479,9 @@ pub async fn create_invoice_tx(
                 && is_pg_unique_violation(&err)
             {
                 let _ = tx.rollback().await;
-                if let Some(existing) = find_invoice_by_external_order(pool, &params.merchant_id, ext_id).await? {
+                if let Some(existing) =
+                    find_invoice_by_external_order(pool, &params.merchant_id, ext_id).await?
+                {
                     return Ok((existing, None));
                 }
             }
@@ -513,10 +527,12 @@ pub async fn select_rail_tx(
 
     let state = current.parsed_state()?;
     if !state.allows_rail_switch() {
-        return Err(ServerError::Types(cryptopay_types::TypesError::InvalidTransition {
-            from: state,
-            to: InvoiceState::AwaitingPayment,
-        }));
+        return Err(ServerError::Types(
+            cryptopay_types::TypesError::InvalidTransition {
+                from: state,
+                to: InvoiceState::AwaitingPayment,
+            },
+        ));
     }
 
     let same_rail_already = current.chain.as_deref() == Some(rail.chain.as_str())
@@ -611,7 +627,9 @@ pub async fn renew_expired_invoice_tx(
         .await?
         .ok_or(ServerError::NotFound)?;
     if cur.parsed_state()? != InvoiceState::Expired || cur.received_atomic != "0" {
-        return Err(ServerError::Conflict("only unpaid expired invoices can be renewed"));
+        return Err(ServerError::Conflict(
+            "only unpaid expired invoices can be renewed",
+        ));
     }
     let renew_count: i16 = sqlx::query_scalar("SELECT renew_count FROM invoices WHERE id = $1")
         .bind(invoice_id)
@@ -625,14 +643,17 @@ pub async fn renew_expired_invoice_tx(
     let new_grace = now + Duration::hours(24);
     let base_cents = UsdCents::new(u64::try_from(cur.base_usd_cents).unwrap_or(0))?;
 
-    if let (Some(cs), Some(as_s), Some(pm)) = (cur.chain.as_deref(), cur.asset.as_deref(), price_micros)
+    if let (Some(cs), Some(as_s), Some(pm)) =
+        (cur.chain.as_deref(), cur.asset.as_deref(), price_micros)
         && let (Ok(chain), Ok(asset)) = (
             serde_json::from_str::<Chain>(&format!("\"{cs}\"")),
             serde_json::from_str::<Asset>(&format!("\"{as_s}\"")),
         )
     {
         let rail = PaymentRail { chain, asset };
-        let alloc = reallocate_for_renewal_tx(&mut tx, wallets, &cur, rail, base_cents, network_fee, pm).await?;
+        let alloc =
+            reallocate_for_renewal_tx(&mut tx, wallets, &cur, rail, base_cents, network_fee, pm)
+                .await?;
         let q = alloc.quote;
         let tol_i64 = if alloc.airlock_mode == "hd_per_invoice" {
             i64::try_from(DEFAULT_TOLERANCE_CENTS).unwrap_or(2)
@@ -673,7 +694,9 @@ pub async fn renew_expired_invoice_tx(
         .await?;
     }
     tx.commit().await?;
-    get_invoice_by_id(pool, invoice_id).await?.ok_or(ServerError::NotFound)
+    get_invoice_by_id(pool, invoice_id)
+        .await?
+        .ok_or(ServerError::NotFound)
 }
 
 async fn reallocate_for_renewal_tx(
@@ -686,10 +709,12 @@ async fn reallocate_for_renewal_tx(
     pm: u128,
 ) -> Result<AllocatedDeposit, ServerError> {
     if cur.airlock_mode == "hd_per_invoice"
-        && let (Some(existing_addr), Some(existing_idx)) = (cur.deposit_address.as_deref(), cur.hd_derivation_index)
+        && let (Some(existing_addr), Some(existing_idx)) =
+            (cur.deposit_address.as_deref(), cur.hd_derivation_index)
         && let Ok(parsed_addr) = parse_canonical_addr_for_chain(rail.chain, existing_addr)
     {
-        let (subtotal_cents, fee_atomic) = compute_subtotal_and_fee_atomic(rail, base_cents, network_fee, pm)?;
+        let (subtotal_cents, fee_atomic) =
+            compute_subtotal_and_fee_atomic(rail, base_cents, network_fee, pm)?;
         let q = build_checkout_quote(
             rail,
             subtotal_cents,
@@ -728,7 +753,12 @@ pub async fn settle_transfer_tx(
     invoice_id: &str,
     transfer: &IncomingSettlement,
 ) -> Result<SettlementOutcome, ServerError> {
-    let clean = RiskVerdict { score: 0, band: RiskBand::Green, hard_veto: false, reasons: Vec::new() };
+    let clean = RiskVerdict {
+        score: 0,
+        band: RiskBand::Green,
+        hard_veto: false,
+        reasons: Vec::new(),
+    };
     settle_transfer_with_risk_tx(pool, keys, invoice_id, transfer, &clean, &[], None).await
 }
 
@@ -746,13 +776,12 @@ pub async fn settle_transfer_with_risk_tx(
     current_oracle_price_micros: Option<u128>,
 ) -> Result<SettlementOutcome, ServerError> {
     // Peek parent_invoice_id BEFORE locking so (parent, child) are ALWAYS locked in ascending ID order (zero deadlocks!)
-    let parent_id_opt: Option<String> = sqlx::query_scalar(
-        "SELECT parent_invoice_id FROM invoices WHERE id = $1",
-    )
-    .bind(invoice_id)
-    .fetch_optional(pool)
-    .await?
-    .flatten();
+    let parent_id_opt: Option<String> =
+        sqlx::query_scalar("SELECT parent_invoice_id FROM invoices WHERE id = $1")
+            .bind(invoice_id)
+            .fetch_optional(pool)
+            .await?
+            .flatten();
 
     let mut tx = pool.begin().await?;
     let (inv, parent_opt) = if let Some(ref pid) = parent_id_opt {
@@ -777,7 +806,12 @@ pub async fn settle_transfer_with_risk_tx(
         }
         (child_row.ok_or(ServerError::NotFound)?, parent_row)
     } else {
-        (fetch_invoice_for_update(&mut tx, invoice_id).await?.ok_or(ServerError::NotFound)?, None)
+        (
+            fetch_invoice_for_update(&mut tx, invoice_id)
+                .await?
+                .ok_or(ServerError::NotFound)?,
+            None,
+        )
     };
 
     let cur_state = inv.parsed_state()?;
@@ -787,11 +821,18 @@ pub async fn settle_transfer_with_risk_tx(
         .and_then(|s| s.parse().ok())
         .ok_or(ServerError::Conflict("invoice has no selected rail"))?;
     let prev_received: u128 = inv.received_atomic.parse().unwrap_or(0);
-    let locked_price: u128 = u128::try_from(inv.oracle_price_usd_micros.unwrap_or(1_000_000).max(1)).unwrap_or(1_000_000);
+    let locked_price: u128 =
+        u128::try_from(inv.oracle_price_usd_micros.unwrap_or(1_000_000).max(1))
+            .unwrap_or(1_000_000);
 
-    let Some(chain_tx_id) = insert_chain_tx_replay_safe(&mut tx, invoice_id, transfer).await? else {
+    let Some(chain_tx_id) = insert_chain_tx_replay_safe(&mut tx, invoice_id, transfer).await?
+    else {
         tx.commit().await?;
-        return Ok(SettlementOutcome { invoice: inv, delta_topup_invoice_id: None, duplicate_tx_ignored: true });
+        return Ok(SettlementOutcome {
+            invoice: inv,
+            delta_topup_invoice_id: None,
+            duplicate_tx_ignored: true,
+        });
     };
 
     // Always persist immutable forensic AML verdict in `risk_assessments`!
@@ -857,8 +898,30 @@ pub async fn settle_transfer_with_risk_tx(
         // Isolated escrow accounting: NEVER touches merchant_cold_treasury!
         let grp = Uuid::new_v4();
         let amt_s = transfer.amount_atomic.raw().to_string();
-        insert_ledger_row(&mut tx, grp, invoice_id, chain_tx_id, "customer_receivable", "debit", transfer.asset.as_str(), &amt_s, "quarantined on-chain deposit").await?;
-        insert_ledger_row(&mut tx, grp, invoice_id, chain_tx_id, "aml_quarantine_escrow", "credit", transfer.asset.as_str(), &amt_s, "isolated airlock aml quarantine").await?;
+        insert_ledger_row(
+            &mut tx,
+            grp,
+            invoice_id,
+            chain_tx_id,
+            "customer_receivable",
+            "debit",
+            transfer.asset.as_str(),
+            &amt_s,
+            "quarantined on-chain deposit",
+        )
+        .await?;
+        insert_ledger_row(
+            &mut tx,
+            grp,
+            invoice_id,
+            chain_tx_id,
+            "aml_quarantine_escrow",
+            "credit",
+            transfer.asset.as_str(),
+            &amt_s,
+            "isolated airlock aml quarantine",
+        )
+        .await?;
 
         if let Some(target_url) = &keys.webhook_target_url {
             enqueue_settlement_webhook_tx(
@@ -889,14 +952,28 @@ pub async fn settle_transfer_with_risk_tx(
         )
         .await?;
         tx.commit().await?;
-        let updated = get_invoice_by_id(pool, invoice_id).await?.ok_or(ServerError::NotFound)?;
-        return Ok(SettlementOutcome { invoice: updated, delta_topup_invoice_id: None, duplicate_tx_ignored: false });
+        let updated = get_invoice_by_id(pool, invoice_id)
+            .await?
+            .ok_or(ServerError::NotFound)?;
+        return Ok(SettlementOutcome {
+            invoice: updated,
+            delta_topup_invoice_id: None,
+            duplicate_tx_ignored: false,
+        });
     }
 
     // --- BRANCH B: CLEAN / STEP-UP SETTLEMENT ---
-    let rail_spec = PaymentRail { chain: transfer.chain, asset: transfer.asset }.spec()?;
+    let rail_spec = PaymentRail {
+        chain: transfer.chain,
+        asset: transfer.asset,
+    }
+    .spec()?;
     let tol_cents = u64::try_from(inv.tolerance_cents.max(0)).unwrap_or(DEFAULT_TOLERANCE_CENTS);
-    let mut eff_price = if transfer.asset.is_stablecoin() { 1_000_000 } else { locked_price };
+    let mut eff_price = if transfer.asset.is_stablecoin() {
+        1_000_000
+    } else {
+        locked_price
+    };
     let mut eff_expected_atomic = expected_atomic;
 
     // Late-payment volatile-coin FX slippage guard (> 2% adverse drop reprices base + network fee)
@@ -906,20 +983,25 @@ pub async fn settle_transfer_with_risk_tx(
         && let Ok(base_u64) = u64::try_from(inv.base_usd_cents.max(1))
         && let Ok(fee_u64) = u64::try_from(inv.network_fee_usd_cents.max(0))
         && let Some(subtotal_u64) = base_u64.checked_add(fee_u64)
-        && let Some(repriced) = compute_late_volatile_reprice_atomic(subtotal_u64, rail_spec.decimals, locked_price, cur_price)
+        && let Some(repriced) = compute_late_volatile_reprice_atomic(
+            subtotal_u64,
+            rail_spec.decimals,
+            locked_price,
+            cur_price,
+        )
         && repriced.raw() > expected_atomic
     {
         eff_expected_atomic = repriced.raw();
         eff_price = cur_price;
     }
 
-    let tol_atomic = compute_invoice_tolerance_atomic(
-        transfer.asset,
-        rail_spec.decimals,
-        tol_cents,
-        eff_price,
-    )?;
-    let eval = evaluate_atomic_payment(AtomicAmount(eff_expected_atomic), AtomicAmount(new_total), tol_atomic);
+    let tol_atomic =
+        compute_invoice_tolerance_atomic(transfer.asset, rail_spec.decimals, tol_cents, eff_price)?;
+    let eval = evaluate_atomic_payment(
+        AtomicAmount(eff_expected_atomic),
+        AtomicAmount(new_total),
+        tol_atomic,
+    );
 
     let prev_overpaid = if prev_received > eff_expected_atomic.saturating_add(tol_atomic.raw()) {
         prev_received.saturating_sub(eff_expected_atomic)
@@ -935,11 +1017,15 @@ pub async fn settle_transfer_with_risk_tx(
             "invoice.overpaid",
             excess_atomic.saturating_sub(prev_overpaid),
         ),
-        AtomicPaymentMatch::Underpaid { .. } => (InvoiceState::Underpaid, "invoice.underpaid", 0_u128),
+        AtomicPaymentMatch::Underpaid { .. } => {
+            (InvoiceState::Underpaid, "invoice.underpaid", 0_u128)
+        }
     };
 
     let next_state = if cur_state == InvoiceState::Expired {
-        cur_state.transition_to(InvoiceState::LatePaymentDetected)?.transition_to(target_state)?
+        cur_state
+            .transition_to(InvoiceState::LatePaymentDetected)?
+            .transition_to(target_state)?
     } else if cur_state.is_settled() {
         cur_state
     } else {
@@ -957,7 +1043,8 @@ pub async fn settle_transfer_with_risk_tx(
         inv.airlock_status.as_str()
     };
 
-    let receipt_token = maybe_issue_receipt(keys, &inv, invoice_id, transfer, next_state, new_total)?;
+    let receipt_token =
+        maybe_issue_receipt(keys, &inv, invoice_id, transfer, next_state, new_total)?;
     sqlx::query(
         "UPDATE invoices SET status = $2, received_atomic = $3::numeric, \
          airlock_status = $4, risk_score = $5, \
@@ -1006,13 +1093,31 @@ pub async fn settle_transfer_with_risk_tx(
     )
     .await?;
     let delta_id = if let AtomicPaymentMatch::Underpaid { shortfall_atomic } = eval {
-        spawn_delta_topup_tx(&mut tx, &inv, transfer, shortfall_atomic, eff_price, rail_spec.decimals).await?
+        spawn_delta_topup_tx(
+            &mut tx,
+            &inv,
+            transfer,
+            shortfall_atomic,
+            eff_price,
+            rail_spec.decimals,
+        )
+        .await?
     } else {
         None
     };
 
     if let Some(target_url) = &keys.webhook_target_url {
-        enqueue_settlement_webhook_tx(&mut tx, &inv, transfer, event_type, &next_status_str, new_total, delta_id.as_deref(), target_url).await?;
+        enqueue_settlement_webhook_tx(
+            &mut tx,
+            &inv,
+            transfer,
+            event_type,
+            &next_status_str,
+            new_total,
+            delta_id.as_deref(),
+            target_url,
+        )
+        .await?;
     }
 
     // Settle parent invoice atomically when a delta top-up child completes it.
@@ -1052,8 +1157,14 @@ pub async fn settle_transfer_with_risk_tx(
     .await?;
 
     tx.commit().await?;
-    let updated = get_invoice_by_id(pool, invoice_id).await?.ok_or(ServerError::NotFound)?;
-    Ok(SettlementOutcome { invoice: updated, delta_topup_invoice_id: delta_id, duplicate_tx_ignored: false })
+    let updated = get_invoice_by_id(pool, invoice_id)
+        .await?
+        .ok_or(ServerError::NotFound)?;
+    Ok(SettlementOutcome {
+        invoice: updated,
+        delta_topup_invoice_id: delta_id,
+        duplicate_tx_ignored: false,
+    })
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1069,26 +1180,37 @@ async fn auto_settle_delta_parent_tx(
     eff_price: u128,
     decimals: u8,
 ) -> Result<(), ServerError> {
-    let parent_expected: u128 = parent.expected_atomic.as_deref().and_then(|s| s.parse().ok()).unwrap_or(0);
+    let parent_expected: u128 = parent
+        .expected_atomic
+        .as_deref()
+        .and_then(|s| s.parse().ok())
+        .unwrap_or(0);
     let parent_prev: u128 = parent.received_atomic.parse().unwrap_or(0);
     let combined = parent_prev.saturating_add(child_received);
     let tol_cents = u64::try_from(parent.tolerance_cents.max(0)).unwrap_or(DEFAULT_TOLERANCE_CENTS);
-    let tol_atomic = compute_invoice_tolerance_atomic(
-        child_transfer.asset,
-        decimals,
-        tol_cents,
-        eff_price,
-    )?;
-    let p_eval = evaluate_atomic_payment(AtomicAmount(parent_expected), AtomicAmount(combined), tol_atomic);
+    let tol_atomic =
+        compute_invoice_tolerance_atomic(child_transfer.asset, decimals, tol_cents, eff_price)?;
+    let p_eval = evaluate_atomic_payment(
+        AtomicAmount(parent_expected),
+        AtomicAmount(combined),
+        tol_atomic,
+    );
     let (p_state, p_event, parent_overpaid) = match p_eval {
         AtomicPaymentMatch::Exact | AtomicPaymentMatch::WithinTolerance { .. } => {
             (InvoiceState::Confirmed, "invoice.confirmed", 0_u128)
         }
-        AtomicPaymentMatch::Overpaid { excess_atomic } => (InvoiceState::Overpaid, "invoice.overpaid", excess_atomic),
+        AtomicPaymentMatch::Overpaid { excess_atomic } => {
+            (InvoiceState::Overpaid, "invoice.overpaid", excess_atomic)
+        }
         AtomicPaymentMatch::Underpaid { .. } => return Ok(()),
     };
-    let p_status_str = if p_state == InvoiceState::Overpaid { "overpaid" } else { "confirmed" };
-    let p_receipt = maybe_issue_receipt(keys, parent, &parent.id, child_transfer, p_state, combined)?;
+    let p_status_str = if p_state == InvoiceState::Overpaid {
+        "overpaid"
+    } else {
+        "confirmed"
+    };
+    let p_receipt =
+        maybe_issue_receipt(keys, parent, &parent.id, child_transfer, p_state, combined)?;
     let p_airlock = if parent.airlock_status == "quarantined_burned" {
         "quarantined_burned"
     } else {
@@ -1135,7 +1257,17 @@ async fn auto_settle_delta_parent_tx(
         .await?;
     }
     if let Some(target_url) = &keys.webhook_target_url {
-        enqueue_settlement_webhook_tx(tx, parent, child_transfer, p_event, p_status_str, combined, None, target_url).await?;
+        enqueue_settlement_webhook_tx(
+            tx,
+            parent,
+            child_transfer,
+            p_event,
+            p_status_str,
+            combined,
+            None,
+            target_url,
+        )
+        .await?;
     }
     append_audit_log_tx(
         tx,
@@ -1201,7 +1333,11 @@ fn maybe_issue_receipt(
         log_index: transfer.log_index,
         confirmed_at_unix: OffsetDateTime::now_utc().unix_timestamp(),
     };
-    Ok(Some(issue_signed_receipt(&keys.server_ed25519_seed, &keys.server_ed25519_pubkey, &claims)?))
+    Ok(Some(issue_signed_receipt(
+        &keys.server_ed25519_seed,
+        &keys.server_ed25519_pubkey,
+        &claims,
+    )?))
 }
 
 pub(crate) async fn book_settlement_subaccounts_tx(
@@ -1215,14 +1351,58 @@ pub(crate) async fn book_settlement_subaccounts_tx(
     if overpaid_excess > 0 {
         let ex_group = Uuid::new_v4();
         let ex_str = overpaid_excess.to_string();
-        insert_ledger_row(tx, ex_group, invoice_id, chain_tx_id, "merchant_cold_treasury", "debit", asset, &ex_str, "overpaid excess allocation").await?;
-        insert_ledger_row(tx, ex_group, invoice_id, chain_tx_id, "overpaid_credit_due", "credit", asset, &ex_str, "customer overpay credit due").await?;
+        insert_ledger_row(
+            tx,
+            ex_group,
+            invoice_id,
+            chain_tx_id,
+            "merchant_cold_treasury",
+            "debit",
+            asset,
+            &ex_str,
+            "overpaid excess allocation",
+        )
+        .await?;
+        insert_ledger_row(
+            tx,
+            ex_group,
+            invoice_id,
+            chain_tx_id,
+            "overpaid_credit_due",
+            "credit",
+            asset,
+            &ex_str,
+            "customer overpay credit due",
+        )
+        .await?;
     }
     if network_fee_reserve > 0 {
         let fee_group = Uuid::new_v4();
         let fee_str = network_fee_reserve.to_string();
-        insert_ledger_row(tx, fee_group, invoice_id, chain_tx_id, "merchant_cold_treasury", "debit", asset, &fee_str, "network fee reserve allocation").await?;
-        insert_ledger_row(tx, fee_group, invoice_id, chain_tx_id, "network_fee_reserve", "credit", asset, &fee_str, "live network fee reserve").await?;
+        insert_ledger_row(
+            tx,
+            fee_group,
+            invoice_id,
+            chain_tx_id,
+            "merchant_cold_treasury",
+            "debit",
+            asset,
+            &fee_str,
+            "network fee reserve allocation",
+        )
+        .await?;
+        insert_ledger_row(
+            tx,
+            fee_group,
+            invoice_id,
+            chain_tx_id,
+            "network_fee_reserve",
+            "credit",
+            asset,
+            &fee_str,
+            "live network fee reserve",
+        )
+        .await?;
     }
     Ok(())
 }
@@ -1237,9 +1417,39 @@ async fn record_double_entry_ledger(
 ) -> Result<(), ServerError> {
     let group_id = Uuid::new_v4();
     let amt_str = transfer.amount_atomic.raw().to_string();
-    insert_ledger_row(tx, group_id, invoice_id, chain_tx_id, "customer_receivable", "debit", transfer.asset.as_str(), &amt_str, "on-chain deposit").await?;
-    insert_ledger_row(tx, group_id, invoice_id, chain_tx_id, "merchant_cold_treasury", "credit", transfer.asset.as_str(), &amt_str, "cold treasury settlement").await?;
-    book_settlement_subaccounts_tx(tx, invoice_id, chain_tx_id, transfer.asset.as_str(), overpaid_excess, network_fee_reserve).await
+    insert_ledger_row(
+        tx,
+        group_id,
+        invoice_id,
+        chain_tx_id,
+        "customer_receivable",
+        "debit",
+        transfer.asset.as_str(),
+        &amt_str,
+        "on-chain deposit",
+    )
+    .await?;
+    insert_ledger_row(
+        tx,
+        group_id,
+        invoice_id,
+        chain_tx_id,
+        "merchant_cold_treasury",
+        "credit",
+        transfer.asset.as_str(),
+        &amt_str,
+        "cold treasury settlement",
+    )
+    .await?;
+    book_settlement_subaccounts_tx(
+        tx,
+        invoice_id,
+        chain_tx_id,
+        transfer.asset.as_str(),
+        overpaid_excess,
+        network_fee_reserve,
+    )
+    .await
 }
 
 async fn spawn_delta_topup_tx(
@@ -1254,19 +1464,30 @@ async fn spawn_delta_topup_tx(
     let scale = 10_u128.pow(u32::from(decimals));
     let is_hd = inv.airlock_mode == "hd_per_invoice";
     let child_tol_cents: u64 = if is_hd { DEFAULT_TOLERANCE_CENTS } else { 0 };
-    let display_dec: u8 = if transfer.asset.is_stablecoin() || matches!(transfer.asset, Asset::Trx | Asset::Ton) {
-        4
-    } else {
-        6
-    };
+    let display_dec: u8 =
+        if transfer.asset.is_stablecoin() || matches!(transfer.asset, Asset::Trx | Asset::Ton) {
+            4
+        } else {
+            6
+        };
     let bump_step = if is_hd {
-        scale.saturating_mul(10_000).div_ceil(eff_price.max(1)).max(1)
+        scale
+            .saturating_mul(10_000)
+            .div_ceil(eff_price.max(1))
+            .max(1)
     } else {
         micro_step_atomic(decimals, display_dec)?
     };
-    let child_tol = compute_invoice_tolerance_atomic(transfer.asset, decimals, child_tol_cents, eff_price)?.raw();
+    let child_tol =
+        compute_invoice_tolerance_atomic(transfer.asset, decimals, child_tol_cents, eff_price)?
+            .raw();
 
-    let lock_key = format!("slot:{}:{}:{}", transfer.chain.as_str(), transfer.asset.as_str(), transfer.to_address);
+    let lock_key = format!(
+        "slot:{}:{}:{}",
+        transfer.chain.as_str(),
+        transfer.asset.as_str(),
+        transfer.to_address
+    );
     sqlx::query("SELECT pg_advisory_xact_lock(hashtext($1))")
         .bind(&lock_key)
         .execute(&mut **tx)
@@ -1274,7 +1495,10 @@ async fn spawn_delta_topup_tx(
 
     let active_bands = load_active_slot_bands_tx(
         tx,
-        PaymentRail { chain: transfer.chain, asset: transfer.asset },
+        PaymentRail {
+            chain: transfer.chain,
+            asset: transfer.asset,
+        },
         &transfer.to_address,
         None,
     )
@@ -1282,9 +1506,12 @@ async fn spawn_delta_topup_tx(
 
     // Always quantize to display_dec (ceiling) on BOTH HD and shared-pool delta top-ups so
     // `expected_atomic` matches the human-displayed decimal string and never triggers checkout anti-phishing alerts!
-    let mut candidate_atomic =
-        cryptopay_types::quantize_atomic_ceil(AtomicAmount(shortfall_atomic.max(1)), decimals, display_dec)?
-            .raw();
+    let mut candidate_atomic = cryptopay_types::quantize_atomic_ceil(
+        AtomicAmount(shortfall_atomic.max(1)),
+        decimals,
+        display_dec,
+    )?
+    .raw();
     let mut found_free = false;
     for _ in 0..200_u16 {
         let collides = active_bands.iter().any(|&(existing, existing_tol)| {
@@ -1301,14 +1528,21 @@ async fn spawn_delta_topup_tx(
         return Ok(None);
     }
 
-    let shortfall_cents = candidate_atomic.saturating_mul(eff_price).div_ceil(scale.saturating_mul(10_000)).max(1);
+    let shortfall_cents = candidate_atomic
+        .saturating_mul(eff_price)
+        .div_ceil(scale.saturating_mul(10_000))
+        .max(1);
     let sub_cents = i64::try_from(shortfall_cents).unwrap_or(1);
     let exp_at = OffsetDateTime::now_utc() + Duration::minutes(20);
     let grace_at = OffsetDateTime::now_utc() + Duration::hours(24);
     // Delta Top-Up children intentionally share the parent's deposit address; keep
     // `airlock_mode` distinct from `'hd_per_invoice'` so `idx_invoices_airlock_hd_address_unique`
     // continues to enforce 1:1 HD child ownership on primary invoices.
-    let child_airlock_mode = if is_hd { "airlock_pool" } else { inv.airlock_mode.as_str() };
+    let child_airlock_mode = if is_hd {
+        "airlock_pool"
+    } else {
+        inv.airlock_mode.as_str()
+    };
     sqlx::query(
         "INSERT INTO invoices (id, merchant_id, parent_invoice_id, status, base_usd_cents, quoted_usd_cents, \
          network_fee_usd_cents, network_fee_atomic, tolerance_cents, airlock_mode, \
@@ -1402,7 +1636,8 @@ pub async fn save_customer_metadata(
     invoice_id: &str,
     envelope: &CustomerMetadataEnvelope,
 ) -> Result<(), ServerError> {
-    let val = serde_json::to_value(envelope).map_err(|_| ServerError::BadRequest("bad envelope"))?;
+    let val =
+        serde_json::to_value(envelope).map_err(|_| ServerError::BadRequest("bad envelope"))?;
     let res = sqlx::query(
         "UPDATE invoices SET customer_metadata_envelope = $2, updated_at = NOW() \
          WHERE id = $1 AND status IN ('created', 'awaiting_payment', 'underpaid')",
@@ -1412,7 +1647,9 @@ pub async fn save_customer_metadata(
     .execute(pool)
     .await?;
     if res.rows_affected() == 0 {
-        return Err(ServerError::Conflict("invoice not found or already finalized"));
+        return Err(ServerError::Conflict(
+            "invoice not found or already finalized",
+        ));
     }
     Ok(())
 }
@@ -1441,14 +1678,23 @@ pub async fn create_payment_link(
     .bind(max_uses)
     .execute(pool)
     .await?;
-    get_payment_link(pool, &id).await?.ok_or(ServerError::NotFound)
+    get_payment_link(pool, &id)
+        .await?
+        .ok_or(ServerError::NotFound)
 }
 
-pub async fn get_payment_link(pool: &PgPool, id: &str) -> Result<Option<PaymentLinkRow>, ServerError> {
-    let row = sqlx::query(concat!("SELECT ", link_cols!(), " FROM payment_links WHERE id = $1"))
-        .bind(id)
-        .fetch_optional(pool)
-        .await?;
+pub async fn get_payment_link(
+    pool: &PgPool,
+    id: &str,
+) -> Result<Option<PaymentLinkRow>, ServerError> {
+    let row = sqlx::query(concat!(
+        "SELECT ",
+        link_cols!(),
+        " FROM payment_links WHERE id = $1"
+    ))
+    .bind(id)
+    .fetch_optional(pool)
+    .await?;
     Ok(row.as_ref().map(map_payment_link_row))
 }
 
@@ -1476,7 +1722,10 @@ pub(crate) fn map_payment_link_row(r: &sqlx::postgres::PgRow) -> PaymentLinkRow 
 }
 
 /// Atomically increments `used_count` on `payment_links` (enforces `CHECK (max_uses IS NULL OR used_count <= max_uses)`!).
-pub async fn consume_payment_link_use(pool: &PgPool, link_id: &str) -> Result<PaymentLinkRow, ServerError> {
+pub async fn consume_payment_link_use(
+    pool: &PgPool,
+    link_id: &str,
+) -> Result<PaymentLinkRow, ServerError> {
     let res = sqlx::query(
         "UPDATE payment_links SET used_count = used_count + 1, updated_at = NOW() WHERE id = $1 AND active = TRUE AND (max_uses IS NULL OR used_count < max_uses)",
     )
@@ -1484,13 +1733,20 @@ pub async fn consume_payment_link_use(pool: &PgPool, link_id: &str) -> Result<Pa
     .execute(pool)
     .await?;
     if res.rows_affected() == 0 {
-        return Err(ServerError::Conflict("payment link inactive or usage cap reached"));
+        return Err(ServerError::Conflict(
+            "payment link inactive or usage cap reached",
+        ));
     }
-    get_payment_link(pool, link_id).await?.ok_or(ServerError::NotFound)
+    get_payment_link(pool, link_id)
+        .await?
+        .ok_or(ServerError::NotFound)
 }
 
 /// Persisted bridge replay nonce check (survives daemon restarts!).
-pub async fn record_persisted_replay_nonce(pool: &PgPool, nonce_hex: &str) -> Result<bool, ServerError> {
+pub async fn record_persisted_replay_nonce(
+    pool: &PgPool,
+    nonce_hex: &str,
+) -> Result<bool, ServerError> {
     let res = sqlx::query(
         "INSERT INTO replay_nonces (nonce_hex, expires_at) VALUES ($1, NOW() + INTERVAL '15 minutes') ON CONFLICT DO NOTHING",
     )
@@ -1511,10 +1767,14 @@ pub async fn list_recent_settled_for_recovery(pool: &PgPool) -> Result<Vec<Strin
 }
 
 pub async fn get_invoice_by_id(pool: &PgPool, id: &str) -> Result<Option<InvoiceRow>, ServerError> {
-    let row = sqlx::query(concat!("SELECT ", invoice_cols!(), " FROM invoices WHERE id = $1"))
-        .bind(id)
-        .fetch_optional(pool)
-        .await?;
+    let row = sqlx::query(concat!(
+        "SELECT ",
+        invoice_cols!(),
+        " FROM invoices WHERE id = $1"
+    ))
+    .bind(id)
+    .fetch_optional(pool)
+    .await?;
     Ok(row.as_ref().map(map_invoice_row))
 }
 
@@ -1583,7 +1843,10 @@ pub async fn create_admin_user(
 }
 
 /// Looks up an admin user by exact username.
-pub async fn find_admin_user(pool: &PgPool, username: &str) -> Result<Option<AdminUserRow>, ServerError> {
+pub async fn find_admin_user(
+    pool: &PgPool,
+    username: &str,
+) -> Result<Option<AdminUserRow>, ServerError> {
     let row = sqlx::query(
         "SELECT id, username, password_argon2_phc, totp_secret_encrypted, totp_enabled FROM admin_users WHERE username = $1",
     )
@@ -1609,19 +1872,18 @@ pub async fn get_admin_overview(pool: &PgPool) -> Result<AdminOverview, ServerEr
     )
     .fetch_one(pool)
     .await?;
-    let active_links: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM payment_links WHERE active = TRUE")
-        .fetch_one(pool)
-        .await?;
-    let pending_webhooks: i64 = sqlx::query_scalar(
-        "SELECT COUNT(*) FROM webhook_outbox WHERE status = 'pending'",
-    )
-    .fetch_one(pool)
-    .await?;
-    let dead_letter_webhooks: i64 = sqlx::query_scalar(
-        "SELECT COUNT(*) FROM webhook_outbox WHERE status = 'dead_letter'",
-    )
-    .fetch_one(pool)
-    .await?;
+    let active_links: i64 =
+        sqlx::query_scalar("SELECT COUNT(*) FROM payment_links WHERE active = TRUE")
+            .fetch_one(pool)
+            .await?;
+    let pending_webhooks: i64 =
+        sqlx::query_scalar("SELECT COUNT(*) FROM webhook_outbox WHERE status = 'pending'")
+            .fetch_one(pool)
+            .await?;
+    let dead_letter_webhooks: i64 =
+        sqlx::query_scalar("SELECT COUNT(*) FROM webhook_outbox WHERE status = 'dead_letter'")
+            .fetch_one(pool)
+            .await?;
     let audit_log_entries: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM audit_log")
         .fetch_one(pool)
         .await?;
@@ -1670,7 +1932,9 @@ pub async fn export_ledger_csv(pool: &PgPool) -> Result<String, ServerError> {
     )
     .fetch_all(pool)
     .await?;
-    let mut csv = String::from("id,tx_group_id,invoice_id,account,direction,asset,amount_atomic,memo,created_at\n");
+    let mut csv = String::from(
+        "id,tx_group_id,invoice_id,account,direction,asset,amount_atomic,memo,created_at\n",
+    );
     for r in rows {
         let id: i64 = r.get("id");
         let grp: String = r.get("tx_group_id");
@@ -1689,7 +1953,10 @@ pub async fn export_ledger_csv(pool: &PgPool) -> Result<String, ServerError> {
         };
         let escaped = safe_memo.replace('"', "\"\"");
         let ts_rfc3339 = ts.format(&Rfc3339).unwrap_or_default();
-        let _ = writeln!(csv, "{id},{grp},{inv},{acc},{dir},{ast},{amt},\"{escaped}\",{ts_rfc3339}");
+        let _ = writeln!(
+            csv,
+            "{id},{grp},{inv},{acc},{dir},{ast},{amt},\"{escaped}\",{ts_rfc3339}"
+        );
     }
     Ok(csv)
 }
@@ -1713,12 +1980,18 @@ fn compute_subtotal_and_fee_atomic(
     let subtotal_raw = base_usd_cents
         .raw()
         .checked_add(network_fee.fee_usd_cents)
-        .ok_or(ServerError::Types(cryptopay_types::TypesError::ArithmeticOverflow))?;
+        .ok_or(ServerError::Types(
+            cryptopay_types::TypesError::ArithmeticOverflow,
+        ))?;
     let subtotal = UsdCents::new(subtotal_raw)?;
     let fee_atomic = if network_fee.fee_usd_cents == 0 {
         0_u128
     } else {
-        let eff_price = if rail.asset.is_stablecoin() { 1_000_000_u128 } else { price_micros };
+        let eff_price = if rail.asset.is_stablecoin() {
+            1_000_000_u128
+        } else {
+            price_micros
+        };
         let fee_cents = UsdCents::new_delta_topup(network_fee.fee_usd_cents)?;
         cryptopay_types::usd_cents_to_atomic(fee_cents, eff_price, spec.decimals)?.raw()
     };
@@ -1753,13 +2026,19 @@ async fn load_active_slot_bands_tx(
     let mut bands = Vec::with_capacity(rows.len());
     for r in rows {
         let exp_s: String = r.get("expected_atomic");
-        let Ok(exp) = exp_s.parse::<u128>() else { continue };
+        let Ok(exp) = exp_s.parse::<u128>() else {
+            continue;
+        };
         let tol_c = u64::try_from(r.get::<i64, _>("tolerance_cents").max(0)).unwrap_or(0);
         let price = if rail.asset.is_stablecoin() {
             1_000_000_u128
         } else {
-            u128::try_from(r.get::<Option<i64>, _>("oracle_price_usd_micros").unwrap_or(1_000_000).max(1))
-                .unwrap_or(1_000_000)
+            u128::try_from(
+                r.get::<Option<i64>, _>("oracle_price_usd_micros")
+                    .unwrap_or(1_000_000)
+                    .max(1),
+            )
+            .unwrap_or(1_000_000)
         };
         let tol = compute_invoice_tolerance_atomic(rail.asset, spec.decimals, tol_c, price)
             .map_or(0, AtomicAmount::raw);
@@ -1783,8 +2062,17 @@ async fn allocate_deposit_slot_tx(
         compute_subtotal_and_fee_atomic(rail, base_usd_cents, network_fee, price_micros)?;
 
     // Prefer isolated per-invoice watch-only HD child address when configured
-    if let Some((hd_addr, hd_idx)) = allocate_airlock_hd_address_tx(tx, wallets, rail.chain).await? {
-        let quote = build_checkout_quote(rail, subtotal_cents, &[], price_micros, hd_addr, memo, false)?;
+    if let Some((hd_addr, hd_idx)) = allocate_airlock_hd_address_tx(tx, wallets, rail.chain).await?
+    {
+        let quote = build_checkout_quote(
+            rail,
+            subtotal_cents,
+            &[],
+            price_micros,
+            hd_addr,
+            memo,
+            false,
+        )?;
         return Ok(AllocatedDeposit {
             quote,
             airlock_mode: "hd_per_invoice",
@@ -1798,18 +2086,33 @@ async fn allocate_deposit_slot_tx(
     // Shared pool: sub-cent 0.0001 micro-slots spaced clear of all active tolerance bands
     let (candidates, pool_mode) = wallets.deposit_pool_for_chain(rail.chain);
     if candidates.is_empty() {
-        return Err(ServerError::BadRequest("no active merchant address configured for chain"));
+        return Err(ServerError::BadRequest(
+            "no active merchant address configured for chain",
+        ));
     }
     for addr in candidates {
         let addr_str = addr.to_display_string();
-        let lock_key = format!("slot:{}:{}:{addr_str}", rail.chain.as_str(), rail.asset.as_str());
+        let lock_key = format!(
+            "slot:{}:{}:{addr_str}",
+            rail.chain.as_str(),
+            rail.asset.as_str()
+        );
         // Acquire advisory lock in its own statement so READ COMMITTED takes a fresh snapshot afterward.
         sqlx::query("SELECT pg_advisory_xact_lock(hashtext($1))")
             .bind(&lock_key)
             .execute(&mut **tx)
             .await?;
-        let active_bands = load_active_slot_bands_tx(tx, rail, &addr_str, exclude_invoice_id).await?;
-        match build_checkout_quote_micro(rail, subtotal_cents, &active_bands, price_micros, addr, memo, false) {
+        let active_bands =
+            load_active_slot_bands_tx(tx, rail, &addr_str, exclude_invoice_id).await?;
+        match build_checkout_quote_micro(
+            rail,
+            subtotal_cents,
+            &active_bands,
+            price_micros,
+            addr,
+            memo,
+            false,
+        ) {
             Ok(quote) => {
                 return Ok(AllocatedDeposit {
                     quote,
@@ -1820,11 +2123,15 @@ async fn allocate_deposit_slot_tx(
                     fee_source: network_fee.fee_source,
                 });
             }
-            Err(cryptopay_chains::ChainError::Types(cryptopay_types::TypesError::SlotExhausted)) => {}
+            Err(cryptopay_chains::ChainError::Types(
+                cryptopay_types::TypesError::SlotExhausted,
+            )) => {}
             Err(e) => return Err(ServerError::Chain(e)),
         }
     }
-    Err(ServerError::Types(cryptopay_types::TypesError::SlotExhausted))
+    Err(ServerError::Types(
+        cryptopay_types::TypesError::SlotExhausted,
+    ))
 }
 
 /// Exact transfer-level existence check so CEX batch sibling logs (`log_index = 1`) are never
@@ -1919,13 +2226,17 @@ fn parse_canonical_addr_for_chain(
     raw: &str,
 ) -> Result<cryptopay_types::CanonicalAddress, ServerError> {
     if chain.is_evm() {
-        Ok(cryptopay_types::CanonicalAddress::Evm(cryptopay_types::EvmAddress::parse(raw)?))
+        Ok(cryptopay_types::CanonicalAddress::Evm(
+            cryptopay_types::EvmAddress::parse(raw)?,
+        ))
     } else if chain == Chain::Tron {
         Ok(cryptopay_types::CanonicalAddress::Tron(
             cryptopay_types::TronAddress::parse_base58(raw)?,
         ))
     } else {
-        Ok(cryptopay_types::CanonicalAddress::Ton(cryptopay_types::TonAddress::parse(raw)?))
+        Ok(cryptopay_types::CanonicalAddress::Ton(
+            cryptopay_types::TonAddress::parse(raw)?,
+        ))
     }
 }
 
@@ -1968,13 +2279,19 @@ pub async fn is_tx_amount_claimed_by_other_active_invoice(
             continue;
         }
         let exp_s: String = r.get("expected_atomic");
-        let Ok(exp) = exp_s.parse::<u128>() else { continue };
+        let Ok(exp) = exp_s.parse::<u128>() else {
+            continue;
+        };
         let tol_c = u64::try_from(r.get::<i64, _>("tolerance_cents").max(0)).unwrap_or(0);
         let price = if asset.is_stablecoin() {
             1_000_000_u128
         } else {
-            u128::try_from(r.get::<Option<i64>, _>("oracle_price_usd_micros").unwrap_or(1_000_000).max(1))
-                .unwrap_or(1_000_000)
+            u128::try_from(
+                r.get::<Option<i64>, _>("oracle_price_usd_micros")
+                    .unwrap_or(1_000_000)
+                    .max(1),
+            )
+            .unwrap_or(1_000_000)
         };
         let Ok(tol) = compute_invoice_tolerance_atomic(asset, spec.decimals, tol_c, price) else {
             continue;
@@ -1990,10 +2307,14 @@ pub(crate) async fn fetch_invoice_for_update(
     tx: &mut Transaction<'_, Postgres>,
     id: &str,
 ) -> Result<Option<InvoiceRow>, ServerError> {
-    let row = sqlx::query(concat!("SELECT ", invoice_cols!(), " FROM invoices WHERE id = $1 FOR UPDATE"))
-        .bind(id)
-        .fetch_optional(&mut **tx)
-        .await?;
+    let row = sqlx::query(concat!(
+        "SELECT ",
+        invoice_cols!(),
+        " FROM invoices WHERE id = $1 FOR UPDATE"
+    ))
+    .bind(id)
+    .fetch_optional(&mut **tx)
+    .await?;
     Ok(row.as_ref().map(map_invoice_row))
 }
 
@@ -2039,12 +2360,11 @@ pub(crate) async fn append_audit_log_tx(
     sqlx::query("SELECT pg_advisory_xact_lock(hashtext('cryptopay:audit_log_chain'))")
         .execute(&mut **tx)
         .await?;
-    let prev_hash: String = sqlx::query_scalar(
-        "SELECT entry_hash_hex FROM audit_log ORDER BY id DESC LIMIT 1",
-    )
-    .fetch_optional(&mut **tx)
-    .await?
-    .unwrap_or_else(|| "0".repeat(64));
+    let prev_hash: String =
+        sqlx::query_scalar("SELECT entry_hash_hex FROM audit_log ORDER BY id DESC LIMIT 1")
+            .fetch_optional(&mut **tx)
+            .await?
+            .unwrap_or_else(|| "0".repeat(64));
 
     let nonce = Uuid::new_v4();
     let detail_str = detail.to_string();

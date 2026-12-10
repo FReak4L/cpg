@@ -1,10 +1,10 @@
 use ed25519_dalek::SigningKey;
+use pasetors::Public;
 use pasetors::claims::{Claims, ClaimsValidationRules};
 use pasetors::keys::{AsymmetricPublicKey, AsymmetricSecretKey};
 use pasetors::public;
 use pasetors::token::UntrustedToken;
 use pasetors::version4::V4;
-use pasetors::Public;
 use serde::{Deserialize, Serialize};
 use zeroize::Zeroizing;
 
@@ -31,7 +31,9 @@ pub fn issue_signed_receipt(
     ed25519_pubkey_32: &[u8; 32],
     receipt: &PaymentReceiptClaims,
 ) -> Result<String, CryptoError> {
-    let derived_pub = SigningKey::from_bytes(ed25519_seed_32).verifying_key().to_bytes();
+    let derived_pub = SigningKey::from_bytes(ed25519_seed_32)
+        .verifying_key()
+        .to_bytes();
     if derived_pub != *ed25519_pubkey_32 {
         return Err(CryptoError::InvalidKey("Ed25519 seed/pubkey mismatch"));
     }
@@ -43,9 +45,17 @@ pub fn issue_signed_receipt(
 
     let mut claims = Claims::new().map_err(|_| CryptoError::InvalidReceipt)?;
     claims.non_expiring();
-    claims.issuer("cryptopay-gateway").map_err(|_| CryptoError::InvalidReceipt)?;
-    claims.subject(&receipt.invoice_id).map_err(|_| CryptoError::InvalidReceipt)?;
-    claims.add_additional("receipt", serde_json::to_value(receipt).map_err(|_| CryptoError::InvalidReceipt)?)
+    claims
+        .issuer("cryptopay-gateway")
+        .map_err(|_| CryptoError::InvalidReceipt)?;
+    claims
+        .subject(&receipt.invoice_id)
+        .map_err(|_| CryptoError::InvalidReceipt)?;
+    claims
+        .add_additional(
+            "receipt",
+            serde_json::to_value(receipt).map_err(|_| CryptoError::InvalidReceipt)?,
+        )
         .map_err(|_| CryptoError::InvalidReceipt)?;
 
     public::sign(&sk, &claims, None, Some(b"cryptopay-receipt-v1"))
@@ -87,7 +97,9 @@ pub fn issue_admin_session(
     if username.trim().is_empty() || ttl_secs == 0 || ttl_secs > 86_400 {
         return Err(CryptoError::InvalidReceipt);
     }
-    let derived_pub = SigningKey::from_bytes(ed25519_seed_32).verifying_key().to_bytes();
+    let derived_pub = SigningKey::from_bytes(ed25519_seed_32)
+        .verifying_key()
+        .to_bytes();
     if derived_pub != *ed25519_pubkey_32 {
         return Err(CryptoError::InvalidKey("Ed25519 seed/pubkey mismatch"));
     }
@@ -99,8 +111,12 @@ pub fn issue_admin_session(
 
     let mut claims = Claims::new_expires_in(&std::time::Duration::from_secs(ttl_secs))
         .map_err(|_| CryptoError::InvalidReceipt)?;
-    claims.issuer("cryptopay-admin").map_err(|_| CryptoError::InvalidReceipt)?;
-    claims.subject(username).map_err(|_| CryptoError::InvalidReceipt)?;
+    claims
+        .issuer("cryptopay-admin")
+        .map_err(|_| CryptoError::InvalidReceipt)?;
+    claims
+        .subject(username)
+        .map_err(|_| CryptoError::InvalidReceipt)?;
 
     public::sign(&sk, &claims, None, Some(b"cryptopay-admin-session-v1"))
         .map_err(|_| CryptoError::InvalidReceipt)
@@ -118,8 +134,14 @@ pub fn verify_admin_session(
     let mut rules = ClaimsValidationRules::new();
     rules.validate_issuer_with("cryptopay-admin");
 
-    let trusted = public::verify(&pk, &untrusted, &rules, None, Some(b"cryptopay-admin-session-v1"))
-        .map_err(|_| CryptoError::InvalidReceipt)?;
+    let trusted = public::verify(
+        &pk,
+        &untrusted,
+        &rules,
+        None,
+        Some(b"cryptopay-admin-session-v1"),
+    )
+    .map_err(|_| CryptoError::InvalidReceipt)?;
     let sub = trusted
         .payload_claims()
         .and_then(|c| c.get_claim("sub"))

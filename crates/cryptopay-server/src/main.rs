@@ -76,7 +76,10 @@ async fn async_main() -> Result<(), Box<dyn std::error::Error>> {
     let rpc_pools = default_mainnet_pools();
     let mut breakers = HashMap::with_capacity(rpc_pools.len());
     for (&chain, rpc_pool) in &rpc_pools {
-        breakers.insert(chain, ChainCircuitBreaker::new(chain, &rpc_pool.providers, 3, 60));
+        breakers.insert(
+            chain,
+            ChainCircuitBreaker::new(chain, &rpc_pool.providers, 3, 60),
+        );
     }
 
     let http_client = build_safe_http_client(Duration::from_secs(6))?;
@@ -85,12 +88,20 @@ async fn async_main() -> Result<(), Box<dyn std::error::Error>> {
     let dummy_argon2_phc = argon2_gate.hash_password(&dummy_secret).await?;
     let allowed_hosts: Vec<String> = std::env::var("CRYPTOPAY_ALLOWED_HOSTS")
         .ok()
-        .map(|s| s.split(',').map(|x| x.trim().to_owned()).filter(|x| !x.is_empty()).collect())
+        .map(|s| {
+            s.split(',')
+                .map(|x| x.trim().to_owned())
+                .filter(|x| !x.is_empty())
+                .collect()
+        })
         .unwrap_or_default();
     let pow_hmac_secret = load_or_derive_pow_secret(&keys.server_ed25519_seed);
-    let mut risk_config = RiskRuntimeConfig::production_default(allowed_hosts, pow_hmac_secret, dummy_argon2_phc);
+    let mut risk_config =
+        RiskRuntimeConfig::production_default(allowed_hosts, pow_hmac_secret, dummy_argon2_phc);
     let kyt_creds = load_optional_kyt_from_env(&mut risk_config)?;
-    let initial_bloom = repo::rebuild_bloom_from_pg(&pool).await.unwrap_or_else(|_| ThreatBloom::new());
+    let initial_bloom = repo::rebuild_bloom_from_pg(&pool)
+        .await
+        .unwrap_or_else(|_| ThreatBloom::new());
 
     let (sse_tx, _) = broadcast::channel(128);
     let state = Arc::new(AppState {
@@ -125,9 +136,12 @@ async fn async_main() -> Result<(), Box<dyn std::error::Error>> {
     let app = build_router(state);
     let listener = tokio::net::TcpListener::bind(bind_addr).await?;
     eprintln!("cryptopay-server listening on http://{bind_addr}");
-    axum::serve(listener, app.into_make_service_with_connect_info::<SocketAddr>())
-        .with_graceful_shutdown(shutdown_signal())
-        .await?;
+    axum::serve(
+        listener,
+        app.into_make_service_with_connect_info::<SocketAddr>(),
+    )
+    .with_graceful_shutdown(shutdown_signal())
+    .await?;
     Ok(())
 }
 
@@ -238,8 +252,13 @@ async fn refresh_zero_cex_oracles(state: &AppState, ton_twap: &mut TonDualDexTwa
 
     let mut refreshed_assets = std::collections::HashSet::new();
     for spec in CHAINLINK_FEEDS {
-        let Some(pool) = state.rpc_pools.get(&spec.chain) else { continue };
-        if let Ok(q) = fetch_chainlink_price_usd_micros(&state.http_client, &pool.providers, spec, now_unix).await {
+        let Some(pool) = state.rpc_pools.get(&spec.chain) else {
+            continue;
+        };
+        if let Ok(q) =
+            fetch_chainlink_price_usd_micros(&state.http_client, &pool.providers, spec, now_unix)
+                .await
+        {
             refreshed_assets.insert(spec.asset);
             quotes.insert(
                 spec.asset,
@@ -259,8 +278,13 @@ async fn refresh_zero_cex_oracles(state: &AppState, ton_twap: &mut TonDualDexTwa
         if refreshed_assets.contains(&spec.asset) {
             continue;
         }
-        let Some(pool) = state.rpc_pools.get(&spec.chain) else { continue };
-        if let Ok(q) = fetch_chainlink_price_usd_micros(&state.http_client, &pool.providers, spec, now_unix).await {
+        let Some(pool) = state.rpc_pools.get(&spec.chain) else {
+            continue;
+        };
+        if let Ok(q) =
+            fetch_chainlink_price_usd_micros(&state.http_client, &pool.providers, spec, now_unix)
+                .await
+        {
             refreshed_assets.insert(spec.asset);
             quotes.insert(
                 spec.asset,
@@ -268,7 +292,11 @@ async fn refresh_zero_cex_oracles(state: &AppState, ton_twap: &mut TonDualDexTwa
                     asset: spec.asset,
                     price_usd_micros: q.value,
                     updated_at_unix: now_unix,
-                    source: format!("chainlink_fb:{}:{}", spec.chain.as_str(), q.agreed_providers.join("+")),
+                    source: format!(
+                        "chainlink_fb:{}:{}",
+                        spec.chain.as_str(),
+                        q.agreed_providers.join("+")
+                    ),
                 },
             );
         }
@@ -276,8 +304,14 @@ async fn refresh_zero_cex_oracles(state: &AppState, ton_twap: &mut TonDualDexTwa
 
     if let Some(ton_pool) = state.rpc_pools.get(&Chain::Ton)
         && let (Some(tc), Some(ta)) = (
-            ton_pool.providers.iter().find(|p| p.name.contains("toncenter")),
-            ton_pool.providers.iter().find(|p| p.name.contains("tonapi")),
+            ton_pool
+                .providers
+                .iter()
+                .find(|p| p.name.contains("toncenter")),
+            ton_pool
+                .providers
+                .iter()
+                .find(|p| p.name.contains("tonapi")),
         )
         && let Ok((ston_p, dedust_p)) =
             fetch_ton_dual_dex_price_usd_micros(&state.http_client, &tc.url, &ta.url).await
@@ -294,14 +328,19 @@ async fn refresh_zero_cex_oracles(state: &AppState, ton_twap: &mut TonDualDexTwa
         );
     }
 
-    state.oracle.update(OracleSnapshot { quotes, refreshed_at_unix: now_unix });
+    state.oracle.update(OracleSnapshot {
+        quotes,
+        refreshed_at_unix: now_unix,
+    });
 }
 
 fn load_runtime_keys_from_env() -> Result<RuntimeKeys, Box<dyn std::error::Error>> {
     let merchant_root_ed25519_pubkey = decode_hex_32("CRYPTOPAY_MERCHANT_ROOT_PUBKEY_HEX")?;
     let bridge_ed25519_verifying_pubkey = decode_hex_32("CRYPTOPAY_BRIDGE_VERIFYING_PUBKEY_HEX")?;
     let server_ed25519_seed = Zeroizing::new(decode_hex_32("CRYPTOPAY_SERVER_ED25519_SEED_HEX")?);
-    let server_ed25519_pubkey = SigningKey::from_bytes(&server_ed25519_seed).verifying_key().to_bytes();
+    let server_ed25519_pubkey = SigningKey::from_bytes(&server_ed25519_seed)
+        .verifying_key()
+        .to_bytes();
 
     let share_a = Zeroizing::new(std::env::var("CRYPTOPAY_KEK_SHARE_A")?);
     let share_b = Zeroizing::new(std::env::var("CRYPTOPAY_KEK_SHARE_B")?);
@@ -309,7 +348,9 @@ fn load_runtime_keys_from_env() -> Result<RuntimeKeys, Box<dyn std::error::Error
 
     let public_base_url = std::env::var("CRYPTOPAY_PUBLIC_BASE_URL")
         .unwrap_or_else(|_| "http://127.0.0.1:8090".to_owned());
-    let webhook_target_url = std::env::var("CRYPTOPAY_WEBHOOK_URL").ok().filter(|s| !s.is_empty());
+    let webhook_target_url = std::env::var("CRYPTOPAY_WEBHOOK_URL")
+        .ok()
+        .filter(|s| !s.is_empty());
 
     Ok(RuntimeKeys {
         merchant_root_ed25519_pubkey,
@@ -343,13 +384,20 @@ fn load_optional_kyt_from_env(
     let kind = match trimmed.as_str() {
         "amlbot" => KytProviderKind::AmlBot,
         "misttrack" => KytProviderKind::MistTrack,
-        other => return Err(format!("unsupported CRYPTOPAY_KYT_PROVIDER '{other}' (expected amlbot|misttrack)").into()),
+        other => {
+            return Err(format!(
+                "unsupported CRYPTOPAY_KYT_PROVIDER '{other}' (expected amlbot|misttrack)"
+            )
+            .into());
+        }
     };
     let endpoint_url = std::env::var("CRYPTOPAY_KYT_ENDPOINT_URL")?;
     validate_public_url(&endpoint_url)?;
     let api_key = Zeroizing::new(std::env::var("CRYPTOPAY_KYT_API_KEY")?);
     if api_key.trim().is_empty() {
-        return Err("CRYPTOPAY_KYT_API_KEY cannot be empty when CRYPTOPAY_KYT_PROVIDER is set".into());
+        return Err(
+            "CRYPTOPAY_KYT_API_KEY cannot be empty when CRYPTOPAY_KYT_PROVIDER is set".into(),
+        );
     }
     risk_config.kyt_policy.enabled = true;
     if let Ok(min_raw) = std::env::var("CRYPTOPAY_KYT_MIN_USD_CENTS")
@@ -358,9 +406,16 @@ fn load_optional_kyt_from_env(
         risk_config.kyt_policy.min_usd_cents = min_cents;
     }
     if let Ok(skip_raw) = std::env::var("CRYPTOPAY_KYT_SKIP_VERIFIED_CEX") {
-        risk_config.kyt_policy.skip_verified_cex = !matches!(skip_raw.trim().to_ascii_lowercase().as_str(), "0" | "false" | "no");
+        risk_config.kyt_policy.skip_verified_cex = !matches!(
+            skip_raw.trim().to_ascii_lowercase().as_str(),
+            "0" | "false" | "no"
+        );
     }
-    Ok(Some(KytCredentials { kind, endpoint_url: endpoint_url.trim().to_owned(), api_key }))
+    Ok(Some(KytCredentials {
+        kind,
+        endpoint_url: endpoint_url.trim().to_owned(),
+        api_key,
+    }))
 }
 
 /// Bootstraps or rotates an Admin Console user (`cryptopay-server seed-admin --username <user>`).
@@ -374,10 +429,19 @@ async fn run_seed_admin(args: &[String]) -> Result<(), Box<dyn std::error::Error
             username = args[i + 1].trim().to_owned();
             i += 2;
         } else {
-            return Err(format!("unknown argument '{}' (usage: cryptopay-server seed-admin [--username <name>])", args[i]).into());
+            return Err(format!(
+                "unknown argument '{}' (usage: cryptopay-server seed-admin [--username <name>])",
+                args[i]
+            )
+            .into());
         }
     }
-    if username.is_empty() || username.len() > 64 || !username.chars().all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '-' | '.')) {
+    if username.is_empty()
+        || username.len() > 64
+        || !username
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '-' | '.'))
+    {
         return Err("username must be 1..=64 ASCII alphanumeric/._- characters".into());
     }
 
@@ -397,7 +461,10 @@ async fn run_seed_admin(args: &[String]) -> Result<(), Box<dyn std::error::Error
     let share_b = Zeroizing::new(std::env::var("CRYPTOPAY_KEK_SHARE_B")?);
     let split_kek = SplitMasterKek::combine(share_a.as_bytes(), share_b.as_bytes())?;
 
-    let pool = PgPoolOptions::new().max_connections(2).connect(&database_url).await?;
+    let pool = PgPoolOptions::new()
+        .max_connections(2)
+        .connect(&database_url)
+        .await?;
     repo::ensure_schema(&pool).await?;
 
     let phc = Argon2Gate::new().hash_password(&password).await?;
@@ -421,7 +488,9 @@ async fn shutdown_signal() {
     };
     #[cfg(unix)]
     let terminate = async {
-        if let Ok(mut sig) = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate()) {
+        if let Ok(mut sig) =
+            tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())
+        {
             sig.recv().await;
         }
     };

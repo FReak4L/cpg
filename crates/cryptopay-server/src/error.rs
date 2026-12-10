@@ -66,10 +66,30 @@ impl IntoResponse for ServerError {
                 Some(*retry_after_secs),
                 None,
             ),
-            Self::NotFound => (StatusCode::NOT_FOUND, ProblemCode::InvalidAddress, None, None),
-            Self::Unauthorized => (StatusCode::UNAUTHORIZED, ProblemCode::InvalidSignature, None, None),
-            Self::Conflict(_) => (StatusCode::CONFLICT, ProblemCode::InvalidStateTransition, None, None),
-            Self::BadRequest(_) => (StatusCode::BAD_REQUEST, ProblemCode::InvalidAddress, None, None),
+            Self::NotFound => (
+                StatusCode::NOT_FOUND,
+                ProblemCode::InvalidAddress,
+                None,
+                None,
+            ),
+            Self::Unauthorized => (
+                StatusCode::UNAUTHORIZED,
+                ProblemCode::InvalidSignature,
+                None,
+                None,
+            ),
+            Self::Conflict(_) => (
+                StatusCode::CONFLICT,
+                ProblemCode::InvalidStateTransition,
+                None,
+                None,
+            ),
+            Self::BadRequest(_) => (
+                StatusCode::BAD_REQUEST,
+                ProblemCode::InvalidAddress,
+                None,
+                None,
+            ),
             Self::Overloaded(_) => (
                 StatusCode::SERVICE_UNAVAILABLE,
                 ProblemCode::ChainTemporarilyUnavailable,
@@ -82,25 +102,61 @@ impl IntoResponse for ServerError {
                 None,
                 Some(*chain_name),
             ),
-            Self::AmlQuarantined => (StatusCode::FORBIDDEN, ProblemCode::AmlQuarantined, None, None),
-            Self::PowRequired => (StatusCode::UNAUTHORIZED, ProblemCode::PowRequired, None, None),
-            Self::OriginMismatch => (StatusCode::MISDIRECTED_REQUEST, ProblemCode::OriginMismatch, None, None),
-            Self::LinkUnavailable => (StatusCode::CONFLICT, ProblemCode::LinkExpiredOrRevoked, None, None),
+            Self::AmlQuarantined => (
+                StatusCode::FORBIDDEN,
+                ProblemCode::AmlQuarantined,
+                None,
+                None,
+            ),
+            Self::PowRequired => (
+                StatusCode::UNAUTHORIZED,
+                ProblemCode::PowRequired,
+                None,
+                None,
+            ),
+            Self::OriginMismatch => (
+                StatusCode::MISDIRECTED_REQUEST,
+                ProblemCode::OriginMismatch,
+                None,
+                None,
+            ),
+            Self::LinkUnavailable => (
+                StatusCode::CONFLICT,
+                ProblemCode::LinkExpiredOrRevoked,
+                None,
+                None,
+            ),
             Self::Risk(e) => match e {
-                RiskError::InvalidPow(_) => (StatusCode::UNAUTHORIZED, ProblemCode::PowRequired, None, None),
-                RiskError::OriginMismatch(_) => {
-                    (StatusCode::MISDIRECTED_REQUEST, ProblemCode::OriginMismatch, None, None)
-                }
-                RiskError::UnsafeInput(_) => (StatusCode::BAD_REQUEST, ProblemCode::InvalidAddress, None, None),
+                RiskError::InvalidPow(_) => (
+                    StatusCode::UNAUTHORIZED,
+                    ProblemCode::PowRequired,
+                    None,
+                    None,
+                ),
+                RiskError::OriginMismatch(_) => (
+                    StatusCode::MISDIRECTED_REQUEST,
+                    ProblemCode::OriginMismatch,
+                    None,
+                    None,
+                ),
+                RiskError::UnsafeInput(_) => (
+                    StatusCode::BAD_REQUEST,
+                    ProblemCode::InvalidAddress,
+                    None,
+                    None,
+                ),
                 RiskError::UpstreamUnavailable { .. } | RiskError::FeedTooLarge { .. } => (
                     StatusCode::SERVICE_UNAVAILABLE,
                     ProblemCode::ChainTemporarilyUnavailable,
                     Some(5),
                     None,
                 ),
-                RiskError::RngFailed => {
-                    (StatusCode::INTERNAL_SERVER_ERROR, ProblemCode::CryptoOperationFailed, None, None)
-                }
+                RiskError::RngFailed => (
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    ProblemCode::CryptoOperationFailed,
+                    None,
+                    None,
+                ),
             },
             Self::Types(e) => (StatusCode::BAD_REQUEST, e.problem_code(), None, None),
             Self::Crypto(e) => {
@@ -147,7 +203,8 @@ impl IntoResponse for ServerError {
         if let Some(secs) = retry_after
             && let Ok(hv) = secs.to_string().parse()
         {
-            resp.headers_mut().insert(axum::http::header::RETRY_AFTER, hv);
+            resp.headers_mut()
+                .insert(axum::http::header::RETRY_AFTER, hv);
         }
         resp
     }

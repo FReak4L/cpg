@@ -42,7 +42,7 @@ const fn is_forbidden_v4(v4: Ipv4Addr) -> bool {
         || (o[0] == 203 && o[1] == 0 && o[2] == 113)    // TEST-NET-3
         || v4.is_multicast()                            // 224.0.0.0/4
         || v4.is_broadcast()                            // 255.255.255.255
-        || o[0] >= 240                                  // 240.0.0.0/4 reserved
+        || o[0] >= 240 // 240.0.0.0/4 reserved
 }
 
 const fn is_forbidden_v6(v6: Ipv6Addr) -> bool {
@@ -54,7 +54,7 @@ const fn is_forbidden_v6(v6: Ipv6Addr) -> bool {
         || (segs[0] & 0xffc0) == 0xfe80                 // fe80::/10 link-local
         || (segs[0] & 0xffc0) == 0xfec0                 // fec0::/10 deprecated site-local
         || (segs[0] == 0x2001 && segs[1] == 0x0db8)     // 2001:db8::/32 documentation
-        || (segs[0] == 0x0064 && segs[1] == 0xff9b)     // 64:ff9b::/96 NAT64 well-known prefix
+        || (segs[0] == 0x0064 && segs[1] == 0xff9b) // 64:ff9b::/96 NAT64 well-known prefix
 }
 
 /// Validates an admin-configured RPC or webhook URL **pre-DNS**:
@@ -65,10 +65,16 @@ pub fn validate_public_url(url_str: &str) -> Result<Url, ChainError> {
     let url = Url::parse(url_str.trim()).map_err(|_| ChainError::InvalidUrl("malformed URL"))?;
     match url.scheme() {
         "https" | "wss" => {}
-        _ => return Err(ChainError::InvalidUrl("only https:// and wss:// schemes are allowed")),
+        _ => {
+            return Err(ChainError::InvalidUrl(
+                "only https:// and wss:// schemes are allowed",
+            ));
+        }
     }
     if !url.username().is_empty() || url.password().is_some() {
-        return Err(ChainError::InvalidUrl("embedded URL credentials are forbidden"));
+        return Err(ChainError::InvalidUrl(
+            "embedded URL credentials are forbidden",
+        ));
     }
     let Some(host_str) = url.host_str() else {
         return Err(ChainError::InvalidUrl("URL missing host"));
@@ -82,7 +88,9 @@ pub fn validate_public_url(url_str: &str) -> Result<Url, ChainError> {
         || tld == "internal"
         || lower.ends_with(".home.arpa")
     {
-        return Err(ChainError::SsrfBlocked(format!("forbidden internal hostname '{host_str}'")));
+        return Err(ChainError::SsrfBlocked(format!(
+            "forbidden internal hostname '{host_str}'"
+        )));
     }
 
     // Check IPv4 & IPv6 literals directly (strip brackets on IPv6 literals)
@@ -90,7 +98,9 @@ pub fn validate_public_url(url_str: &str) -> Result<Url, ChainError> {
     if let Ok(ip) = stripped.parse::<IpAddr>()
         && is_forbidden_ip(ip)
     {
-        return Err(ChainError::SsrfBlocked(format!("forbidden IP literal '{ip}'")));
+        return Err(ChainError::SsrfBlocked(format!(
+            "forbidden IP literal '{ip}'"
+        )));
     }
     Ok(url)
 }
@@ -147,11 +157,10 @@ pub async fn read_bounded_json(
         return Err(ChainError::ResponseTooLarge { max_bytes });
     }
     let mut buf = Vec::with_capacity(4096);
-    while let Some(chunk) = resp
-        .chunk()
-        .await
-        .map_err(|e| ChainError::RpcTransport { provider: provider.to_owned(), detail: e.to_string() })?
-    {
+    while let Some(chunk) = resp.chunk().await.map_err(|e| ChainError::RpcTransport {
+        provider: provider.to_owned(),
+        detail: e.to_string(),
+    })? {
         if buf.len().saturating_add(chunk.len()) > max_bytes {
             return Err(ChainError::ResponseTooLarge { max_bytes });
         }
@@ -210,7 +219,10 @@ mod tests {
             "https://user:pass@eth.drpc.org",
         ];
         for bad in bad_urls {
-            assert!(validate_public_url(bad).is_err(), "MUST block SSRF URL: {bad}");
+            assert!(
+                validate_public_url(bad).is_err(),
+                "MUST block SSRF URL: {bad}"
+            );
         }
 
         assert!(validate_public_url("https://eth.drpc.org").is_ok());
@@ -224,6 +236,9 @@ mod tests {
         let resolver = SsrfSafeDnsResolver;
         let name: Name = "localhost".parse().unwrap();
         let res = resolver.resolve(name).await;
-        assert!(res.is_err(), "post-DNS resolver MUST reject localhost resolving to 127.0.0.1/::1");
+        assert!(
+            res.is_err(),
+            "post-DNS resolver MUST reject localhost resolving to 127.0.0.1/::1"
+        );
     }
 }

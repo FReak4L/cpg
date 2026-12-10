@@ -46,24 +46,24 @@ pub const CHAINLINK_FEEDS: &[ChainlinkFeedSpec] = &[
         aggregator_address: "0x5f4eC3Df9cbd43714FE2740f5E3616155c5b8419",
         feed_decimals: 8,
         max_stale_secs: 3_900,
-        min_usd_micros: 100_000_000,      // $100
-        max_usd_micros: 100_000_000_000,  // $100,000
+        min_usd_micros: 100_000_000,     // $100
+        max_usd_micros: 100_000_000_000, // $100,000
     },
     ChainlinkFeedSpec {
         asset: Asset::Usdt,
         chain: Chain::Ethereum,
         aggregator_address: "0x3E7d1eAB13ad0104d2750B8863b489D65364e32D",
         feed_decimals: 8,
-        max_stale_secs: 86_700,           // 24h mainnet heartbeat + 5m grace
-        min_usd_micros: 950_000,          // $0.95 depeg circuit breaker
-        max_usd_micros: 1_050_000,        // $1.05 depeg circuit breaker
+        max_stale_secs: 86_700,    // 24h mainnet heartbeat + 5m grace
+        min_usd_micros: 950_000,   // $0.95 depeg circuit breaker
+        max_usd_micros: 1_050_000, // $1.05 depeg circuit breaker
     },
     ChainlinkFeedSpec {
         asset: Asset::Usdc,
         chain: Chain::Ethereum,
         aggregator_address: "0x8fFfFfd4AfB6115b954Bd326cbe7B4BA576818f6",
         feed_decimals: 8,
-        max_stale_secs: 86_700,           // 24h mainnet heartbeat + 5m grace
+        max_stale_secs: 86_700, // 24h mainnet heartbeat + 5m grace
         min_usd_micros: 950_000,
         max_usd_micros: 1_050_000,
     },
@@ -72,18 +72,18 @@ pub const CHAINLINK_FEEDS: &[ChainlinkFeedSpec] = &[
         chain: Chain::Bsc,
         aggregator_address: "0x0567F2323251f0Aab15c8dFb1967E4e8A7D42aeE",
         feed_decimals: 8,
-        max_stale_secs: 3_900,            // Native BSC feed updates every ~27s
-        min_usd_micros: 20_000_000,       // $20
-        max_usd_micros: 20_000_000_000,   // $20,000
+        max_stale_secs: 3_900,          // Native BSC feed updates every ~27s
+        min_usd_micros: 20_000_000,     // $20
+        max_usd_micros: 20_000_000_000, // $20,000
     },
     ChainlinkFeedSpec {
         asset: Asset::Trx,
         chain: Chain::Bsc,
         aggregator_address: "0xF4C5e535756D11994fCBB12Ba8adD0192D9b88be",
         feed_decimals: 8,
-        max_stale_secs: 3_900,            // Native BSC feed updates every ~60s
-        min_usd_micros: 10_000,           // $0.01
-        max_usd_micros: 50_000_000,       // $50
+        max_stale_secs: 3_900,      // Native BSC feed updates every ~60s
+        min_usd_micros: 10_000,     // $0.01
+        max_usd_micros: 50_000_000, // $50
     },
 ];
 
@@ -140,16 +140,23 @@ pub struct ChainlinkRoundData {
 
 /// Strictly decodes the 160-byte ABI response of `latestRoundData()` (`0xfeaf968c`).
 /// Rejects malformed lengths or overflowing upper ABI bytes.
-pub fn decode_chainlink_latest_round_data(hex_result: &str) -> Result<ChainlinkRoundData, ChainError> {
+pub fn decode_chainlink_latest_round_data(
+    hex_result: &str,
+) -> Result<ChainlinkRoundData, ChainError> {
     let trimmed = hex_result.trim();
     let body = trimmed
         .strip_prefix("0x")
         .or_else(|| trimmed.strip_prefix("0X"))
-        .ok_or(ChainError::InvalidAbiData("Chainlink result missing 0x prefix"))?;
+        .ok_or(ChainError::InvalidAbiData(
+            "Chainlink result missing 0x prefix",
+        ))?;
     if body.len() != 320 {
-        return Err(ChainError::InvalidAbiData("Chainlink latestRoundData must be exactly 160 bytes"));
+        return Err(ChainError::InvalidAbiData(
+            "Chainlink latestRoundData must be exactly 160 bytes",
+        ));
     }
-    let bytes = hex::decode(body).map_err(|_| ChainError::InvalidAbiData("invalid Chainlink hex"))?;
+    let bytes =
+        hex::decode(body).map_err(|_| ChainError::InvalidAbiData("invalid Chainlink hex"))?;
 
     let round_id = decode_abi_u128(&bytes[0..32])?;
     let answer = decode_abi_i128(&bytes[32..64])?;
@@ -157,7 +164,13 @@ pub fn decode_chainlink_latest_round_data(hex_result: &str) -> Result<ChainlinkR
     let updated_at = decode_abi_u64(&bytes[96..128])?;
     let answered_in_round = decode_abi_u128(&bytes[128..160])?;
 
-    Ok(ChainlinkRoundData { round_id, answer, started_at, updated_at, answered_in_round })
+    Ok(ChainlinkRoundData {
+        round_id,
+        answer,
+        started_at,
+        updated_at,
+        answered_in_round,
+    })
 }
 
 /// Enforces the **Chainlink 4-Check Security Rule** and converts to integer USD micros (`10^6`):
@@ -171,27 +184,40 @@ pub fn validate_chainlink_round(
     now_unix: u64,
 ) -> Result<u128, ChainError> {
     if round.answer <= 0 {
-        return Err(ChainError::OracleInvalidRound("non-positive Chainlink answer"));
+        return Err(ChainError::OracleInvalidRound(
+            "non-positive Chainlink answer",
+        ));
     }
     if round.updated_at == 0 {
-        return Err(ChainError::OracleInvalidRound("Chainlink updated_at is zero"));
+        return Err(ChainError::OracleInvalidRound(
+            "Chainlink updated_at is zero",
+        ));
     }
     if round.answered_in_round < round.round_id {
-        return Err(ChainError::OracleInvalidRound("stale incomplete round (answered_in_round < round_id)"));
+        return Err(ChainError::OracleInvalidRound(
+            "stale incomplete round (answered_in_round < round_id)",
+        ));
     }
     if round.updated_at > now_unix.saturating_add(300) {
-        return Err(ChainError::OracleInvalidRound("Chainlink updated_at is implausibly in the future"));
+        return Err(ChainError::OracleInvalidRound(
+            "Chainlink updated_at is implausibly in the future",
+        ));
     }
     let age_secs = now_unix.saturating_sub(round.updated_at);
     if age_secs > spec.max_stale_secs {
-        return Err(ChainError::OracleStale { age_secs, max_secs: spec.max_stale_secs });
+        return Err(ChainError::OracleStale {
+            age_secs,
+            max_secs: spec.max_stale_secs,
+        });
     }
 
     let raw_pos = u128::try_from(round.answer)
         .map_err(|_| ChainError::OracleInvalidRound("answer sign conversion failed"))?;
     let usd_micros = scale_to_usd_micros(raw_pos, spec.feed_decimals)?;
     if !(spec.min_usd_micros..=spec.max_usd_micros).contains(&usd_micros) {
-        return Err(ChainError::OracleOutOfBounds("Chainlink price outside configured safety corridor"));
+        return Err(ChainError::OracleOutOfBounds(
+            "Chainlink price outside configured safety corridor",
+        ));
     }
     Ok(usd_micros)
 }
@@ -218,9 +244,13 @@ fn scale_to_usd_micros(raw: u128, feed_decimals: u8) -> Result<u128, ChainError>
 
 /// Parses `STON.fi get_pool_data` Toncenter v3 stack (`stack[0] = USDT_6`, `stack[1] = TON_9`)
 /// and returns `(ton_price_usd_micros, usdt_reserve_atomic)` using pure `u128` integer math.
-pub fn parse_stonfi_pool_data_usd_micros(stack: &[serde_json::Value]) -> Result<(u128, u128), ChainError> {
+pub fn parse_stonfi_pool_data_usd_micros(
+    stack: &[serde_json::Value],
+) -> Result<(u128, u128), ChainError> {
     if stack.len() < 2 {
-        return Err(ChainError::InvalidAbiData("STON.fi get_pool_data stack has < 2 elements"));
+        return Err(ChainError::InvalidAbiData(
+            "STON.fi get_pool_data stack has < 2 elements",
+        ));
     }
     let reserve_usdt = parse_ton_stack_num(&stack[0])?;
     let reserve_ton = parse_ton_stack_num(&stack[1])?;
@@ -229,27 +259,41 @@ pub fn parse_stonfi_pool_data_usd_micros(stack: &[serde_json::Value]) -> Result<
 
 /// Parses `DeDust get_reserves` Toncenter v3 stack (`stack[0] = TON_9`, `stack[1] = USDT_6`)
 /// and returns `(ton_price_usd_micros, usdt_reserve_atomic)` using pure `u128` integer math.
-pub fn parse_dedust_reserves_usd_micros(stack: &[serde_json::Value]) -> Result<(u128, u128), ChainError> {
+pub fn parse_dedust_reserves_usd_micros(
+    stack: &[serde_json::Value],
+) -> Result<(u128, u128), ChainError> {
     if stack.len() < 2 {
-        return Err(ChainError::InvalidAbiData("DeDust get_reserves stack has < 2 elements"));
+        return Err(ChainError::InvalidAbiData(
+            "DeDust get_reserves stack has < 2 elements",
+        ));
     }
     let reserve_ton = parse_ton_stack_num(&stack[0])?;
     let reserve_usdt = parse_ton_stack_num(&stack[1])?;
     ton_price_from_reserves(reserve_usdt, reserve_ton)
 }
 
-fn ton_price_from_reserves(reserve_usdt_6: u128, reserve_ton_9: u128) -> Result<(u128, u128), ChainError> {
+fn ton_price_from_reserves(
+    reserve_usdt_6: u128,
+    reserve_ton_9: u128,
+) -> Result<(u128, u128), ChainError> {
     if reserve_ton_9 == 0 || reserve_usdt_6 < MIN_TON_POOL_USDT_RESERVE_ATOMIC {
-        return Err(ChainError::OracleOutOfBounds("TON DEX pool liquidity below safety floor"));
+        return Err(ChainError::OracleOutOfBounds(
+            "TON DEX pool liquidity below safety floor",
+        ));
     }
     // Price(USD) = (reserve_usdt / 10^6) / (reserve_ton / 10^9) = (reserve_usdt * 10^3) / reserve_ton.
     // Price(USD micros = 10^6) = (reserve_usdt * 10^9) / reserve_ton!
-    let numerator = reserve_usdt_6
-        .checked_mul(1_000_000_000)
-        .ok_or(ChainError::OracleOutOfBounds("TON DEX reserve numerator overflow"))?;
+    let numerator =
+        reserve_usdt_6
+            .checked_mul(1_000_000_000)
+            .ok_or(ChainError::OracleOutOfBounds(
+                "TON DEX reserve numerator overflow",
+            ))?;
     let price_usd_micros = numerator / reserve_ton_9;
     if !(50_000..=100_000_000).contains(&price_usd_micros) {
-        return Err(ChainError::OracleOutOfBounds("TON DEX price outside $0.05..$100 sanity band"));
+        return Err(ChainError::OracleOutOfBounds(
+            "TON DEX price outside $0.05..$100 sanity band",
+        ));
     }
     Ok((price_usd_micros, reserve_usdt_6))
 }
@@ -261,7 +305,10 @@ fn parse_ton_stack_num(item: &serde_json::Value) -> Result<u128, ChainError> {
         .and_then(serde_json::Value::as_str)
         .ok_or(ChainError::InvalidAbiData("missing TON stack num value"))?;
     let trimmed = val_str.trim();
-    if let Some(hex_body) = trimmed.strip_prefix("0x").or_else(|| trimmed.strip_prefix("0X")) {
+    if let Some(hex_body) = trimmed
+        .strip_prefix("0x")
+        .or_else(|| trimmed.strip_prefix("0X"))
+    {
         u128::from_str_radix(hex_body, 16)
             .map_err(|_| ChainError::InvalidAbiData("invalid hex TON stack num"))
     } else {
@@ -281,7 +328,9 @@ pub struct TonDualDexTwap {
 
 impl TonDualDexTwap {
     pub fn new() -> Self {
-        Self { samples: VecDeque::with_capacity(TON_TWAP_WINDOW) }
+        Self {
+            samples: VecDeque::with_capacity(TON_TWAP_WINDOW),
+        }
     }
 
     /// Validates cross-DEX spread (`<= 150 bps`), records the midpoint sample, and returns the
@@ -305,7 +354,10 @@ impl TonDualDexTwap {
         )
         .unwrap_or(u64::MAX);
         if spread_bps > MAX_DEX_SPREAD_BPS {
-            return Err(ChainError::OracleSpreadTooWide { spread_bps, max_bps: MAX_DEX_SPREAD_BPS });
+            return Err(ChainError::OracleSpreadTooWide {
+                spread_bps,
+                max_bps: MAX_DEX_SPREAD_BPS,
+            });
         }
 
         let midpoint = min_p + (diff / 2);
@@ -357,7 +409,9 @@ impl Default for OracleStore {
 
 impl OracleStore {
     pub fn new() -> Self {
-        Self { inner: ArcSwap::from_pointee(OracleSnapshot::default()) }
+        Self {
+            inner: ArcSwap::from_pointee(OracleSnapshot::default()),
+        }
     }
 
     pub fn update(&self, snapshot: OracleSnapshot) {
@@ -379,10 +433,15 @@ impl OracleStore {
         let quote = snap
             .quotes
             .get(&asset)
-            .ok_or(ChainError::OracleOutOfBounds("asset missing from oracle snapshot"))?;
+            .ok_or(ChainError::OracleOutOfBounds(
+                "asset missing from oracle snapshot",
+            ))?;
         let age_secs = now_unix.saturating_sub(quote.updated_at_unix);
         if age_secs > max_cache_age_secs {
-            return Err(ChainError::OracleStale { age_secs, max_secs: max_cache_age_secs });
+            return Err(ChainError::OracleStale {
+                age_secs,
+                max_secs: max_cache_age_secs,
+            });
         }
         Ok(quote.price_usd_micros)
     }
@@ -415,9 +474,15 @@ pub async fn fetch_chainlink_price_usd_micros(
                 .json(&payload)
                 .send()
                 .await
-                .map_err(|e| ChainError::RpcTransport { provider: ep.name.clone(), detail: e.to_string() })?
+                .map_err(|e| ChainError::RpcTransport {
+                    provider: ep.name.clone(),
+                    detail: e.to_string(),
+                })?
                 .error_for_status()
-                .map_err(|e| ChainError::RpcTransport { provider: ep.name.clone(), detail: e.to_string() })?;
+                .map_err(|e| ChainError::RpcTransport {
+                    provider: ep.name.clone(),
+                    detail: e.to_string(),
+                })?;
             let resp = read_bounded_json(raw_resp, &ep.name, MAX_RPC_RESPONSE_BYTES).await?;
             let result_hex = resp
                 .get("result")
@@ -439,7 +504,10 @@ pub async fn fetch_ton_dual_dex_price_usd_micros(
     toncenter_v3_base_url: &str,
     tonapi_v2_base_url: &str,
 ) -> Result<(u128, u128), ChainError> {
-    let ston_url = format!("{}/runGetMethod", toncenter_v3_base_url.trim_end_matches('/'));
+    let ston_url = format!(
+        "{}/runGetMethod",
+        toncenter_v3_base_url.trim_end_matches('/')
+    );
     let dedust_url = format!(
         "{}/blockchain/accounts/{DEDUST_TON_USDT_POOL}/methods/get_reserves",
         tonapi_v2_base_url.trim_end_matches('/')
@@ -453,20 +521,42 @@ pub async fn fetch_ton_dual_dex_price_usd_micros(
 
     let (ston_reply, dedust_reply) = tokio::join!(ston_call.send(), dedust_call.send());
     let ston_http = ston_reply
-        .map_err(|e| ChainError::RpcTransport { provider: "toncenter_stonfi".to_owned(), detail: e.to_string() })?
+        .map_err(|e| ChainError::RpcTransport {
+            provider: "toncenter_stonfi".to_owned(),
+            detail: e.to_string(),
+        })?
         .error_for_status()
-        .map_err(|e| ChainError::RpcTransport { provider: "toncenter_stonfi".to_owned(), detail: e.to_string() })?;
-    let ston_json = read_bounded_json(ston_http, "toncenter_stonfi", MAX_RPC_RESPONSE_BYTES).await?;
+        .map_err(|e| ChainError::RpcTransport {
+            provider: "toncenter_stonfi".to_owned(),
+            detail: e.to_string(),
+        })?;
+    let ston_json =
+        read_bounded_json(ston_http, "toncenter_stonfi", MAX_RPC_RESPONSE_BYTES).await?;
     let dedust_http = dedust_reply
-        .map_err(|e| ChainError::RpcTransport { provider: "tonapi_dedust".to_owned(), detail: e.to_string() })?
+        .map_err(|e| ChainError::RpcTransport {
+            provider: "tonapi_dedust".to_owned(),
+            detail: e.to_string(),
+        })?
         .error_for_status()
-        .map_err(|e| ChainError::RpcTransport { provider: "tonapi_dedust".to_owned(), detail: e.to_string() })?;
-    let dedust_json = read_bounded_json(dedust_http, "tonapi_dedust", MAX_RPC_RESPONSE_BYTES).await?;
+        .map_err(|e| ChainError::RpcTransport {
+            provider: "tonapi_dedust".to_owned(),
+            detail: e.to_string(),
+        })?;
+    let dedust_json =
+        read_bounded_json(dedust_http, "tonapi_dedust", MAX_RPC_RESPONSE_BYTES).await?;
 
-    if ston_json.get("exit_code").and_then(serde_json::Value::as_i64) != Some(0)
-        || dedust_json.get("exit_code").and_then(serde_json::Value::as_i64) != Some(0)
+    if ston_json
+        .get("exit_code")
+        .and_then(serde_json::Value::as_i64)
+        != Some(0)
+        || dedust_json
+            .get("exit_code")
+            .and_then(serde_json::Value::as_i64)
+            != Some(0)
     {
-        return Err(ChainError::InvalidAbiData("TON DEX get-method returned non-zero exit_code"));
+        return Err(ChainError::InvalidAbiData(
+            "TON DEX get-method returned non-zero exit_code",
+        ));
     }
     let ston_stack = ston_json
         .get("stack")
@@ -504,8 +594,13 @@ fn decode_abi_i128(word: &[u8]) -> Result<i128, ChainError> {
     if word.len() != 32 {
         return Err(ChainError::InvalidAbiData("ABI int256 word != 32 bytes"));
     }
-    let sign_byte = if word[0] & 0x80 != 0 { 0xff_u8 } else { 0x00_u8 };
-    if word[..16].iter().any(|&b| b != sign_byte) || ((word[16] & 0x80 != 0) != (sign_byte == 0xff)) {
+    let sign_byte = if word[0] & 0x80 != 0 {
+        0xff_u8
+    } else {
+        0x00_u8
+    };
+    if word[..16].iter().any(|&b| b != sign_byte) || ((word[16] & 0x80 != 0) != (sign_byte == 0xff))
+    {
         return Err(ChainError::InvalidAbiData("ABI int256 exceeds i128 range"));
     }
     let mut buf = [0_u8; 16];
@@ -551,8 +646,16 @@ mod tests {
                 source: "chainlink:2of2".to_owned(),
             },
         );
-        store.update(OracleSnapshot { quotes, refreshed_at_unix: 1_795_978_000 });
-        assert_eq!(store.get_fresh_price(Asset::Eth, 1_795_978_050, 120).unwrap(), 1_670_260_700);
+        store.update(OracleSnapshot {
+            quotes,
+            refreshed_at_unix: 1_795_978_000,
+        });
+        assert_eq!(
+            store
+                .get_fresh_price(Asset::Eth, 1_795_978_050, 120)
+                .unwrap(),
+            1_670_260_700
+        );
         assert!(matches!(
             store.get_fresh_price(Asset::Eth, 1_795_978_500, 120),
             Err(ChainError::OracleStale { .. })

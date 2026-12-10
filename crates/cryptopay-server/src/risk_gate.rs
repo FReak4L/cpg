@@ -67,7 +67,9 @@ pub fn verify_checkout_envelope(
     expected_atomic: &str,
     sig_hex: &str,
 ) -> bool {
-    let Ok(vk) = VerifyingKey::from_bytes(server_ed25519_pubkey) else { return false };
+    let Ok(vk) = VerifyingKey::from_bytes(server_ed25519_pubkey) else {
+        return false;
+    };
     let mut sig_bytes = [0_u8; 64];
     if hex::decode_to_slice(sig_hex.trim(), &mut sig_bytes).is_err() {
         return false;
@@ -94,7 +96,14 @@ fn checkout_envelope_digest(
 ) -> [u8; 32] {
     let mut h = Sha256::new();
     h.update(CHECKOUT_DOMAIN);
-    for field in [invoice_id, canonical_origin, deposit_address, chain, asset, expected_atomic] {
+    for field in [
+        invoice_id,
+        canonical_origin,
+        deposit_address,
+        chain,
+        asset,
+        expected_atomic,
+    ] {
         let len_u32 = u32::try_from(field.len()).unwrap_or(u32::MAX);
         h.update(len_u32.to_be_bytes());
         h.update(field.as_bytes());
@@ -116,7 +125,13 @@ pub fn sign_create_attestation(
     let cents_str = base_usd_cents.to_string();
     let mut h = Sha256::new();
     h.update(CREATE_ATTEST_DOMAIN);
-    for field in [external_order_id, invoice_id, checkout_url, cents_str.as_str(), merchant_root_pubkey_hex] {
+    for field in [
+        external_order_id,
+        invoice_id,
+        checkout_url,
+        cents_str.as_str(),
+        merchant_root_pubkey_hex,
+    ] {
         let len_u32 = u32::try_from(field.len()).unwrap_or(u32::MAX);
         h.update(len_u32.to_be_bytes());
         h.update(field.as_bytes());
@@ -128,7 +143,10 @@ pub fn sign_create_attestation(
 
 /// Signs the canonical Clean-Sweep manifest JSON payload with the server's Ed25519 key
 /// (verified offline by `cryptopay-offline-keygen verify-sweep-manifest` before sweeping to Clean Cold Vault!).
-pub fn sign_sweep_manifest(server_ed25519_seed: &[u8; 32], canonical_payload_json: &[u8]) -> String {
+pub fn sign_sweep_manifest(
+    server_ed25519_seed: &[u8; 32],
+    canonical_payload_json: &[u8],
+) -> String {
     let digest = sweep_manifest_digest(canonical_payload_json);
     let sk = SigningKey::from_bytes(server_ed25519_seed);
     hex::encode(sk.sign(&digest).to_bytes())
@@ -140,7 +158,9 @@ pub fn verify_sweep_manifest(
     canonical_payload_json: &[u8],
     sig_hex: &str,
 ) -> bool {
-    let Ok(vk) = VerifyingKey::from_bytes(server_ed25519_pubkey) else { return false };
+    let Ok(vk) = VerifyingKey::from_bytes(server_ed25519_pubkey) else {
+        return false;
+    };
     let mut sig_bytes = [0_u8; 64];
     if hex::decode_to_slice(sig_hex.trim(), &mut sig_bytes).is_err() {
         return false;
@@ -180,12 +200,23 @@ pub async fn evaluate_deposit_risk(
     let mut onchain = OnChainRiskSignals::default();
     let mut behavioral = BehavioralRiskSignals::default();
     let mut sources: Vec<String> = Vec::new();
-    let chain_family = if chain.is_evm() { "evm" } else if chain == Chain::Tron { "tron" } else { "ton" };
-    let usd_cents = inv.map_or(0_u64, |i| u64::try_from(i.quoted_usd_cents.max(0)).unwrap_or(0));
+    let chain_family = if chain.is_evm() {
+        "evm"
+    } else if chain == Chain::Tron {
+        "tron"
+    } else {
+        "ton"
+    };
+    let usd_cents = inv.map_or(0_u64, |i| {
+        u64::try_from(i.quoted_usd_cents.max(0)).unwrap_or(0)
+    });
 
     if let Some(sender) = sender_addr.map(str::trim).filter(|s| !s.is_empty()) {
         // 1. Local 256 KiB Bloom + PG16 `threat_addresses` confirmation
-        let bloom_hit = state.threat_bloom.load().might_contain_address(chain_family, sender);
+        let bloom_hit = state
+            .threat_bloom
+            .load()
+            .might_contain_address(chain_family, sender);
         if let Some((cat, src)) = if bloom_hit {
             repo::lookup_threat_address(&state.pool, chain_family, sender).await?
         } else {
@@ -212,7 +243,9 @@ pub async fn evaluate_deposit_risk(
 
         // 3. Live zero-key on-chain Chainalysis / USDT / USDC / TRON / TON probers
         if state.risk_config.enable_live_onchain_screening {
-            let res = screen_sender_onchain(&state.http_client, &state.rpc_pools, chain, asset, sender).await;
+            let res =
+                screen_sender_onchain(&state.http_client, &state.rpc_pools, chain, asset, sender)
+                    .await;
             sources.extend(res.checked_sources.clone());
             if res.is_sanctioned {
                 onchain.sanctioned = true;
@@ -229,14 +262,16 @@ pub async fn evaluate_deposit_risk(
             {
                 onchain.fresh_bridge_funded_high_value = true;
             }
-            if res.all_critical_checks_failed() && state.risk_config.fail_closed_on_screening_outage {
+            if res.all_critical_checks_failed() && state.risk_config.fail_closed_on_screening_outage
+            {
                 onchain.onchain_screening_degraded = true;
             }
         }
 
         // 4. Free GoPlus 20-flag API (graceful degrade on timeout/429)
         if let Some(ref gp_base) = state.risk_config.goplus_base_url
-            && let Ok(gp) = query_goplus_address_security(&state.http_client, gp_base, chain, sender).await
+            && let Ok(gp) =
+                query_goplus_address_security(&state.http_client, gp_base, chain, sender).await
         {
             sources.push("goplus_address_security".to_owned());
             onchain.goplus_severe_flags = gp.severe_count;
@@ -244,9 +279,13 @@ pub async fn evaluate_deposit_risk(
         }
 
         // 5. Optional Commercial KYT Plugin (ONLY when enabled + above floor + not allowlisted CEX)
-        if should_invoke_commercial_kyt(&state.risk_config.kyt_policy, usd_cents, onchain.verified_cex_sender)
-            && let Some(ref creds) = *state.kyt_credentials.read().await
-            && let Ok(rep) = query_commercial_kyt(&state.http_client, creds, chain, sender, tx_hash).await
+        if should_invoke_commercial_kyt(
+            &state.risk_config.kyt_policy,
+            usd_cents,
+            onchain.verified_cex_sender,
+        ) && let Some(ref creds) = *state.kyt_credentials.read().await
+            && let Ok(rep) =
+                query_commercial_kyt(&state.http_client, creds, chain, sender, tx_hash).await
         {
             sources.push(format!("commercial_kyt:{}", rep.provider));
             onchain.commercial_kyt_score = Some(rep.risk_score_0_100);
@@ -267,11 +306,15 @@ pub async fn evaluate_deposit_risk(
         {
             behavioral.creator_payer_ip_mismatch = true;
         }
-        behavioral.rapid_abandoned_invoices = repo::count_recent_unpaid_by_ip(&state.pool, &payer_hash).await?;
+        behavioral.rapid_abandoned_invoices =
+            repo::count_recent_unpaid_by_ip(&state.pool, &payer_hash).await?;
     }
 
     if let (Some(invoice), Some(rec)) = (inv, received_atomic)
-        && let Some(exp) = invoice.expected_atomic.as_deref().and_then(|s| s.parse::<u128>().ok())
+        && let Some(exp) = invoice
+            .expected_atomic
+            .as_deref()
+            .and_then(|s| s.parse::<u128>().ok())
         && exp > 0
         && rec.saturating_mul(100) > exp.saturating_mul(120)
     {
@@ -302,8 +345,12 @@ pub async fn screen_and_settle_transfer(
     )
     .await?;
 
-    let now_unix = u64::try_from(time::OffsetDateTime::now_utc().unix_timestamp().max(0)).unwrap_or(0);
-    let current_oracle_price = state.oracle.get_fresh_price(transfer.asset, now_unix, 3600).ok();
+    let now_unix =
+        u64::try_from(time::OffsetDateTime::now_utc().unix_timestamp().max(0)).unwrap_or(0);
+    let current_oracle_price = state
+        .oracle
+        .get_fresh_price(transfer.asset, now_unix, 3600)
+        .ok();
 
     repo::settle_transfer_with_risk_tx(
         &state.pool,

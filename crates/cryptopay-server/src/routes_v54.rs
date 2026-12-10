@@ -12,20 +12,20 @@ use axum::extract::{Path, Query, Request, State};
 use axum::http::header::{self, HeaderMap};
 use axum::middleware::Next;
 use axum::response::{IntoResponse, Response};
-use time::OffsetDateTime;
 use cryptopay_risk::{
     AltchaChallenge, RiskBand, issue_altcha_challenge_scoped, sanitize_merchant_text,
     validate_allowed_host,
 };
 use cryptopay_types::{Asset, Chain, PaymentRail};
 use serde::{Deserialize, Serialize};
+use time::OffsetDateTime;
 
 use crate::error::ServerError;
 use crate::repo;
 use crate::risk_gate::{evaluate_deposit_risk, sign_sweep_manifest};
 use crate::routes::{
-    CheckoutSnapshotDto, ClientIp, broadcast_snapshot,
-    build_checkout_snapshot, now_unix_u64, parse_asset_str, parse_chain_str, require_admin_session,
+    CheckoutSnapshotDto, ClientIp, broadcast_snapshot, build_checkout_snapshot, now_unix_u64,
+    parse_asset_str, parse_chain_str, require_admin_session,
 };
 use crate::state::AppState;
 
@@ -125,7 +125,15 @@ pub async fn prescreen_checkout_sender(
     )
     .await?;
 
-    repo::record_prescreen_assessment(&state.pool, Some(&invoice_id), chain, sender, &verdict, &sources).await?;
+    repo::record_prescreen_assessment(
+        &state.pool,
+        Some(&invoice_id),
+        chain,
+        sender,
+        &verdict,
+        &sources,
+    )
+    .await?;
 
     if verdict.band.requires_quarantine() {
         return Err(ServerError::AmlQuarantined);
@@ -151,22 +159,32 @@ pub async fn renew_checkout_invoice(
         .ok_or(ServerError::NotFound)?;
     let now_unix = now_unix_u64();
     let wallets = state.wallets.load();
-    let (price_micros, network_fee) = if let (Some(cs), Some(as_s)) = (inv.chain.as_deref(), inv.asset.as_deref()) {
+    let (price_micros, network_fee) = if let (Some(cs), Some(as_s)) =
+        (inv.chain.as_deref(), inv.asset.as_deref())
+    {
         let chain = parse_chain_str(cs)?;
         let asset = parse_asset_str(as_s)?;
         let rail = PaymentRail { chain, asset };
         let _ = rail.spec()?;
-        let pm = state
-            .oracle
-            .get_fresh_price(asset, now_unix, crate::routes::oracle_max_age_secs(asset))?;
+        let pm = state.oracle.get_fresh_price(
+            asset,
+            now_unix,
+            crate::routes::oracle_max_age_secs(asset),
+        )?;
         // Unpaid expired HD TRON addresses remain unactivated on-chain, so price with the same fresh-recipient check.
         let nf = crate::routes::compute_quoted_network_fee(&state, &wallets, rail, now_unix).await;
         (Some(pm), nf)
     } else {
         (None, repo::QuotedNetworkFee::default())
     };
-    let renewed =
-        repo::renew_expired_invoice_tx(&state.pool, &wallets, &invoice_id, network_fee, price_micros).await?;
+    let renewed = repo::renew_expired_invoice_tx(
+        &state.pool,
+        &wallets,
+        &invoice_id,
+        network_fee,
+        price_micros,
+    )
+    .await?;
     let snap = build_checkout_snapshot(&state, renewed).await?;
     broadcast_snapshot(&state, &snap, false);
     Ok(Json(snap))
@@ -180,7 +198,9 @@ pub async fn admin_revoke_link(
 ) -> Result<Json<serde_json::Value>, ServerError> {
     let admin = require_admin_session(&state, &headers)?;
     repo::revoke_payment_link(&state.pool, &link_id, &admin).await?;
-    Ok(Json(serde_json::json!({ "ok": true, "link_id": link_id, "revoked": true })))
+    Ok(Json(
+        serde_json::json!({ "ok": true, "link_id": link_id, "revoked": true }),
+    ))
 }
 
 /// `GET /admin/api/quarantine` — lists all `quarantined_aml_hold` invoices + latest immutable risk assessments.
@@ -264,9 +284,10 @@ pub async fn admin_get_sweep_manifest(
         generated_at_unix: OffsetDateTime::now_utc().unix_timestamp(),
         items,
     };
-    let payload_json =
-        serde_json::to_string(&payload).map_err(|_| ServerError::Conflict("failed to serialize manifest"))?;
-    let signature_hex = sign_sweep_manifest(&state.keys.server_ed25519_seed, payload_json.as_bytes());
+    let payload_json = serde_json::to_string(&payload)
+        .map_err(|_| ServerError::Conflict("failed to serialize manifest"))?;
+    let signature_hex =
+        sign_sweep_manifest(&state.keys.server_ed25519_seed, payload_json.as_bytes());
     Ok(Json(SignedSweepManifest {
         payload_json,
         server_pubkey_hex: hex::encode(state.keys.server_ed25519_pubkey),
@@ -288,7 +309,12 @@ pub async fn admin_confirm_sweep(
     Json(payload): Json<ConfirmSweepRequest>,
 ) -> Result<Json<serde_json::Value>, ServerError> {
     let admin = require_admin_session(&state, &headers)?;
-    let updated =
-        repo::mark_invoices_swept_tx(&state.pool, &payload.invoice_ids, &payload.sweep_tx_hash, &admin).await?;
+    let updated = repo::mark_invoices_swept_tx(
+        &state.pool,
+        &payload.invoice_ids,
+        &payload.sweep_tx_hash,
+        &admin,
+    )
+    .await?;
     Ok(Json(serde_json::json!({ "ok": true, "updated": updated })))
 }

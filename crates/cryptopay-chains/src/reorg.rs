@@ -62,9 +62,15 @@ async fn fetch_evm_block_hash(
         .json(&payload)
         .send()
         .await
-        .map_err(|e| ChainError::RpcTransport { provider: ep.name.clone(), detail: e.to_string() })?
+        .map_err(|e| ChainError::RpcTransport {
+            provider: ep.name.clone(),
+            detail: e.to_string(),
+        })?
         .error_for_status()
-        .map_err(|e| ChainError::RpcTransport { provider: ep.name.clone(), detail: e.to_string() })?;
+        .map_err(|e| ChainError::RpcTransport {
+            provider: ep.name.clone(),
+            detail: e.to_string(),
+        })?;
     let val = read_bounded_json(resp, &ep.name, MAX_RPC_RESPONSE_BYTES).await?;
     if val.get("error").is_some() {
         return Err(ChainError::RpcTransport {
@@ -88,16 +94,25 @@ async fn fetch_tron_solidity_block_hash(
     ep: &ProviderEndpoint,
     block_number: u64,
 ) -> Result<Option<String>, ChainError> {
-    let url = format!("{}/walletsolidity/getblockbynum", ep.url.trim_end_matches('/'));
+    let url = format!(
+        "{}/walletsolidity/getblockbynum",
+        ep.url.trim_end_matches('/')
+    );
     let payload = json!({ "num": block_number });
     let resp = client
         .post(&url)
         .json(&payload)
         .send()
         .await
-        .map_err(|e| ChainError::RpcTransport { provider: ep.name.clone(), detail: e.to_string() })?
+        .map_err(|e| ChainError::RpcTransport {
+            provider: ep.name.clone(),
+            detail: e.to_string(),
+        })?
         .error_for_status()
-        .map_err(|e| ChainError::RpcTransport { provider: ep.name.clone(), detail: e.to_string() })?;
+        .map_err(|e| ChainError::RpcTransport {
+            provider: ep.name.clone(),
+            detail: e.to_string(),
+        })?;
     let val = read_bounded_json(resp, &ep.name, MAX_RPC_RESPONSE_BYTES).await?;
     // TRON nodes often return HTTP 200 with {"Error": "..."} or {"code": "..."} on transient rate-limit/RPC faults.
     // Treat error payloads as transport errors instead of Ok(None) so outages never trigger false reorg holds!

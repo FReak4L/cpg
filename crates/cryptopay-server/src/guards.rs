@@ -230,11 +230,16 @@ impl SseConnectionTracker {
         }
         let ip_count = map.get(&ip).copied().unwrap_or(0);
         if ip_count >= MAX_SSE_PER_IP {
-            return Err(ServerError::RateLimited { retry_after_secs: 5 });
+            return Err(ServerError::RateLimited {
+                retry_after_secs: 5,
+            });
         }
         map.insert(ip, ip_count + 1);
         self.global_count.fetch_add(1, Ordering::Relaxed);
-        Ok(SseGuard { tracker: self.clone(), ip })
+        Ok(SseGuard {
+            tracker: self.clone(),
+            ip,
+        })
     }
 }
 
@@ -274,7 +279,9 @@ mod tests {
         lim.check("1.2.3.4").await.unwrap();
         lim.check("1.2.3.4").await.unwrap();
         lim.check("1.2.3.4").await.unwrap();
-        assert!(matches!(lim.check("1.2.3.4").await, Err(ServerError::RateLimited { retry_after_secs }) if retry_after_secs >= 1));
+        assert!(
+            matches!(lim.check("1.2.3.4").await, Err(ServerError::RateLimited { retry_after_secs }) if retry_after_secs >= 1)
+        );
     }
 
     #[tokio::test]
@@ -289,8 +296,14 @@ mod tests {
     #[tokio::test]
     async fn singleflight_coalesces_concurrent_txid_checks_without_lost_wakeup() {
         let sf = TxidSingleflight::new();
-        let leader = sf.acquire_or_wait("bsc:0x1234").await.expect("first caller is leader");
-        let mut waiter = sf.acquire_or_wait("bsc:0x1234").await.expect_err("second caller must coalesce");
+        let leader = sf
+            .acquire_or_wait("bsc:0x1234")
+            .await
+            .expect("first caller is leader");
+        let mut waiter = sf
+            .acquire_or_wait("bsc:0x1234")
+            .await
+            .expect_err("second caller must coalesce");
         // Release BEFORE waiter even starts awaiting -> sticky watch channel guarantees ZERO deadlock!
         leader.release().await;
         assert!(waiter.wait_for(|&done| done).await.is_ok());

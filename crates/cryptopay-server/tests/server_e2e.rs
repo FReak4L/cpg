@@ -25,7 +25,6 @@ use cryptopay_crypto::{
     generate_totp_secret, sign_bridge_request, sign_wallet_manifest, verify_bridge_request,
     verify_signed_receipt,
 };
-use time::OffsetDateTime;
 use cryptopay_risk::ThreatBloom;
 use cryptopay_server::guards::{
     GcraRateLimiter, NegativeTxidCache, SseConnectionTracker, TxidSingleflight,
@@ -39,6 +38,7 @@ use ed25519_dalek::SigningKey;
 use serde_json::{Value, json};
 use sqlx::PgPool;
 use sqlx::postgres::PgPoolOptions;
+use time::OffsetDateTime;
 use tokio::net::TcpListener;
 use tokio::sync::{Mutex, RwLock, broadcast};
 use totp_rs::{Algorithm as TotpAlg, Builder as TotpBuilder, Secret};
@@ -61,7 +61,8 @@ struct TestHarness {
 }
 
 async fn connect_test_pool() -> PgPool {
-    let url = std::env::var("DATABASE_URL").expect("DATABASE_URL must be set for live PG16 E2E tests");
+    let url =
+        std::env::var("DATABASE_URL").expect("DATABASE_URL must be set for live PG16 E2E tests");
     let pool = PgPoolOptions::new()
         .max_connections(8)
         .connect(&url)
@@ -116,8 +117,14 @@ async fn spawn_mock_evm_rpc(
                     .unwrap_or("")
                     .to_ascii_lowercase();
                 if let Some((to_addr, amount_atomic)) = st.known_txs.get(&h) {
-                    let from_topic = format!("0x{:0>64}", SENDER_EVM.trim_start_matches("0x").to_ascii_lowercase());
-                    let to_topic = format!("0x{:0>64}", to_addr.trim_start_matches("0x").to_ascii_lowercase());
+                    let from_topic = format!(
+                        "0x{:0>64}",
+                        SENDER_EVM.trim_start_matches("0x").to_ascii_lowercase()
+                    );
+                    let to_topic = format!(
+                        "0x{:0>64}",
+                        to_addr.trim_start_matches("0x").to_ascii_lowercase()
+                    );
                     let data_hex = format!("0x{amount_atomic:064x}");
                     json!({
                         "transactionHash": h,
@@ -141,14 +148,18 @@ async fn spawn_mock_evm_rpc(
         Json(json!({ "jsonrpc": "2.0", "id": id, "result": result }))
     }
 
-    let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind mock rpc");
+    let listener = TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("bind mock rpc");
     let addr = listener.local_addr().expect("mock rpc addr");
-    let app = Router::new().route("/", post(handle_rpc)).with_state(MockRpcState {
-        chain_id_hex,
-        block_timestamp_hex: format!("0x{block_timestamp_unix:x}"),
-        known_txs: Arc::new(known_txs),
-        hits: hit_counter,
-    });
+    let app = Router::new()
+        .route("/", post(handle_rpc))
+        .with_state(MockRpcState {
+            chain_id_hex,
+            block_timestamp_hex: format!("0x{block_timestamp_unix:x}"),
+            known_txs: Arc::new(known_txs),
+            hits: hit_counter,
+        });
     tokio::spawn(async move {
         let _ = axum::serve(listener, app).await;
     });
@@ -190,7 +201,11 @@ async fn spawn_webhook_receiver(
         else {
             return axum::http::StatusCode::UNAUTHORIZED;
         };
-        let hdrs = BridgeHeaders { timestamp_unix: ts, nonce_hex: nonce, signature_hex: sig };
+        let hdrs = BridgeHeaders {
+            timestamp_unix: ts,
+            nonce_hex: nonce,
+            signature_hex: sig,
+        };
         let mut cache = st.replay.lock().await;
         if verify_bridge_request(
             &st.server_pubkey,
@@ -212,7 +227,9 @@ async fn spawn_webhook_receiver(
         axum::http::StatusCode::OK
     }
 
-    let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind webhook");
+    let listener = TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("bind webhook");
     let addr = listener.local_addr().expect("webhook addr");
     let app = Router::new()
         .route("/hooks/cryptopay", post(handle_wh))
@@ -237,7 +254,9 @@ async fn setup_harness(
     let bridge_signing = SigningKey::from_bytes(&rand_32());
     let bridge_verifying = bridge_signing.verifying_key().to_bytes();
     let server_seed = Zeroizing::new(rand_32());
-    let server_verifying = SigningKey::from_bytes(&server_seed).verifying_key().to_bytes();
+    let server_verifying = SigningKey::from_bytes(&server_seed)
+        .verifying_key()
+        .to_bytes();
     let merchant_x25519_secret_bytes = rand_32();
     let merchant_x25519_static = X25519StaticSecret::from(merchant_x25519_secret_bytes);
     let merchant_x25519_pub = X25519PublicKey::from(&merchant_x25519_static);
@@ -265,7 +284,8 @@ ton_addresses = ["{merchant_ton_1}"]
     let arb_hits = Arc::new(AtomicUsize::new(0));
 
     let block_ts = OffsetDateTime::now_utc().unix_timestamp() + 120;
-    let bsc_url_1 = spawn_mock_evm_rpc("0x38", block_ts, bsc_txs.clone(), honest_hits.clone()).await;
+    let bsc_url_1 =
+        spawn_mock_evm_rpc("0x38", block_ts, bsc_txs.clone(), honest_hits.clone()).await;
     let bsc_url_2 = spawn_mock_evm_rpc("0x38", block_ts, bsc_txs, honest_hits.clone()).await;
     // Rogue RPC claims BSC Testnet (0x61) — MUST be rejected by eth_chainId while 2 honest nodes still reach 2-of-3 Quorum!
     let bsc_url_rogue = spawn_mock_evm_rpc("0x61", block_ts, HashMap::new(), rogue_hits).await;
@@ -278,9 +298,18 @@ ton_addresses = ["{merchant_ton_1}"]
         ChainRpcPool {
             chain: Chain::Bsc,
             providers: vec![
-                ProviderEndpoint { name: "bsc_honest_1".to_owned(), url: bsc_url_1 },
-                ProviderEndpoint { name: "bsc_honest_2".to_owned(), url: bsc_url_2 },
-                ProviderEndpoint { name: "bsc_rogue_testnet".to_owned(), url: bsc_url_rogue },
+                ProviderEndpoint {
+                    name: "bsc_honest_1".to_owned(),
+                    url: bsc_url_1,
+                },
+                ProviderEndpoint {
+                    name: "bsc_honest_2".to_owned(),
+                    url: bsc_url_2,
+                },
+                ProviderEndpoint {
+                    name: "bsc_rogue_testnet".to_owned(),
+                    url: bsc_url_rogue,
+                },
             ],
         },
     );
@@ -289,8 +318,14 @@ ton_addresses = ["{merchant_ton_1}"]
         ChainRpcPool {
             chain: Chain::Arbitrum,
             providers: vec![
-                ProviderEndpoint { name: "arb_1".to_owned(), url: arb_url_1 },
-                ProviderEndpoint { name: "arb_2".to_owned(), url: arb_url_2 },
+                ProviderEndpoint {
+                    name: "arb_1".to_owned(),
+                    url: arb_url_1,
+                },
+                ProviderEndpoint {
+                    name: "arb_2".to_owned(),
+                    url: arb_url_2,
+                },
             ],
         },
     );
@@ -299,8 +334,14 @@ ton_addresses = ["{merchant_ton_1}"]
         ChainRpcPool {
             chain: Chain::Base,
             providers: vec![
-                ProviderEndpoint { name: "base_1".to_owned(), url: "http://127.0.0.1:9".to_owned() },
-                ProviderEndpoint { name: "base_2".to_owned(), url: "http://127.0.0.1:9".to_owned() },
+                ProviderEndpoint {
+                    name: "base_1".to_owned(),
+                    url: "http://127.0.0.1:9".to_owned(),
+                },
+                ProviderEndpoint {
+                    name: "base_2".to_owned(),
+                    url: "http://127.0.0.1:9".to_owned(),
+                },
             ],
         },
     );
@@ -309,8 +350,14 @@ ton_addresses = ["{merchant_ton_1}"]
         ChainRpcPool {
             chain: Chain::Polygon,
             providers: vec![
-                ProviderEndpoint { name: "poly_1".to_owned(), url: "http://127.0.0.1:9".to_owned() },
-                ProviderEndpoint { name: "poly_2".to_owned(), url: "http://127.0.0.1:9".to_owned() },
+                ProviderEndpoint {
+                    name: "poly_1".to_owned(),
+                    url: "http://127.0.0.1:9".to_owned(),
+                },
+                ProviderEndpoint {
+                    name: "poly_2".to_owned(),
+                    url: "http://127.0.0.1:9".to_owned(),
+                },
             ],
         },
     );
@@ -319,8 +366,14 @@ ton_addresses = ["{merchant_ton_1}"]
         ChainRpcPool {
             chain: Chain::Tron,
             providers: vec![
-                ProviderEndpoint { name: "tron_1".to_owned(), url: "http://127.0.0.1:9".to_owned() },
-                ProviderEndpoint { name: "tron_2".to_owned(), url: "http://127.0.0.1:9".to_owned() },
+                ProviderEndpoint {
+                    name: "tron_1".to_owned(),
+                    url: "http://127.0.0.1:9".to_owned(),
+                },
+                ProviderEndpoint {
+                    name: "tron_2".to_owned(),
+                    url: "http://127.0.0.1:9".to_owned(),
+                },
             ],
         },
     );
@@ -351,7 +404,10 @@ ton_addresses = ["{merchant_ton_1}"]
         );
     }
     let oracle = OracleStore::new();
-    oracle.update(OracleSnapshot { quotes, refreshed_at_unix: now_u64 });
+    oracle.update(OracleSnapshot {
+        quotes,
+        refreshed_at_unix: now_u64,
+    });
 
     let delivered = Arc::new(Mutex::new(Vec::new()));
     let webhook_url = spawn_webhook_receiver(server_verifying, delivered.clone()).await;
@@ -360,13 +416,20 @@ ton_addresses = ["{merchant_ton_1}"]
     let addr = listener.local_addr().expect("server addr");
     let base_url = format!("http://{addr}");
 
-    let split_kek = SplitMasterKek::combine(b"host_cred_share_a_2026_secret!", b"runtime_unseal_share_b_2026!")
-        .expect("combine split kek");
+    let split_kek = SplitMasterKek::combine(
+        b"host_cred_share_a_2026_secret!",
+        b"runtime_unseal_share_b_2026!",
+    )
+    .expect("combine split kek");
     let (sse_tx, _) = broadcast::channel(128);
     let argon2_gate = Argon2Gate::new();
     let dummy_secret = generate_random_secret_hex().expect("dummy secret");
-    let dummy_phc = argon2_gate.hash_password(&dummy_secret).await.expect("dummy phc");
-    let mut risk_config = RiskRuntimeConfig::production_default(Vec::new(), Zeroizing::new(rand_32()), dummy_phc);
+    let dummy_phc = argon2_gate
+        .hash_password(&dummy_secret)
+        .await
+        .expect("dummy phc");
+    let mut risk_config =
+        RiskRuntimeConfig::production_default(Vec::new(), Zeroizing::new(rand_32()), dummy_phc);
     // Phase 3 legacy mock harness tests core ledger/quorum/UI (v54_security_e2e tests strict PoW + live AML + Host lock!)
     risk_config.require_pow_on_links = false;
     risk_config.enable_live_onchain_screening = false;
@@ -381,7 +444,10 @@ ton_addresses = ["{merchant_ton_1}"]
         kyt_credentials: RwLock::new(None),
         rpc_pools,
         breakers: RwLock::new(breakers),
-        http_client: reqwest::Client::builder().timeout(Duration::from_secs(5)).build().expect("http client"),
+        http_client: reqwest::Client::builder()
+            .timeout(Duration::from_secs(5))
+            .build()
+            .expect("http client"),
         keys: RuntimeKeys {
             merchant_root_ed25519_pubkey: root_verifying,
             bridge_ed25519_verifying_pubkey: bridge_verifying,
@@ -404,7 +470,11 @@ ton_addresses = ["{merchant_ton_1}"]
 
     let app = build_router(state.clone());
     tokio::spawn(async move {
-        let _ = axum::serve(listener, app.into_make_service_with_connect_info::<SocketAddr>()).await;
+        let _ = axum::serve(
+            listener,
+            app.into_make_service_with_connect_info::<SocketAddr>(),
+        )
+        .await;
     });
 
     TestHarness {
@@ -427,7 +497,14 @@ async fn signed_bridge_post(
     let body = serde_json::to_vec(payload).expect("serialize");
     let nonce_raw = generate_opaque_id("tst").expect("nonce");
     let nonce_hex = hex::encode(nonce_raw.as_bytes());
-    let hdrs = sign_bridge_request(sk, "POST", path, &body, OffsetDateTime::now_utc().unix_timestamp(), &nonce_hex);
+    let hdrs = sign_bridge_request(
+        sk,
+        "POST",
+        path,
+        &body,
+        OffsetDateTime::now_utc().unix_timestamp(),
+        &nonce_hex,
+    );
     let resp = client
         .post(format!("{base_url}{path}"))
         .header("Content-Type", "application/json")
@@ -449,7 +526,14 @@ async fn signed_bridge_get(
 ) -> reqwest::Response {
     let nonce_raw = generate_opaque_id("tst").expect("nonce");
     let nonce_hex = hex::encode(nonce_raw.as_bytes());
-    let hdrs = sign_bridge_request(sk, "GET", path, &[], OffsetDateTime::now_utc().unix_timestamp(), &nonce_hex);
+    let hdrs = sign_bridge_request(
+        sk,
+        "GET",
+        path,
+        &[],
+        OffsetDateTime::now_utc().unix_timestamp(),
+        &nonce_hex,
+    );
     client
         .get(format!("{base_url}{path}"))
         .header("X-CryptoPay-Timestamp", hdrs.timestamp_unix.to_string())
@@ -469,30 +553,90 @@ async fn test_1_embedded_webui_strict_csp_zero_cdn_and_ops() {
 
     // Verify all 3 embedded SPAs total < 64 KB even RAW (~21 KB gzipped), 0 external http(s):// links!
     let total_raw = CHECKOUT_HTML.len() + LINK_HTML.len() + ADMIN_HTML.len();
-    assert!(total_raw < 64 * 1024, "total raw UI {total_raw}B must be < 64KB");
+    assert!(
+        total_raw < 64 * 1024,
+        "total raw UI {total_raw}B must be < 64KB"
+    );
     for html in [CHECKOUT_HTML, LINK_HTML, ADMIN_HTML] {
-        assert!(!html.contains("http://") && !html.contains("https://"), "UI must have ZERO CDN/external URLs");
+        assert!(
+            !html.contains("http://") && !html.contains("https://"),
+            "UI must have ZERO CDN/external URLs"
+        );
     }
 
     for path in ["/pay/inv_demo", "/l/lnk_demo", "/admin"] {
-        let resp = client.get(format!("{}{path}", h.base_url)).send().await.expect("GET html");
+        let resp = client
+            .get(format!("{}{path}", h.base_url))
+            .send()
+            .await
+            .expect("GET html");
         assert_eq!(resp.status(), reqwest::StatusCode::OK);
-        let csp = resp.headers().get("content-security-policy").and_then(|v| v.to_str().ok()).unwrap_or("");
-        assert!(csp.contains("default-src 'none'"), "strict CSP missing default-src none on {path}: {csp}");
-        assert!(csp.contains("script-src 'sha256-"), "strict CSP missing sha256 script hash on {path}: {csp}");
-        assert!(csp.contains("style-src 'sha256-"), "strict CSP missing sha256 style hash on {path}: {csp}");
-        assert!(!csp.contains("unsafe-inline"), "CSP MUST NOT contain unsafe-inline on {path}: {csp}");
-        assert_eq!(resp.headers().get("x-frame-options").and_then(|v| v.to_str().ok()), Some("DENY"));
-        assert_eq!(resp.headers().get("x-robots-tag").and_then(|v| v.to_str().ok()), Some("noindex, nofollow"));
-        assert_eq!(resp.headers().get("x-content-type-options").and_then(|v| v.to_str().ok()), Some("nosniff"));
-        assert_eq!(resp.headers().get("referrer-policy").and_then(|v| v.to_str().ok()), Some("no-referrer"));
+        let csp = resp
+            .headers()
+            .get("content-security-policy")
+            .and_then(|v| v.to_str().ok())
+            .unwrap_or("");
+        assert!(
+            csp.contains("default-src 'none'"),
+            "strict CSP missing default-src none on {path}: {csp}"
+        );
+        assert!(
+            csp.contains("script-src 'sha256-"),
+            "strict CSP missing sha256 script hash on {path}: {csp}"
+        );
+        assert!(
+            csp.contains("style-src 'sha256-"),
+            "strict CSP missing sha256 style hash on {path}: {csp}"
+        );
+        assert!(
+            !csp.contains("unsafe-inline"),
+            "CSP MUST NOT contain unsafe-inline on {path}: {csp}"
+        );
+        assert_eq!(
+            resp.headers()
+                .get("x-frame-options")
+                .and_then(|v| v.to_str().ok()),
+            Some("DENY")
+        );
+        assert_eq!(
+            resp.headers()
+                .get("x-robots-tag")
+                .and_then(|v| v.to_str().ok()),
+            Some("noindex, nofollow")
+        );
+        assert_eq!(
+            resp.headers()
+                .get("x-content-type-options")
+                .and_then(|v| v.to_str().ok()),
+            Some("nosniff")
+        );
+        assert_eq!(
+            resp.headers()
+                .get("referrer-policy")
+                .and_then(|v| v.to_str().ok()),
+            Some("no-referrer")
+        );
     }
 
-    let hz: Value = client.get(format!("{}/healthz", h.base_url)).send().await.expect("hz").json().await.expect("json");
+    let hz: Value = client
+        .get(format!("{}/healthz", h.base_url))
+        .send()
+        .await
+        .expect("hz")
+        .json()
+        .await
+        .expect("json");
     assert_eq!(hz["db"], json!(true));
     assert_eq!(hz["oracle_assets"], json!(6));
 
-    let met = client.get(format!("{}/metrics", h.base_url)).send().await.expect("met").text().await.expect("txt");
+    let met = client
+        .get(format!("{}/metrics", h.base_url))
+        .send()
+        .await
+        .expect("met")
+        .text()
+        .await
+        .expect("txt");
     assert!(met.contains("cryptopay_sse_open_connections 0"));
     assert!(met.contains("cryptopay_chain_healthy_rpcs{chain=\"bsc\"} 3"));
 
@@ -518,16 +662,36 @@ async fn test_2_post_v1_invoices_p99_under_15ms_idempotency_and_replay_guard() {
             "chain": "bsc",
             "asset": "USDT"
         });
-        let (r, _) = signed_bridge_post(&client, &h.base_url, "/v1/invoices", &h.bridge_sk, &body).await;
+        let (r, _) =
+            signed_bridge_post(&client, &h.base_url, "/v1/invoices", &h.bridge_sk, &body).await;
         assert_eq!(r.status(), reqwest::StatusCode::CREATED);
-        let inv_id = r.json::<Value>().await.unwrap()["id"].as_str().unwrap().to_owned();
-        let snap: Value = client.get(format!("{}/v1/checkout/{inv_id}", h.base_url)).send().await.unwrap().json().await.unwrap();
+        let inv_id = r.json::<Value>().await.unwrap()["id"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+        let snap: Value = client
+            .get(format!("{}/v1/checkout/{inv_id}", h.base_url))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
         assert_eq!(snap["deposit_address"].as_str(), Some(MERCHANT_EVM_1));
         saw_evm_1 += 1;
-        let disp = snap["display_amount"].as_str().expect("display_amount").to_owned();
-        assert!(distinct_displays.insert(disp), "every micro-slot display_amount must be unique");
+        let disp = snap["display_amount"]
+            .as_str()
+            .expect("display_amount")
+            .to_owned();
+        assert!(
+            distinct_displays.insert(disp),
+            "every micro-slot display_amount must be unique"
+        );
     }
-    assert_eq!(saw_evm_1, 25, "all 25 $10.00 micro-slots fit comfortably on primary address (cap 999)");
+    assert_eq!(
+        saw_evm_1, 25,
+        "all 25 $10.00 micro-slots fit comfortably on primary address (cap 999)"
+    );
     assert_eq!(distinct_displays.len(), 25);
 
     // 2. Measure 100 live Ed25519-signed POST /v1/invoices requests (true P99 = sorted[98] < 15ms gate!)
@@ -540,7 +704,8 @@ async fn test_2_post_v1_invoices_p99_under_15ms_idempotency_and_replay_guard() {
             "asset": "USDT"
         });
         let t0 = Instant::now();
-        let (r, _) = signed_bridge_post(&client, &h.base_url, "/v1/invoices", &h.bridge_sk, &body).await;
+        let (r, _) =
+            signed_bridge_post(&client, &h.base_url, "/v1/invoices", &h.bridge_sk, &body).await;
         let elapsed_us = t0.elapsed().as_micros();
         assert_eq!(r.status(), reqwest::StatusCode::CREATED);
         latencies_us.push(elapsed_us);
@@ -561,12 +726,33 @@ async fn test_2_post_v1_invoices_p99_under_15ms_idempotency_and_replay_guard() {
     // Idempotency proof: same external_order_id returns EXACT same invoice ID!
     let ext_id = format!("idem_{}", generate_opaque_id("o").unwrap());
     let idem_body = json!({ "external_order_id": ext_id, "amount_rials": 15_000_000_u64, "rial_per_usd": 1_000_000_u64 });
-    let (r1, hdrs1) = signed_bridge_post(&client, &h.base_url, "/v1/invoices", &h.bridge_sk, &idem_body).await;
+    let (r1, hdrs1) = signed_bridge_post(
+        &client,
+        &h.base_url,
+        "/v1/invoices",
+        &h.bridge_sk,
+        &idem_body,
+    )
+    .await;
     let inv1: Value = r1.json().await.expect("inv1");
-    let (r2, _) = signed_bridge_post(&client, &h.base_url, "/v1/invoices", &h.bridge_sk, &idem_body).await;
+    let (r2, _) = signed_bridge_post(
+        &client,
+        &h.base_url,
+        "/v1/invoices",
+        &h.bridge_sk,
+        &idem_body,
+    )
+    .await;
     let inv2: Value = r2.json().await.expect("inv2");
-    assert_eq!(inv1["id"], inv2["id"], "idempotent create must return identical invoice id");
-    assert_eq!(inv1["base_usd_cents"], json!(1500), "15M rials / 1M = 1500 cents");
+    assert_eq!(
+        inv1["id"], inv2["id"],
+        "idempotent create must return identical invoice id"
+    );
+    assert_eq!(
+        inv1["base_usd_cents"],
+        json!(1500),
+        "15M rials / 1M = 1500 cents"
+    );
 
     // Exact header/nonce replay MUST be rejected with 401 Unauthorized!
     let replay_resp = client
@@ -583,7 +769,8 @@ async fn test_2_post_v1_invoices_p99_under_15ms_idempotency_and_replay_guard() {
 
     // Malicious javascript: return_url MUST be rejected with 400 Bad Request!
     let bad_ret = json!({ "usd_cents": 1000, "return_url": "javascript:alert(1)" });
-    let (r_bad, _) = signed_bridge_post(&client, &h.base_url, "/v1/invoices", &h.bridge_sk, &bad_ret).await;
+    let (r_bad, _) =
+        signed_bridge_post(&client, &h.base_url, "/v1/invoices", &h.bridge_sk, &bad_ret).await;
     assert_eq!(r_bad.status(), reqwest::StatusCode::BAD_REQUEST);
 }
 
@@ -597,9 +784,15 @@ async fn test_3_full_quorum_settlement_sse_e2e_metadata_ledger_paseto_webhook_an
 
     // Pre-register a BSC USDT transfer matching $25.0001 micro-slot (`25.0001 * 10^18` wei) to MERCHANT_EVM_1
     let mut bsc_txs = HashMap::new();
-    bsc_txs.insert(honest_tx_hash.clone(), (MERCHANT_EVM_1.to_owned(), 25_000_100_000_000_000_000_u128));
+    bsc_txs.insert(
+        honest_tx_hash.clone(),
+        (MERCHANT_EVM_1.to_owned(), 25_000_100_000_000_000_000_u128),
+    );
     let mut arb_txs = HashMap::new();
-    arb_txs.insert(wrong_chain_hash.clone(), (MERCHANT_EVM_1.to_owned(), 25_000_100_u128));
+    arb_txs.insert(
+        wrong_chain_hash.clone(),
+        (MERCHANT_EVM_1.to_owned(), 25_000_100_u128),
+    );
 
     let h = setup_harness(pool.clone(), bsc_txs, arb_txs).await;
     let client = reqwest::Client::new();
@@ -636,7 +829,10 @@ async fn test_3_full_quorum_settlement_sse_e2e_metadata_ledger_paseto_webhook_an
         .expect("sse chunk err")
         .expect("sse bytes");
     let sse_text = String::from_utf8_lossy(&first_chunk);
-    assert!(sse_text.contains(&inv_id), "initial SSE chunk missing invoice id: {sse_text}");
+    assert!(
+        sse_text.contains(&inv_id),
+        "initial SSE chunk missing invoice id: {sse_text}"
+    );
     drop(sse_resp);
 
     // 3. Test rail switching cap (initial select = 0 switches; then 15 switches OK; same rail = no burn; 16th switch REJECTED!)
@@ -667,7 +863,11 @@ async fn test_3_full_quorum_settlement_sse_e2e_metadata_ledger_paseto_webhook_an
             .send()
             .await
             .expect("select rail");
-        assert_eq!(r.status(), reqwest::StatusCode::OK, "rail switch to {chain}/{asset} failed");
+        assert_eq!(
+            r.status(),
+            reqwest::StatusCode::OK,
+            "rail switch to {chain}/{asset} failed"
+        );
         last_snap = r.json().await.expect("snap");
     }
     assert_eq!(last_snap["deposit_address"], json!(MERCHANT_EVM_1));
@@ -690,9 +890,14 @@ async fn test_3_full_quorum_settlement_sse_e2e_metadata_ledger_paseto_webhook_an
 
     // 4. Customer uploads E2E-encrypted metadata (opaque to server & PG16; only Merchant offline key decrypts!)
     let mut merchant_pub = [0_u8; 32];
-    hex::decode_to_slice(last_snap["metadata_x25519_pubkey_hex"].as_str().unwrap(), &mut merchant_pub).unwrap();
-    let envelope = encrypt_customer_metadata(&merchant_pub, &inv_id, b"{\"email\":\"buyer@accsell.ir\"}")
-        .expect("encrypt e2e");
+    hex::decode_to_slice(
+        last_snap["metadata_x25519_pubkey_hex"].as_str().unwrap(),
+        &mut merchant_pub,
+    )
+    .unwrap();
+    let envelope =
+        encrypt_customer_metadata(&merchant_pub, &inv_id, b"{\"email\":\"buyer@accsell.ir\"}")
+            .expect("encrypt e2e");
     let r_meta = client
         .post(format!("{}/v1/checkout/{inv_id}/metadata", h.base_url))
         .json(&envelope)
@@ -700,15 +905,21 @@ async fn test_3_full_quorum_settlement_sse_e2e_metadata_ledger_paseto_webhook_an
         .await
         .expect("upload meta");
     assert_eq!(r_meta.status(), reqwest::StatusCode::NO_CONTENT);
-    let stored_env: Value = sqlx::query_scalar("SELECT customer_metadata_envelope FROM invoices WHERE id = $1")
-        .bind(&inv_id)
-        .fetch_one(&pool)
-        .await
-        .expect("read envelope");
-    assert!(!stored_env.to_string().contains("buyer@accsell.ir"), "plaintext MUST NEVER appear in PG16!");
-    let parsed_env: cryptopay_crypto::CustomerMetadataEnvelope = serde_json::from_value(stored_env).unwrap();
-    let decrypted = decrypt_customer_metadata(&h.merchant_x25519_secret_bytes, &inv_id, &parsed_env)
-        .expect("merchant decrypt");
+    let stored_env: Value =
+        sqlx::query_scalar("SELECT customer_metadata_envelope FROM invoices WHERE id = $1")
+            .bind(&inv_id)
+            .fetch_one(&pool)
+            .await
+            .expect("read envelope");
+    assert!(
+        !stored_env.to_string().contains("buyer@accsell.ir"),
+        "plaintext MUST NEVER appear in PG16!"
+    );
+    let parsed_env: cryptopay_crypto::CustomerMetadataEnvelope =
+        serde_json::from_value(stored_env).unwrap();
+    let decrypted =
+        decrypt_customer_metadata(&h.merchant_x25519_secret_bytes, &inv_id, &parsed_env)
+            .expect("merchant decrypt");
     assert_eq!(&*decrypted, b"{\"email\":\"buyer@accsell.ir\"}");
 
     // 5. Junk TXID rejected BEFORE touching RPC (0 RPC calls!)
@@ -720,7 +931,11 @@ async fn test_3_full_quorum_settlement_sse_e2e_metadata_ledger_paseto_webhook_an
         .await
         .expect("junk");
     assert_eq!(r_junk.status(), reqwest::StatusCode::UNPROCESSABLE_ENTITY);
-    assert_eq!(h.honest_rpc_hits.load(Ordering::Relaxed), hits_before_junk, "junk TXID must make 0 RPC calls");
+    assert_eq!(
+        h.honest_rpc_hits.load(Ordering::Relaxed),
+        hits_before_junk,
+        "junk TXID must make 0 RPC calls"
+    );
 
     // 6. Unfound valid TXID hits RPC once (2-of-3 honest nodes agree TxNotFound -> 422),
     //    then 2nd repeat hits 60s Negative TXID Cache (422 with 0 extra RPC hits!)
@@ -739,7 +954,11 @@ async fn test_3_full_quorum_settlement_sse_e2e_metadata_ledger_paseto_webhook_an
         .await
         .expect("miss2");
     assert_eq!(r_miss2.status(), reqwest::StatusCode::UNPROCESSABLE_ENTITY);
-    assert_eq!(h.honest_rpc_hits.load(Ordering::Relaxed), hits_after_miss1, "negative TXID cache must serve 0 RPC calls");
+    assert_eq!(
+        h.honest_rpc_hits.load(Ordering::Relaxed),
+        hits_after_miss1,
+        "negative TXID cache must serve 0 RPC calls"
+    );
 
     // 7. Wrong-chain EVM TXID (exists on Arbitrum, NOT BSC!) -> 422 + wrong_chain_hint="arbitrum", NEVER auto-credits!
     let r_wrong = client
@@ -762,8 +981,11 @@ async fn test_3_full_quorum_settlement_sse_e2e_metadata_ledger_paseto_webhook_an
     assert_eq!(r_ok.status(), reqwest::StatusCode::OK);
     let settled: Value = r_ok.json().await.expect("settled");
     assert_eq!(settled["status"], json!("confirmed"));
-    let receipt_tok = settled["signed_receipt_paseto"].as_str().expect("paseto receipt");
-    let claims = verify_signed_receipt(&h.state.keys.server_ed25519_pubkey, receipt_tok).expect("verify paseto");
+    let receipt_tok = settled["signed_receipt_paseto"]
+        .as_str()
+        .expect("paseto receipt");
+    let claims = verify_signed_receipt(&h.state.keys.server_ed25519_pubkey, receipt_tok)
+        .expect("verify paseto");
     assert_eq!(claims.invoice_id, inv_id);
     assert_eq!(claims.tx_hash, honest_tx_hash);
 
@@ -775,12 +997,16 @@ async fn test_3_full_quorum_settlement_sse_e2e_metadata_ledger_paseto_webhook_an
         .await
         .expect("dup txid");
     assert_eq!(r_dup.status(), reqwest::StatusCode::OK);
-    let ledger_rows: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM ledger_entries WHERE invoice_id = $1")
-        .bind(&inv_id)
-        .fetch_one(&pool)
-        .await
-        .expect("ledger count");
-    assert_eq!(ledger_rows, 2, "must have strictly 1 balanced debit + 1 credit row (no double credit)");
+    let ledger_rows: i64 =
+        sqlx::query_scalar("SELECT COUNT(*) FROM ledger_entries WHERE invoice_id = $1")
+            .bind(&inv_id)
+            .fetch_one(&pool)
+            .await
+            .expect("ledger count");
+    assert_eq!(
+        ledger_rows, 2,
+        "must have strictly 1 balanced debit + 1 credit row (no double credit)"
+    );
 
     // Verify Double-Entry Balance (SUM(debit) == SUM(credit)) AND immutable DELETE trigger!
     let unbalanced_groups: i64 = sqlx::query_scalar(
@@ -792,9 +1018,16 @@ async fn test_3_full_quorum_settlement_sse_e2e_metadata_ledger_paseto_webhook_an
     .fetch_one(&pool)
     .await
     .expect("balance check");
-    assert_eq!(unbalanced_groups, 0, "every double-entry ledger group must balance to zero");
+    assert_eq!(
+        unbalanced_groups, 0,
+        "every double-entry ledger group must balance to zero"
+    );
     assert!(
-        sqlx::query("DELETE FROM ledger_entries WHERE invoice_id = $1").bind(&inv_id).execute(&pool).await.is_err(),
+        sqlx::query("DELETE FROM ledger_entries WHERE invoice_id = $1")
+            .bind(&inv_id)
+            .execute(&pool)
+            .await
+            .is_err(),
         "immutable ledger trigger MUST block DELETE"
     );
 
@@ -809,18 +1042,30 @@ async fn test_3_full_quorum_settlement_sse_e2e_metadata_ledger_paseto_webhook_an
     .expect("process outbox");
     assert!(delivered_n >= 1);
     let wh_list = h.delivered_webhooks.lock().await;
-    assert!(wh_list.iter().any(|w| w["invoice_id"] == json!(inv_id) && w["event_type"] == json!("invoice.confirmed")));
+    assert!(
+        wh_list
+            .iter()
+            .any(|w| w["invoice_id"] == json!(inv_id)
+                && w["event_type"] == json!("invoice.confirmed"))
+    );
     drop(wh_list);
 
     // 10. Accsell Bridge status & 48h recover endpoints!
-    let st_resp = signed_bridge_get(&client, &h.base_url, &format!("/v1/invoices/{inv_id}/status"), &h.bridge_sk).await;
+    let st_resp = signed_bridge_get(
+        &client,
+        &h.base_url,
+        &format!("/v1/invoices/{inv_id}/status"),
+        &h.bridge_sk,
+    )
+    .await;
     assert_eq!(st_resp.status(), reqwest::StatusCode::OK);
     let st_json: Value = st_resp.json().await.expect("status json");
     assert_eq!(st_json["accsell_outcome"], json!("verified_money"));
     assert_eq!(st_json["tx_hash"], json!(honest_tx_hash));
     assert_eq!(st_json["base_usd_cents"], json!(2500));
 
-    let rec_resp = signed_bridge_get(&client, &h.base_url, "/v1/invoices/recover", &h.bridge_sk).await;
+    let rec_resp =
+        signed_bridge_get(&client, &h.base_url, "/v1/invoices/recover", &h.bridge_sk).await;
     assert_eq!(rec_resp.status(), reqwest::StatusCode::OK);
     let rec_json: Value = rec_resp.json().await.expect("recover json");
     assert!(
@@ -842,9 +1087,15 @@ async fn test_4_cex_underpayment_delta_topup_and_late_payment_grace_recovery() {
 
     let mut bsc_txs = HashMap::new();
     // $30.01 slot gets $28.00 (CEX deducted ~$2 fee!) -> underpaid + Delta Top-Up sub-slot!
-    bsc_txs.insert(underpay_tx.clone(), (MERCHANT_EVM_1.to_owned(), 28_000_000_000_000_000_000_u128));
+    bsc_txs.insert(
+        underpay_tx.clone(),
+        (MERCHANT_EVM_1.to_owned(), 28_000_000_000_000_000_000_u128),
+    );
     // $40.0001 expired invoice receives full $40.0001 inside 24h late grace window -> recovers to confirmed!
-    bsc_txs.insert(late_tx.clone(), (MERCHANT_EVM_1.to_owned(), 40_000_100_000_000_000_000_u128));
+    bsc_txs.insert(
+        late_tx.clone(),
+        (MERCHANT_EVM_1.to_owned(), 40_000_100_000_000_000_000_u128),
+    );
 
     let h = setup_harness(pool.clone(), bsc_txs, HashMap::new()).await;
     let client = reqwest::Client::new();
@@ -858,7 +1109,10 @@ async fn test_4_cex_underpayment_delta_topup_and_late_payment_grace_recovery() {
         &json!({ "usd_cents": 3000, "chain": "bsc", "asset": "USDT" }),
     )
     .await;
-    let inv1_id = r1.json::<Value>().await.unwrap()["id"].as_str().unwrap().to_owned();
+    let inv1_id = r1.json::<Value>().await.unwrap()["id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
 
     let r_sub = client
         .post(format!("{}/v1/checkout/{inv1_id}/txid", h.base_url))
@@ -869,13 +1123,20 @@ async fn test_4_cex_underpayment_delta_topup_and_late_payment_grace_recovery() {
     assert_eq!(r_sub.status(), reqwest::StatusCode::OK);
     let sub_json: Value = r_sub.json().await.unwrap();
     assert_eq!(sub_json["status"], json!("underpaid"));
-    let delta_id = sub_json["delta_topup_invoice_id"].as_str().expect("delta_topup_invoice_id must be spawned");
+    let delta_id = sub_json["delta_topup_invoice_id"]
+        .as_str()
+        .expect("delta_topup_invoice_id must be spawned");
 
-    let st_u: Value = signed_bridge_get(&client, &h.base_url, &format!("/v1/invoices/{inv1_id}/status"), &h.bridge_sk)
-        .await
-        .json()
-        .await
-        .unwrap();
+    let st_u: Value = signed_bridge_get(
+        &client,
+        &h.base_url,
+        &format!("/v1/invoices/{inv1_id}/status"),
+        &h.bridge_sk,
+    )
+    .await
+    .json()
+    .await
+    .unwrap();
     assert_eq!(st_u["accsell_outcome"], json!("amount_mismatch"));
     assert_eq!(st_u["delta_topup_invoice_id"], json!(delta_id));
 
@@ -888,18 +1149,26 @@ async fn test_4_cex_underpayment_delta_topup_and_late_payment_grace_recovery() {
         &json!({ "usd_cents": 4000, "chain": "bsc", "asset": "USDT" }),
     )
     .await;
-    let inv2_id = r2.json::<Value>().await.unwrap()["id"].as_str().unwrap().to_owned();
+    let inv2_id = r2.json::<Value>().await.unwrap()["id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
     sqlx::query("UPDATE invoices SET status = 'expired', expires_at = NOW() - INTERVAL '5 minutes' WHERE id = $1")
         .bind(&inv2_id)
         .execute(&pool)
         .await
         .expect("mark expired");
 
-    let st_exp: Value = signed_bridge_get(&client, &h.base_url, &format!("/v1/invoices/{inv2_id}/status"), &h.bridge_sk)
-        .await
-        .json()
-        .await
-        .unwrap();
+    let st_exp: Value = signed_bridge_get(
+        &client,
+        &h.base_url,
+        &format!("/v1/invoices/{inv2_id}/status"),
+        &h.bridge_sk,
+    )
+    .await
+    .json()
+    .await
+    .unwrap();
     assert_eq!(
         st_exp["accsell_outcome"],
         json!("currently_unpaid"),
@@ -927,13 +1196,25 @@ async fn test_5_admin_argon2id_totp_2fa_replay_defense_csv_and_link_max_uses() {
 
     // Provision admin user with Argon2id PHC + SplitMasterKek-encrypted TOTP secret
     let pw = generate_random_secret_hex().expect("admin pw");
-    let phc = h.state.argon2_gate.hash_password(&pw).await.expect("argon2 hash");
+    let phc = h
+        .state
+        .argon2_gate
+        .hash_password(&pw)
+        .await
+        .expect("argon2 hash");
     let totp_secret = generate_totp_secret().expect("totp secret");
-    let enc_totp = encrypt_record(&h.state.keys.split_kek, b"admin_totp:owner", &totp_secret).expect("encrypt totp");
-    repo::create_admin_user(&pool, "owner", &phc, &enc_totp).await.expect("create admin");
+    let enc_totp = encrypt_record(&h.state.keys.split_kek, b"admin_totp:owner", &totp_secret)
+        .expect("encrypt totp");
+    repo::create_admin_user(&pool, "owner", &phc, &enc_totp)
+        .await
+        .expect("create admin");
 
     // Unauthenticated admin API MUST fail 401
-    let r_unauth = client.get(format!("{}/admin/api/overview", h.base_url)).send().await.expect("unauth");
+    let r_unauth = client
+        .get(format!("{}/admin/api/overview", h.base_url))
+        .send()
+        .await
+        .expect("unauth");
     assert_eq!(r_unauth.status(), reqwest::StatusCode::UNAUTHORIZED);
 
     // Token confusion attack: presenting a valid PASETO v4 Payment Receipt as __Host-cp_admin MUST fail 401!
@@ -958,7 +1239,11 @@ async fn test_5_admin_argon2id_totp_2fa_replay_defense_csv_and_link_max_uses() {
         .send()
         .await
         .expect("conf");
-    assert_eq!(r_conf.status(), reqwest::StatusCode::UNAUTHORIZED, "payment receipt MUST NEVER forge admin cookie");
+    assert_eq!(
+        r_conf.status(),
+        reqwest::StatusCode::UNAUTHORIZED,
+        "payment receipt MUST NEVER forge admin cookie"
+    );
 
     // Generate valid 6-digit RFC 6238 TOTP code
     let totp = TotpBuilder::new()
@@ -971,7 +1256,9 @@ async fn test_5_admin_argon2id_totp_2fa_replay_defense_csv_and_link_max_uses() {
         .with_account_name("admin")
         .build()
         .expect("totp builder");
-    let code = totp.generate(u64::try_from(OffsetDateTime::now_utc().unix_timestamp().max(0)).unwrap_or(0)).to_string();
+    let code = totp
+        .generate(u64::try_from(OffsetDateTime::now_utc().unix_timestamp().max(0)).unwrap_or(0))
+        .to_string();
 
     // Valid login succeeds and sets hardened __Host-cp_admin cookie!
     let r_login = client
@@ -988,7 +1275,11 @@ async fn test_5_admin_argon2id_totp_2fa_replay_defense_csv_and_link_max_uses() {
         .expect("set-cookie header")
         .to_owned();
     assert!(set_cookie.starts_with("__Host-cp_admin="));
-    assert!(set_cookie.contains("HttpOnly") && set_cookie.contains("Secure") && set_cookie.contains("SameSite=Strict"));
+    assert!(
+        set_cookie.contains("HttpOnly")
+            && set_cookie.contains("Secure")
+            && set_cookie.contains("SameSite=Strict")
+    );
     let cookie_pair = set_cookie.split(';').next().unwrap().to_owned();
 
     // RFC 6238 §5.2 anti-replay: immediate reuse of the exact same 6-digit TOTP code MUST fail 401!
@@ -998,7 +1289,11 @@ async fn test_5_admin_argon2id_totp_2fa_replay_defense_csv_and_link_max_uses() {
         .send()
         .await
         .expect("totp replay");
-    assert_eq!(r_replay_totp.status(), reqwest::StatusCode::UNAUTHORIZED, "TOTP code replay MUST be blocked");
+    assert_eq!(
+        r_replay_totp.status(),
+        reqwest::StatusCode::UNAUTHORIZED,
+        "TOTP code replay MUST be blocked"
+    );
 
     // Authenticated Admin Overview
     let r_ov = client
@@ -1020,7 +1315,10 @@ async fn test_5_admin_argon2id_totp_2fa_replay_defense_csv_and_link_max_uses() {
         .await
         .expect("mk link");
     assert_eq!(r_mk.status(), reqwest::StatusCode::CREATED);
-    let link_id = r_mk.json::<Value>().await.unwrap()["id"].as_str().unwrap().to_owned();
+    let link_id = r_mk.json::<Value>().await.unwrap()["id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
 
     // v5.4 hardened link: unpaid opens do NOT burn max_uses=1 (per-IP cap=2), and once paid_uses=1 -> 409 Conflict!
     let r_use1 = client
@@ -1031,7 +1329,12 @@ async fn test_5_admin_argon2id_totp_2fa_replay_defense_csv_and_link_max_uses() {
         .expect("use1");
     assert_eq!(r_use1.status(), reqwest::StatusCode::CREATED);
     let use1_json: Value = r_use1.json().await.unwrap();
-    assert!(use1_json["checkout_url"].as_str().unwrap().contains("/pay/inv_"));
+    assert!(
+        use1_json["checkout_url"]
+            .as_str()
+            .unwrap()
+            .contains("/pay/inv_")
+    );
 
     // Mark link paid_uses=1 -> subsequent start MUST return 409 Conflict (LinkExpiredOrRevoked)!
     sqlx::query("UPDATE payment_links SET paid_uses = 1 WHERE id = $1")
@@ -1045,7 +1348,11 @@ async fn test_5_admin_argon2id_totp_2fa_replay_defense_csv_and_link_max_uses() {
         .send()
         .await
         .expect("use2");
-    assert_eq!(r_use2.status(), reqwest::StatusCode::CONFLICT, "max_uses=1 link must reject start after paid_uses=1");
+    assert_eq!(
+        r_use2.status(),
+        reqwest::StatusCode::CONFLICT,
+        "max_uses=1 link must reject start after paid_uses=1"
+    );
 
     // Insert a formula-injection ledger memo directly and verify CSV export neutralizes `=CMD` -> `'=CMD`!
     let evil_inv = use1_json["invoice_id"].as_str().unwrap();
@@ -1065,7 +1372,9 @@ async fn test_5_admin_argon2id_totp_2fa_replay_defense_csv_and_link_max_uses() {
         .expect("csv");
     assert_eq!(r_csv.status(), reqwest::StatusCode::OK);
     let csv_body = r_csv.text().await.expect("csv text");
-    assert!(csv_body.starts_with("id,tx_group_id,invoice_id,account,direction,asset,amount_atomic,memo,created_at\n"));
+    assert!(csv_body.starts_with(
+        "id,tx_group_id,invoice_id,account,direction,asset,amount_atomic,memo,created_at\n"
+    ));
     assert!(
         csv_body.contains("\"'=HYPERLINK("),
         "CSV formula injection MUST be neutralized with leading single quote: {csv_body}"
@@ -1086,11 +1395,26 @@ async fn test_6_v014_100_concurrent_payers_anti_frontrun_audit_chain_and_renew_c
     let fee_partial_tx = format!("0x{}", "d7".repeat(32));
     let fee_delta_tx = format!("0x{}", "d8".repeat(32));
     let mut bsc_txs = HashMap::new();
-    bsc_txs.insert(victim_tx_hash.clone(), (MERCHANT_EVM_1.to_owned(), 5_000_200_000_000_000_000_u128));
-    bsc_txs.insert(unmatched_big_tx.clone(), (MERCHANT_EVM_1.to_owned(), 50_000_000_000_000_000_000_u128));
-    bsc_txs.insert(fee_order_tx.clone(), (MERCHANT_EVM_1.to_owned(), 22_070_100_000_000_000_000_u128));
-    bsc_txs.insert(fee_partial_tx.clone(), (MERCHANT_EVM_1.to_owned(), 20_000_000_000_000_000_000_u128));
-    bsc_txs.insert(fee_delta_tx.clone(), (MERCHANT_EVM_1.to_owned(), 3_070_100_000_000_000_000_u128));
+    bsc_txs.insert(
+        victim_tx_hash.clone(),
+        (MERCHANT_EVM_1.to_owned(), 5_000_200_000_000_000_000_u128),
+    );
+    bsc_txs.insert(
+        unmatched_big_tx.clone(),
+        (MERCHANT_EVM_1.to_owned(), 50_000_000_000_000_000_000_u128),
+    );
+    bsc_txs.insert(
+        fee_order_tx.clone(),
+        (MERCHANT_EVM_1.to_owned(), 22_070_100_000_000_000_000_u128),
+    );
+    bsc_txs.insert(
+        fee_partial_tx.clone(),
+        (MERCHANT_EVM_1.to_owned(), 20_000_000_000_000_000_000_u128),
+    );
+    bsc_txs.insert(
+        fee_delta_tx.clone(),
+        (MERCHANT_EVM_1.to_owned(), 3_070_100_000_000_000_000_u128),
+    );
 
     let h = setup_harness(pool.clone(), bsc_txs, HashMap::new()).await;
     let client = reqwest::Client::new();
@@ -1116,7 +1440,11 @@ async fn test_6_v014_100_concurrent_payers_anti_frontrun_audit_chain_and_renew_c
                 }),
             )
             .await;
-            assert_eq!(resp.status(), reqwest::StatusCode::CREATED, "concurrent payer #{idx} failed");
+            assert_eq!(
+                resp.status(),
+                reqwest::StatusCode::CREATED,
+                "concurrent payer #{idx} failed"
+            );
             let body: Value = resp.json().await.expect("invoice json");
             body["id"].as_str().expect("id").to_owned()
         }));
@@ -1136,13 +1464,19 @@ async fn test_6_v014_100_concurrent_payers_anti_frontrun_audit_chain_and_renew_c
     assert_eq!(rows.len(), 100);
     let mut unique_amounts = std::collections::HashSet::new();
     for (_, exp_s, tol_c) in &rows {
-        assert_eq!(*tol_c, 0, "shared pool micro-slots MUST store tolerance_cents = 0");
+        assert_eq!(
+            *tol_c, 0,
+            "shared pool micro-slots MUST store tolerance_cents = 0"
+        );
         let amt = exp_s.parse::<u128>().expect("u128");
         assert!(
             (1_000_100_000_000_000_000_u128..=1_010_000_000_000_000_000_u128).contains(&amt),
             "micro-slot {amt} outside 1.0001..=1.0100"
         );
-        assert!(unique_amounts.insert(amt), "duplicate micro-slot detected: {amt}");
+        assert!(
+            unique_amounts.insert(amt),
+            "duplicate micro-slot detected: {amt}"
+        );
     }
     assert_eq!(unique_amounts.len(), 100);
 
@@ -1155,14 +1489,16 @@ async fn test_6_v014_100_concurrent_payers_anti_frontrun_audit_chain_and_renew_c
     .fetch_one(&pool)
     .await
     .expect("count new invoice audit rows");
-    assert_eq!(new_audit_count, 100, "all 100 concurrent invoices must have audit_log entries");
+    assert_eq!(
+        new_audit_count, 100,
+        "all 100 concurrent invoices must have audit_log entries"
+    );
 
-    let audit_rows: Vec<(i64, String, String)> = sqlx::query_as(
-        "SELECT id, prev_hash_hex, entry_hash_hex FROM audit_log ORDER BY id ASC",
-    )
-    .fetch_all(&pool)
-    .await
-    .expect("read audit_log");
+    let audit_rows: Vec<(i64, String, String)> =
+        sqlx::query_as("SELECT id, prev_hash_hex, entry_hash_hex FROM audit_log ORDER BY id ASC")
+            .fetch_all(&pool)
+            .await
+            .expect("read audit_log");
     for pair in audit_rows.windows(2) {
         assert_eq!(
             pair[1].1, pair[0].2,
@@ -1187,7 +1523,10 @@ async fn test_6_v014_100_concurrent_payers_anti_frontrun_audit_chain_and_renew_c
     )
     .await;
     assert_eq!(ra.status(), reqwest::StatusCode::CREATED);
-    let inv_a = ra.json::<Value>().await.unwrap()["id"].as_str().unwrap().to_owned();
+    let inv_a = ra.json::<Value>().await.unwrap()["id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
 
     let (rb, _) = signed_bridge_post(
         &client,
@@ -1203,7 +1542,10 @@ async fn test_6_v014_100_concurrent_payers_anti_frontrun_audit_chain_and_renew_c
     )
     .await;
     assert_eq!(rb.status(), reqwest::StatusCode::CREATED);
-    let inv_b = rb.json::<Value>().await.unwrap()["id"].as_str().unwrap().to_owned();
+    let inv_b = rb.json::<Value>().await.unwrap()["id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
 
     // Attacker A submits Victim B's $5.0002 TXID -> MUST fail 409 Conflict!
     let steal_resp = client
@@ -1287,7 +1629,11 @@ async fn test_6_v014_100_concurrent_payers_anti_frontrun_audit_chain_and_renew_c
             .send()
             .await
             .expect("renew");
-        assert_eq!(r_ren.status(), reqwest::StatusCode::OK, "renew #{round} must succeed");
+        assert_eq!(
+            r_ren.status(),
+            reqwest::StatusCode::OK,
+            "renew #{round} must succeed"
+        );
     }
     sqlx::query("UPDATE invoices SET status = 'expired', expires_at = NOW() - INTERVAL '1 minute' WHERE id = $1")
         .bind(&inv_a)
@@ -1357,7 +1703,10 @@ async fn test_6_v014_100_concurrent_payers_anti_frontrun_audit_chain_and_renew_c
         .await
         .unwrap();
     let tron_fee_cents = tron_snap["network_fee_usd_cents"].as_i64().unwrap();
-    assert!(tron_fee_cents > 100, "TRON snapshot must expose positive network_fee_usd_cents");
+    assert!(
+        tron_fee_cents > 100,
+        "TRON snapshot must expose positive network_fee_usd_cents"
+    );
     // Shared micro-slot adds +0.0001 which rounds `quoted_usd_cents` up by 1 cent (`div_ceil`).
     assert_eq!(tron_quoted, 1000 + tron_fee_cents + 1);
 
@@ -1387,14 +1736,16 @@ async fn test_6_v014_100_concurrent_payers_anti_frontrun_audit_chain_and_renew_c
     // 6b) Inject a live congested BSC gas spike (120 Gwei -> $5.07 fee on $17.00 order => $22.0701 deposit),
     //     settle via mock BSC RPC, and verify balanced `network_fee_reserve` double-entry rows!
     let now_u = u64::try_from(OffsetDateTime::now_utc().unix_timestamp().max(0)).unwrap_or(0);
-    h.state.fees.upsert_sample(cryptopay_chains::ChainFeeSample {
-        chain: Chain::Bsc,
-        gas_price_wei: Some(120_000_000_000),
-        tron_energy_fee_sun: None,
-        tron_tx_fee_sun: None,
-        updated_at_unix: now_u,
-        source: cryptopay_chains::FeeSource::LiveRpc,
-    });
+    h.state
+        .fees
+        .upsert_sample(cryptopay_chains::ChainFeeSample {
+            chain: Chain::Bsc,
+            gas_price_wei: Some(120_000_000_000),
+            tron_energy_fee_sun: None,
+            tron_tx_fee_sun: None,
+            updated_at_unix: now_u,
+            source: cryptopay_chains::FeeSource::LiveRpc,
+        });
     let (r_bsc_fee, _) = signed_bridge_post(
         &client,
         &h.base_url,
@@ -1433,7 +1784,10 @@ async fn test_6_v014_100_concurrent_payers_anti_frontrun_audit_chain_and_renew_c
     .fetch_one(&pool)
     .await
     .expect("fee reserve count");
-    assert_eq!(fee_reserve_rows, 1, "settling a fee-bearing invoice must credit network_fee_reserve");
+    assert_eq!(
+        fee_reserve_rows, 1,
+        "settling a fee-bearing invoice must credit network_fee_reserve"
+    );
 
     let unbalanced_fee_groups: i64 = sqlx::query_scalar(
         "SELECT COUNT(*) FROM (SELECT tx_group_id FROM ledger_entries WHERE invoice_id = $1 \
@@ -1444,7 +1798,10 @@ async fn test_6_v014_100_concurrent_payers_anti_frontrun_audit_chain_and_renew_c
     .fetch_one(&pool)
     .await
     .expect("fee balance check");
-    assert_eq!(unbalanced_fee_groups, 0, "network_fee_reserve double-entry ledger must balance to zero");
+    assert_eq!(
+        unbalanced_fee_groups, 0,
+        "network_fee_reserve double-entry ledger must balance to zero"
+    );
 
     // 6c) P0-1 Delta Top-Up parent fee reserve: underpaying a fee-bearing $18+$5.07=$23.0701 invoice by $3.0701
     //     and paying the spawned Delta Top-Up child MUST book parent's `network_fee_reserve` atomically!
@@ -1462,7 +1819,10 @@ async fn test_6_v014_100_concurrent_payers_anti_frontrun_audit_chain_and_renew_c
     )
     .await;
     assert_eq!(r_p_fee.status(), reqwest::StatusCode::CREATED);
-    let inv_p_fee = r_p_fee.json::<Value>().await.unwrap()["id"].as_str().unwrap().to_owned();
+    let inv_p_fee = r_p_fee.json::<Value>().await.unwrap()["id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
 
     let r_part = client
         .post(format!("{}/v1/checkout/{inv_p_fee}/txid", h.base_url))
@@ -1474,7 +1834,10 @@ async fn test_6_v014_100_concurrent_payers_anti_frontrun_audit_chain_and_renew_c
     assert_eq!(r_part.status(), reqwest::StatusCode::OK);
     let part_snap: Value = r_part.json().await.unwrap();
     assert_eq!(part_snap["status"], json!("underpaid"));
-    let child_fee_id = part_snap["delta_topup_invoice_id"].as_str().expect("delta child id").to_owned();
+    let child_fee_id = part_snap["delta_topup_invoice_id"]
+        .as_str()
+        .expect("delta child id")
+        .to_owned();
 
     let r_child_done = client
         .post(format!("{}/v1/checkout/{child_fee_id}/txid", h.base_url))
@@ -1492,21 +1855,29 @@ async fn test_6_v014_100_concurrent_payers_anti_frontrun_audit_chain_and_renew_c
     .fetch_all(&pool)
     .await
     .expect("parent delta fee reserve rows");
-    let expected_parent_fee: String = sqlx::query_scalar(
-        "SELECT network_fee_atomic::text FROM invoices WHERE id = $1",
-    )
-    .bind(&inv_p_fee)
-    .fetch_one(&pool)
-    .await
-    .expect("parent network_fee_atomic");
-    let child_chain_tx_id: i64 = sqlx::query_scalar(
-        "SELECT id FROM chain_txs WHERE invoice_id = $1",
-    )
-    .bind(&child_fee_id)
-    .fetch_one(&pool)
-    .await
-    .expect("child chain_tx_id");
-    assert_eq!(parent_fee_rows.len(), 1, "parent must receive strictly 1 network_fee_reserve credit");
-    assert_eq!(parent_fee_rows[0].0, expected_parent_fee, "parent reserve must match stored network_fee_atomic");
-    assert_eq!(parent_fee_rows[0].1, child_chain_tx_id, "parent reserve must reference completing child chain_tx_id");
+    let expected_parent_fee: String =
+        sqlx::query_scalar("SELECT network_fee_atomic::text FROM invoices WHERE id = $1")
+            .bind(&inv_p_fee)
+            .fetch_one(&pool)
+            .await
+            .expect("parent network_fee_atomic");
+    let child_chain_tx_id: i64 =
+        sqlx::query_scalar("SELECT id FROM chain_txs WHERE invoice_id = $1")
+            .bind(&child_fee_id)
+            .fetch_one(&pool)
+            .await
+            .expect("child chain_tx_id");
+    assert_eq!(
+        parent_fee_rows.len(),
+        1,
+        "parent must receive strictly 1 network_fee_reserve credit"
+    );
+    assert_eq!(
+        parent_fee_rows[0].0, expected_parent_fee,
+        "parent reserve must match stored network_fee_atomic"
+    );
+    assert_eq!(
+        parent_fee_rows[0].1, child_chain_tx_id,
+        "parent reserve must reference completing child chain_tx_id"
+    );
 }

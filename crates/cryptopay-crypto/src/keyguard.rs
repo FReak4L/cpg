@@ -13,10 +13,14 @@ pub fn reject_secret_material(input: &str) -> Result<(), CryptoError> {
         return Err(CryptoError::SecretMaterialRejected("PEM private key block"));
     }
     if lower.contains("\"ciphertext\"") && lower.contains("\"kdf\"") {
-        return Err(CryptoError::SecretMaterialRejected("Ethereum JSON keystore file"));
+        return Err(CryptoError::SecretMaterialRejected(
+            "Ethereum JSON keystore file",
+        ));
     }
 
-    for token in input.split(|c: char| c.is_whitespace() || matches!(c, '"' | '\'' | ',' | '[' | ']' | '=' | ';')) {
+    for token in input
+        .split(|c: char| c.is_whitespace() || matches!(c, '"' | '\'' | ',' | '[' | ']' | '=' | ';'))
+    {
         let t = token.trim();
         if t.is_empty() {
             continue;
@@ -30,24 +34,34 @@ pub fn reject_secret_material(input: &str) -> Result<(), CryptoError> {
                 || tl.starts_with("zprv")
                 || tl.starts_with("ltpv"))
         {
-            return Err(CryptoError::SecretMaterialRejected("extended private key (xprv/tprv/yprv/zprv)"));
+            return Err(CryptoError::SecretMaterialRejected(
+                "extended private key (xprv/tprv/yprv/zprv)",
+            ));
         }
         // Raw 256-bit hex private key (0x + 64 hex) — note: EVM addresses are 40 hex, TON raw has `0:` prefix.
         if let Some(hex_body) = t.strip_prefix("0x").or_else(|| t.strip_prefix("0X"))
             && hex_body.len() == 64
             && hex_body.bytes().all(|b| b.is_ascii_hexdigit())
         {
-            return Err(CryptoError::SecretMaterialRejected("raw 0x 64-hex private key"));
+            return Err(CryptoError::SecretMaterialRejected(
+                "raw 0x 64-hex private key",
+            ));
         }
         // Raw 512-bit hex key (64-byte Ed25519 keypair or BIP-32 raw seed, 128 hex chars)
-        let stripped_hex = t.strip_prefix("0x").or_else(|| t.strip_prefix("0X")).unwrap_or(t);
+        let stripped_hex = t
+            .strip_prefix("0x")
+            .or_else(|| t.strip_prefix("0X"))
+            .unwrap_or(t);
         if stripped_hex.len() == 128 && stripped_hex.bytes().all(|b| b.is_ascii_hexdigit()) {
-            return Err(CryptoError::SecretMaterialRejected("raw 512-bit (128-hex) private key / seed"));
+            return Err(CryptoError::SecretMaterialRejected(
+                "raw 512-bit (128-hex) private key / seed",
+            ));
         }
         // Bitcoin / TRON WIF private keys (51–52 Base58 chars starting with 5, K, or L)
         if (t.len() == 51 || t.len() == 52)
             && matches!(t.as_bytes()[0], b'5' | b'K' | b'L')
-            && t.bytes().all(|b| b.is_ascii_alphanumeric() && !matches!(b, b'0' | b'O' | b'I' | b'l'))
+            && t.bytes()
+                .all(|b| b.is_ascii_alphanumeric() && !matches!(b, b'0' | b'O' | b'I' | b'l'))
         {
             return Err(CryptoError::SecretMaterialRejected("WIF private key"));
         }
@@ -75,12 +89,16 @@ pub fn reject_secret_material(input: &str) -> Result<(), CryptoError> {
             }
         }
         for candidate in candidates {
-            let cleaned = candidate.trim().trim_matches(|c| matches!(c, '"' | '\'' | ',' | '[' | ']'));
+            let cleaned = candidate
+                .trim()
+                .trim_matches(|c| matches!(c, '"' | '\'' | ',' | '[' | ']'));
             let words: Vec<&str> = cleaned.split_whitespace().collect();
             if matches!(words.len(), 12 | 15 | 18 | 21 | 24)
                 && words.iter().all(|w| is_bip39_word_shape(w))
             {
-                return Err(CryptoError::SecretMaterialRejected("BIP-39 seed phrase (12–24 words)"));
+                return Err(CryptoError::SecretMaterialRejected(
+                    "BIP-39 seed phrase (12–24 words)",
+                ));
             }
         }
 
@@ -92,7 +110,9 @@ pub fn reject_secret_material(input: &str) -> Result<(), CryptoError> {
         if !line_words.is_empty() && line_words.iter().all(|w| is_bip39_word_shape(w)) {
             consecutive_bip39_words += line_words.len();
             if consecutive_bip39_words >= 12 {
-                return Err(CryptoError::SecretMaterialRejected("multi-line BIP-39 seed phrase"));
+                return Err(CryptoError::SecretMaterialRejected(
+                    "multi-line BIP-39 seed phrase",
+                ));
             }
         } else {
             consecutive_bip39_words = 0;
