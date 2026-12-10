@@ -2242,15 +2242,15 @@ fn extra_trusted_proxy_cidrs() -> &'static [TrustedCidr] {
 }
 
 fn is_trusted_proxy_ip(ip: IpAddr, extra: &[TrustedCidr]) -> bool {
+    // Only loopback is implicitly trusted; RFC1918/Docker/LAN reverse proxies MUST be explicitly
+    // allowlisted via `CRYPTOPAY_TRUSTED_PROXY_CIDRS` to prevent CWE-348 X-Forwarded-For spoofing.
     let builtin = match ip {
-        IpAddr::V4(v4) => {
-            v4.is_loopback() || v4.is_private() || v4.is_link_local()
-        }
+        IpAddr::V4(v4) => v4.is_loopback(),
         IpAddr::V6(v6) => {
             if let Some(v4) = v6.to_ipv4_mapped() {
-                v4.is_loopback() || v4.is_private() || v4.is_link_local()
+                v4.is_loopback()
             } else {
-                v6.is_loopback() || (v6.segments()[0] & 0xfe00) == 0xfc00 || (v6.segments()[0] & 0xffc0) == 0xfe80
+                v6.is_loopback()
             }
         }
     };
@@ -2418,10 +2418,16 @@ mod webui_csp_tests {
         assert_eq!(resolve_client_ip(IpAddr::V4(Ipv4Addr::LOCALHOST), &h_cf, &[], true), cf_ip);
         assert_eq!(resolve_client_ip(IpAddr::V4(Ipv4Addr::LOCALHOST), &h_cf, &[], false), xff_client);
 
-        // 2. Docker RFC1918 proxy + multi-hop XFF picks rightmost non-proxy hop
+        // 2. Unconfigured RFC1918/Docker peer CANNOT spoof XFF (CWE-348 fail-closed),
+        //    while explicitly allowlisted proxy CIDRs pick the rightmost non-proxy hop.
         let mut h_xff = HeaderMap::new();
         h_xff.insert("x-forwarded-for", HeaderValue::from_static("198.51.100.7, 203.0.113.99, 10.0.0.5"));
-        assert_eq!(resolve_client_ip(docker_proxy, &h_xff, &[], false), xff_client);
+        assert_eq!(resolve_client_ip(docker_proxy, &h_xff, &[], false), docker_proxy);
+        let docker_trusted = [
+            TrustedCidr::parse("172.16.0.0/12").unwrap(),
+            TrustedCidr::parse("10.0.0.0/8").unwrap(),
+        ];
+        assert_eq!(resolve_client_ip(docker_proxy, &h_xff, &docker_trusted, false), xff_client);
 
         // 3. Loopback + X-Real-IP fallback
         let mut h_real = HeaderMap::new();
