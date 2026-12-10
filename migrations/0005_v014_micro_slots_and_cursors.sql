@@ -10,9 +10,6 @@ ALTER TABLE invoices
     CHECK (rail_switch_count BETWEEN 0 AND 15) NOT VALID;
 
 ALTER TABLE invoices
-    VALIDATE CONSTRAINT invoices_rail_switch_count_check;
-
-ALTER TABLE invoices
     ADD COLUMN IF NOT EXISTS renew_count SMALLINT NOT NULL DEFAULT 0,
     ADD COLUMN IF NOT EXISTS network_fee_usd_cents BIGINT NOT NULL DEFAULT 0,
     ADD COLUMN IF NOT EXISTS network_fee_atomic NUMERIC(38, 0) NOT NULL DEFAULT 0,
@@ -30,12 +27,6 @@ ALTER TABLE invoices
     ADD CONSTRAINT invoices_network_fee_atomic_check CHECK (network_fee_atomic >= 0) NOT VALID,
     ADD CONSTRAINT invoices_fee_source_check CHECK (fee_source IS NULL OR fee_source IN ('live_rpc', 'fallback_estimate')) NOT VALID;
 
-ALTER TABLE invoices
-    VALIDATE CONSTRAINT invoices_renew_count_check,
-    VALIDATE CONSTRAINT invoices_network_fee_usd_cents_check,
-    VALIDATE CONSTRAINT invoices_network_fee_atomic_check,
-    VALIDATE CONSTRAINT invoices_fee_source_check;
-
 ALTER TABLE ledger_entries
     DROP CONSTRAINT IF EXISTS ledger_entries_account_check;
 
@@ -50,9 +41,6 @@ ALTER TABLE ledger_entries
         'aml_burned_loss',
         'network_fee_reserve'
     )) NOT VALID;
-
-ALTER TABLE ledger_entries
-    VALIDATE CONSTRAINT ledger_entries_account_check;
 
 CREATE TABLE IF NOT EXISTS chain_scan_cursors (
     chain               TEXT NOT NULL CHECK (chain IN ('tron','ton','bsc','arbitrum','base','polygon','ethereum')),
@@ -69,3 +57,14 @@ VALUES ('0005_v014_micro_slots_and_cursors')
 ON CONFLICT (version) DO NOTHING;
 
 COMMIT;
+
+-- Validate constraints in a separate statement after releasing the ALTER TABLE ACCESS EXCLUSIVE lock.
+ALTER TABLE invoices
+    VALIDATE CONSTRAINT invoices_rail_switch_count_check,
+    VALIDATE CONSTRAINT invoices_renew_count_check,
+    VALIDATE CONSTRAINT invoices_network_fee_usd_cents_check,
+    VALIDATE CONSTRAINT invoices_network_fee_atomic_check,
+    VALIDATE CONSTRAINT invoices_fee_source_check;
+
+ALTER TABLE ledger_entries
+    VALIDATE CONSTRAINT ledger_entries_account_check;

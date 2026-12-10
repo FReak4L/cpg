@@ -22,6 +22,7 @@ pub struct InvoiceBroadcast {
     pub invoice_id: String,
     pub payload_json: String,
     pub is_terminal: bool,
+    pub emitted_unix_nanos: i128,
 }
 
 /// Shared application state (lock-free hot reads via `ArcSwap` for wallets, oracle quotes & `256 KiB` `ThreatBloom`!).

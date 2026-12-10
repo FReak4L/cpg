@@ -1280,11 +1280,11 @@ async fn spawn_delta_topup_tx(
     )
     .await?;
 
-    let mut candidate_atomic = if is_hd {
-        shortfall_atomic.max(1)
-    } else {
-        cryptopay_types::quantize_atomic_ceil(AtomicAmount(shortfall_atomic.max(1)), decimals, display_dec)?.raw()
-    };
+    // Always quantize to display_dec (ceiling) on BOTH HD and shared-pool delta top-ups so
+    // `expected_atomic` matches the human-displayed decimal string and never triggers checkout anti-phishing alerts!
+    let mut candidate_atomic =
+        cryptopay_types::quantize_atomic_ceil(AtomicAmount(shortfall_atomic.max(1)), decimals, display_dec)?
+            .raw();
     let mut found_free = false;
     for _ in 0..200_u16 {
         let collides = active_bands.iter().any(|&(existing, existing_tol)| {

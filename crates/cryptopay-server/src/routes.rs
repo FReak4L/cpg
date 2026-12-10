@@ -873,6 +873,7 @@ struct SseLoopState {
     invoice_id: String,
     rx: tokio::sync::broadcast::Receiver<InvoiceBroadcast>,
     initial_payload: Option<String>,
+    last_revision_nanos: i128,
     done: bool,
 }
 
@@ -883,6 +884,7 @@ async fn stream_invoice_sse(
 ) -> Result<Sse<impl Stream<Item = Result<Event, Infallible>>>, ServerError> {
     let sse_guard = state.sse_tracker.acquire(ip).await?;
     let rx = state.sse_tx.subscribe();
+    let reload_started = OffsetDateTime::now_utc().unix_timestamp_nanos();
     let inv = repo::get_invoice_by_id(&state.pool, &invoice_id)
         .await?
         .ok_or(ServerError::NotFound)?;
@@ -896,6 +898,7 @@ async fn stream_invoice_sse(
         invoice_id,
         rx,
         initial_payload: Some(initial_json),
+        last_revision_nanos: reload_started,
         done: initial_terminal,
     };
 
@@ -909,19 +912,24 @@ async fn stream_invoice_sse(
         loop {
             match st.rx.recv().await {
                 Ok(msg) if msg.invoice_id == st.invoice_id => {
+                    if msg.emitted_unix_nanos < st.last_revision_nanos {
+                        continue;
+                    }
+                    st.last_revision_nanos = msg.emitted_unix_nanos;
                     st.done = msg.is_terminal;
                     return Some((Ok(Event::default().data(msg.payload_json)), st));
                 }
                 Ok(_) => {}
                 Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => {
-                    // Resubscribe BEFORE reloading from PostgreSQL so stale pre-reload events
-                    // still sitting in the old receiver cannot overwrite the fresh snapshot.
-                    // If reload fails, close the stream so EventSource reconnects cleanly.
+                    // Resubscribe BEFORE reloading from PostgreSQL and advance `last_revision_nanos`
+                    // so stale pre-reload events can never regress a fresher checkout snapshot.
+                    let reload_ts = OffsetDateTime::now_utc().unix_timestamp_nanos();
                     st.rx = st.state.sse_tx.subscribe();
                     if let Ok(Some(fresh)) = repo::get_invoice_by_id(&st.state.pool, &st.invoice_id).await
                         && let Ok(snap) = build_checkout_snapshot(&st.state, fresh).await
                         && let Ok(json) = serde_json::to_string(&snap)
                     {
+                        st.last_revision_nanos = st.last_revision_nanos.max(reload_ts);
                         st.done = matches!(
                             snap.status.as_str(),
                             "confirmed" | "overpaid" | "quarantined_aml_hold"
@@ -1984,6 +1992,7 @@ pub(crate) fn broadcast_snapshot(state: &AppState, snap: &CheckoutSnapshotDto, i
             invoice_id: snap.id.clone(),
             payload_json,
             is_terminal,
+            emitted_unix_nanos: OffsetDateTime::now_utc().unix_timestamp_nanos(),
         });
     }
 }
