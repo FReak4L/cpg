@@ -16,7 +16,8 @@ use crate::rlp::ERC20_TRANSFER_SELECTOR;
 
 const TRON_CONTRACT_TRANSFER: u64 = 1;
 const TRON_CONTRACT_TRIGGER_SMART: u64 = 31;
-const TON_V4R2_TX_SIGN_DOMAIN: &[u8] = b"cryptopay:ton_v4r2:tx:v1";
+/// Official TON TEP-74 Jetton `transfer` opcode (`0x0f8a7ea5`).
+const TON_JETTON_TRANSFER_OPCODE: u32 = 0x0f8a_7ea5;
 
 /// Verified summary of a TRON `Transaction.raw` protobuf payload.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -168,9 +169,9 @@ pub fn verify_tron_raw_protobuf(
                 ));
             }
             let (to_addr, amount_sun) = parse_tron_transfer_contract(inner)?;
-            if amount_sun == 0 {
+            if amount_sun == 0 || i64::try_from(amount_sun).is_err() {
                 return Err(SignerError::PolicyViolation(
-                    "zero-amount TRON TransferContract forbidden",
+                    "TRON TransferContract amount must be in positive int64 range (1..=i64::MAX)",
                 ));
             }
             match purpose {
@@ -266,7 +267,9 @@ pub fn verify_tron_raw_protobuf(
     }
 }
 
-/// Verifies a TON Wallet v4R2 transfer against destination pinning and signs its canonical digest.
+/// Verifies a TON Wallet v4R2 transfer against destination pinning and signs the canonical
+/// TON Wallet v4R2 TVM signing-body cell SHA-256 representation hash:
+/// `subwallet_id(32) | valid_until(32) | seqno(32) | op=0(8) | send_mode(8)` + `ref(internal_msg)`.
 #[allow(clippy::too_many_lines)]
 pub fn verify_and_sign_ton_v4r2(
     req: &TonUnsignedTransfer,
@@ -292,10 +295,15 @@ pub fn verify_and_sign_ton_v4r2(
         ));
     }
 
-    let verified_recipient = if req.is_jetton_transfer {
+    let (verified_recipient, refund_dest_opt) = if req.is_jetton_transfer {
         if !matches!(req.purpose, SweepPurpose::ColdVaultSweep) {
             return Err(SignerError::PolicyViolation(
                 "TON Jetton transfer is forbidden for GasTopUp",
+            ));
+        }
+        if req.send_mode != 3 {
+            return Err(SignerError::PolicyViolation(
+                "TON Jetton transfer must use bounded send_mode = 3 (not carry-all 128/160)",
             ));
         }
         let j_rcpt_str = req
@@ -311,21 +319,29 @@ pub fn verify_and_sign_ton_v4r2(
                 "TON Jetton recipient is NOT pinned in [active] Cold Vault",
             ));
         }
-        if let Some(resp_str) = req.response_destination.as_deref() {
-            let resp = TonAddress::parse(resp_str)
-                .map_err(|_| SignerError::InvalidTransaction("invalid TON response_destination"))?;
-            if resp.is_zero() {
-                return Err(SignerError::PolicyViolation(
-                    "zero TON response_destination forbidden",
-                ));
-            }
-        }
-        if u128::from(req.amount_nanotons) > max_gas_topup_atomic(Chain::Ton) {
+        let resp_str = req
+            .response_destination
+            .as_deref()
+            .ok_or(SignerError::PolicyViolation(
+                "missing response_destination for TON Jetton sweep",
+            ))?;
+        let resp = TonAddress::parse(resp_str)
+            .map_err(|_| SignerError::InvalidTransaction("invalid TON response_destination"))?;
+        if resp.is_zero()
+            || (!policy.is_pinned_cold_ton(resp) && !policy.is_verified_airlock_ton(resp, None))
+        {
             return Err(SignerError::PolicyViolation(
-                "TON Jetton forward gas attachment exceeds 0.25 TON ceiling",
+                "TON Jetton response_destination must be pinned in [active] or [airlock]",
             ));
         }
-        j_rcpt
+        if req.amount_nanotons == 0
+            || u128::from(req.amount_nanotons) > max_gas_topup_atomic(Chain::Ton)
+        {
+            return Err(SignerError::PolicyViolation(
+                "TON Jetton forward gas attachment outside (0, 0.25 TON] ceiling",
+            ));
+        }
+        (j_rcpt, Some(resp))
     } else {
         match req.purpose {
             SweepPurpose::ColdVaultSweep => {
@@ -360,22 +376,44 @@ pub fn verify_and_sign_ton_v4r2(
                 }
             }
         }
-        dest
+        (dest, None)
     };
 
-    let mut hasher = Sha256::new();
-    hasher.update(TON_V4R2_TX_SIGN_DOMAIN);
-    hasher.update(req.subwallet_id.to_be_bytes());
-    hasher.update(req.valid_until.to_be_bytes());
-    hasher.update(req.seqno.to_be_bytes());
-    hasher.update([req.send_mode]);
-    hasher.update(dest.workchain.to_be_bytes());
-    hasher.update(dest.hash);
-    hasher.update(req.amount_nanotons.to_be_bytes());
-    hasher.update([u8::from(req.is_jetton_transfer)]);
-    hasher.update(verified_recipient.workchain.to_be_bytes());
-    hasher.update(verified_recipient.hash);
-    let digest: [u8; 32] = hasher.finalize().into();
+    // Build canonical TON Wallet v4R2 TVM signing-body cell hash (pure-Rust TVM cell repr):
+    let (msg_cell_depth, msg_cell_hash) = if let Some(refund_dest) = refund_dest_opt {
+        let mut j_body = Vec::with_capacity(96);
+        j_body.extend_from_slice(&TON_JETTON_TRANSFER_OPCODE.to_be_bytes());
+        j_body.extend_from_slice(&0_u64.to_be_bytes()); // query_id = 0
+        j_body.extend_from_slice(&verified_recipient.workchain.to_be_bytes());
+        j_body.extend_from_slice(&verified_recipient.hash);
+        j_body.extend_from_slice(&refund_dest.workchain.to_be_bytes());
+        j_body.extend_from_slice(&refund_dest.hash);
+        let j_hash = tvm_ordinary_cell_hash(&j_body, &[]);
+
+        let mut int_msg = Vec::with_capacity(48);
+        int_msg.push(0x18); // int_msg_info$0 ihr_disabled:1 bounce:1 bounced:0
+        int_msg.extend_from_slice(&dest.workchain.to_be_bytes());
+        int_msg.extend_from_slice(&dest.hash);
+        int_msg.extend_from_slice(&req.amount_nanotons.to_be_bytes());
+        let msg_hash = tvm_ordinary_cell_hash(&int_msg, &[(0_u16, j_hash)]);
+        (1_u16, msg_hash)
+    } else {
+        let mut int_msg = Vec::with_capacity(48);
+        int_msg.push(0x10); // non-bounceable int_msg_info
+        int_msg.extend_from_slice(&dest.workchain.to_be_bytes());
+        int_msg.extend_from_slice(&dest.hash);
+        int_msg.extend_from_slice(&req.amount_nanotons.to_be_bytes());
+        let msg_hash = tvm_ordinary_cell_hash(&int_msg, &[]);
+        (0_u16, msg_hash)
+    };
+
+    let mut body_bytes = Vec::with_capacity(14);
+    body_bytes.extend_from_slice(&req.subwallet_id.to_be_bytes());
+    body_bytes.extend_from_slice(&req.valid_until.to_be_bytes());
+    body_bytes.extend_from_slice(&req.seqno.to_be_bytes());
+    body_bytes.push(0_u8); // v4R2 op = 0 (simple send)
+    body_bytes.push(req.send_mode);
+    let digest = tvm_ordinary_cell_hash(&body_bytes, &[(msg_cell_depth, msg_cell_hash)]);
 
     let sig = signing_key.sign(&digest);
     Ok(SignedTonTransfer {
@@ -384,6 +422,24 @@ pub fn verify_and_sign_ton_v4r2(
         verified_recipient_uq: verified_recipient.to_non_bounceable_uq(),
         send_mode: req.send_mode,
     })
+}
+
+/// Computes canonical TON TVM ordinary cell SHA-256 representation hash for byte-aligned data + refs.
+fn tvm_ordinary_cell_hash(data: &[u8], refs: &[(u16, [u8; 32])]) -> [u8; 32] {
+    let mut h = Sha256::new();
+    #[allow(clippy::cast_possible_truncation)]
+    let d1 = refs.len() as u8;
+    #[allow(clippy::cast_possible_truncation)]
+    let d2 = (data.len() * 2) as u8;
+    h.update([d1, d2]);
+    h.update(data);
+    for (depth, _) in refs {
+        h.update(depth.to_be_bytes());
+    }
+    for (_, ref_hash) in refs {
+        h.update(ref_hash);
+    }
+    h.finalize().into()
 }
 
 fn parse_tron_21b_address(bytes: &[u8]) -> Result<TronAddress, SignerError> {

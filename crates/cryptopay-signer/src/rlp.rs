@@ -11,11 +11,16 @@ use tiny_keccak::{Hasher, Keccak};
 
 use crate::error::SignerError;
 use crate::policy::{
-    SweepPurpose, VerifiedColdVaultPolicy, evm_chain_from_id, max_gas_topup_atomic,
+    SweepPurpose, VerifiedColdVaultPolicy, evm_chain_from_id, max_evm_fee_per_gas_wei,
+    max_gas_topup_atomic,
 };
 
 /// Exact ERC-20 `transfer(address,uint256)` 4-byte ABI function selector.
 pub const ERC20_TRANSFER_SELECTOR: [u8; 4] = [0xa9, 0x05, 0x9c, 0xbb];
+/// Hard byte-length cap on raw unsigned EVM EIP-1559 payloads before RLP decoding (`DoS` guard).
+pub const MAX_UNSIGNED_EVM_TX_BYTES: usize = 2_048;
+/// Minimum EVM gas limit for 68-byte ERC-20 `transfer(address,uint256)` calldata (`> 21_000 + 68*16`).
+pub const MIN_ERC20_TRANSFER_GAS_LIMIT: u64 = 25_000;
 
 /// Decoded and policy-verified EIP-1559 unsigned transaction fields.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -241,7 +246,7 @@ fn trim_be_usize(val: usize) -> Vec<u8> {
 #[allow(clippy::too_many_arguments)]
 pub fn encode_unsigned_eip1559_tx(
     chain_id: u64,
-    nonce: u64,
+    tx_sequence: u64,
     max_priority_fee_per_gas: u128,
     max_fee_per_gas: u128,
     gas_limit: u64,
@@ -251,7 +256,7 @@ pub fn encode_unsigned_eip1559_tx(
 ) -> Vec<u8> {
     let mut payload = Vec::with_capacity(96 + data.len());
     encode_rlp_u128(u128::from(chain_id), &mut payload);
-    encode_rlp_u128(u128::from(nonce), &mut payload);
+    encode_rlp_u128(u128::from(tx_sequence), &mut payload);
     encode_rlp_u128(max_priority_fee_per_gas, &mut payload);
     encode_rlp_u128(max_fee_per_gas, &mut payload);
     encode_rlp_u128(u128::from(gas_limit), &mut payload);
@@ -273,6 +278,11 @@ pub fn verify_unsigned_eip1559_tx(
     policy: &VerifiedColdVaultPolicy,
     purpose: SweepPurpose,
 ) -> Result<VerifiedEip1559Tx, SignerError> {
+    if unsigned_tx.len() > MAX_UNSIGNED_EVM_TX_BYTES {
+        return Err(SignerError::InvalidTransaction(
+            "unsigned EIP-1559 payload exceeds 2 KiB safety limit",
+        ));
+    }
     if unsigned_tx.first() != Some(&0x02) {
         return Err(SignerError::InvalidTransaction(
             "only EIP-1559 Type-2 (0x02) EVM transactions are permitted",
@@ -295,14 +305,27 @@ pub fn verify_unsigned_eip1559_tx(
     let max_priority_fee_per_gas = decode_canonical_u128(&fields[2])?;
     let max_fee_per_gas = decode_canonical_u128(&fields[3])?;
     let gas_limit = decode_canonical_u64(&fields[4])?;
-    if max_priority_fee_per_gas > max_fee_per_gas {
+    if max_fee_per_gas == 0 || max_priority_fee_per_gas > max_fee_per_gas {
         return Err(SignerError::InvalidTransaction(
-            "max_priority_fee_per_gas exceeds max_fee_per_gas",
+            "invalid EIP-1559 fee bounds (zero or priority > max_fee)",
+        ));
+    }
+    if max_fee_per_gas > max_evm_fee_per_gas_wei(chain) {
+        return Err(SignerError::PolicyViolation(
+            "EVM max_fee_per_gas exceeds per-chain anti-fee-burn ceiling",
         ));
     }
     if !(21_000..=300_000).contains(&gas_limit) {
         return Err(SignerError::PolicyViolation(
             "EVM gas_limit outside safe [21_000, 300_000] sweep bounds",
+        ));
+    }
+    let worst_case_fee = u128::from(gas_limit)
+        .checked_mul(max_fee_per_gas)
+        .ok_or(SignerError::PolicyViolation("EVM worst-case fee overflow"))?;
+    if worst_case_fee > max_gas_topup_atomic(chain) {
+        return Err(SignerError::PolicyViolation(
+            "EVM gas_limit * max_fee_per_gas exceeds per-chain fee-burn ceiling",
         ));
     }
 
@@ -363,6 +386,11 @@ pub fn verify_unsigned_eip1559_tx(
         }
         (to, false)
     } else {
+        if gas_limit < MIN_ERC20_TRANSFER_GAS_LIMIT {
+            return Err(SignerError::PolicyViolation(
+                "EVM gas_limit insufficient for 68-byte ERC-20 transfer calldata",
+            ));
+        }
         if !matches!(purpose, SweepPurpose::ColdVaultSweep) {
             return Err(SignerError::PolicyViolation(
                 "ERC-20 contract calls are forbidden for GasTopUp",

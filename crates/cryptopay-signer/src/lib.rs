@@ -3,71 +3,143 @@
 //! Security invariants:
 //! 1. **Never shipped in the `cryptopay-server` runtime container** (verified in CI).
 //! 2. **Independently verifies `wallets.toml` + `wallets.toml.sig`** against the pinned Merchant
-//!    Root Ed25519 public key before signing ANY transaction.
-//! 3. **Cryptographic destination pinning:**
-//!    - Sweeps (`ColdVaultSweep`) can ONLY target `[active]` Cold Vault addresses.
-//!    - Gas funding (`GasTopUp`) can ONLY send capped native gas to verified `[airlock]` children.
+//!    Root Ed25519 public key before signing ANY transaction (`VerifiedColdVaultPolicy` fields are
+//!    strictly private/immutable after verification).
+//! 3. **Purpose-isolated keys + rolling 24h `GasTopUp` budget (`CWE-770`):**
+//!    - `ColdVaultSweep` signs exclusively with the Airlock sweep key.
+//!    - `GasTopUp` signs exclusively with the dedicated Gas Tank key and enforces both per-tx
+//!      and rolling 24-hour cumulative ceilings per chain.
+//! 4. **Cryptographic destination pinning & anti-fee-burn (`CWE-1284`):**
+//!    - Sweeps can ONLY target `[active]` Cold Vault addresses.
 //!    - Smart-contract calls are strictly limited to 68-byte `transfer(address,uint256)` (`0xa9059cbb`)
-//!      on official allowlisted USDT/USDC contracts; `approve()`, `transferFrom()`, arbitrary calls,
-//!      contract creation, and non-empty `access_list` are unconditionally refused.
-//! 4. `#![forbid(unsafe_code)]`, `#![deny(clippy::float_arithmetic)]`, `ZeroizeOnDrop` key hygiene.
+//!      on official allowlisted USDT/USDC contracts with bounded `max_fee_per_gas` & intrinsic gas;
+//!      `approve()`, `transferFrom()`, arbitrary calls, contract creation, and non-empty `access_list`
+//!      are unconditionally refused.
+//! 5. `#![forbid(unsafe_code)]`, `#![deny(clippy::float_arithmetic)]`, `ZeroizeOnDrop` key hygiene.
 
 pub mod error;
 pub mod policy;
 pub mod rlp;
 pub mod tron_ton;
 
-use std::sync::Arc;
+use std::collections::HashMap;
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
 
-use axum::extract::State;
+use axum::extract::{DefaultBodyLimit, State};
 use axum::http::StatusCode;
 use axum::routing::{get, post};
 use axum::{Json, Router};
+use cryptopay_types::Chain;
 use ed25519_dalek::SigningKey as Ed25519SigningKey;
 use k256::ecdsa::SigningKey as Secp256k1SigningKey;
 use serde::{Deserialize, Serialize};
 use zeroize::{Zeroize, ZeroizeOnDrop};
 
 pub use error::SignerError;
-pub use policy::{SweepPurpose, VerifiedColdVaultPolicy, evm_chain_from_id, max_gas_topup_atomic};
+pub use policy::{
+    SweepPurpose, VerifiedColdVaultPolicy, evm_chain_from_id, max_daily_gas_topup_atomic,
+    max_evm_fee_per_gas_wei, max_gas_topup_atomic,
+};
 pub use rlp::{
-    ERC20_TRANSFER_SELECTOR, VerifiedEip1559Tx, encode_unsigned_eip1559_tx,
-    verify_and_sign_eip1559, verify_unsigned_eip1559_tx,
+    ERC20_TRANSFER_SELECTOR, MAX_UNSIGNED_EVM_TX_BYTES, MIN_ERC20_TRANSFER_GAS_LIMIT,
+    VerifiedEip1559Tx, encode_unsigned_eip1559_tx, verify_and_sign_eip1559,
+    verify_unsigned_eip1559_tx,
 };
 pub use tron_ton::{
     SignedTonTransfer, TonUnsignedTransfer, VerifiedTronTx, verify_and_sign_ton_v4r2,
     verify_and_sign_tron_raw, verify_tron_raw_protobuf,
 };
 
-/// Isolated key ring held strictly inside `cryptopay-signer` with automatic zeroization on drop.
+const GAS_WINDOW_DURATION: Duration = Duration::from_hours(24);
+const MAX_SIGNER_HTTP_BODY_BYTES: usize = 16 * 1024;
+
+/// Purpose-isolated key ring held strictly inside `cryptopay-signer` with automatic zeroization.
 #[derive(Zeroize, ZeroizeOnDrop)]
 pub struct SignerKeyMaterial {
-    /// Optional 32-byte secp256k1 private key for EVM/TRON sweep & gas-tank signing.
-    pub secp256k1_key: Option<[u8; 32]>,
-    /// Optional 32-byte Ed25519 seed for TON Wallet v4R2 sweep & gas-tank signing.
-    pub ton_ed25519_seed: Option<[u8; 32]>,
+    /// 32-byte secp256k1 key used exclusively for `ColdVaultSweep` (EVM/TRON Airlock sweep).
+    pub airlock_secp256k1_key: Option<[u8; 32]>,
+    /// 32-byte secp256k1 key used exclusively for `GasTopUp` (EVM/TRON Gas Tank funding).
+    pub gas_tank_secp256k1_key: Option<[u8; 32]>,
+    /// 32-byte Ed25519 seed used exclusively for TON `ColdVaultSweep`.
+    pub airlock_ton_ed25519_seed: Option<[u8; 32]>,
+    /// 32-byte Ed25519 seed used exclusively for TON `GasTopUp`.
+    pub gas_tank_ton_ed25519_seed: Option<[u8; 32]>,
+}
+
+impl SignerKeyMaterial {
+    /// Eagerly validates every loaded secp256k1 scalar & ensures at least one signing key is loaded
+    /// BEFORE `/healthz` ever reports ready.
+    pub fn validate(&self) -> Result<(), SignerError> {
+        if self.airlock_secp256k1_key.is_none()
+            && self.gas_tank_secp256k1_key.is_none()
+            && self.airlock_ton_ed25519_seed.is_none()
+            && self.gas_tank_ton_ed25519_seed.is_none()
+        {
+            return Err(SignerError::Signing("no signing keys loaded"));
+        }
+        if let Some(ref k) = self.airlock_secp256k1_key {
+            Secp256k1SigningKey::from_slice(k).map_err(|_| {
+                SignerError::Signing("invalid CRYPTOPAY_SIGNER_SECP256K1_KEY_HEX scalar")
+            })?;
+        }
+        if let Some(ref k) = self.gas_tank_secp256k1_key {
+            Secp256k1SigningKey::from_slice(k).map_err(|_| {
+                SignerError::Signing("invalid CRYPTOPAY_SIGNER_GAS_TANK_SECP256K1_KEY_HEX scalar")
+            })?;
+        }
+        Ok(())
+    }
 }
 
 impl std::fmt::Debug for SignerKeyMaterial {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("SignerKeyMaterial")
-            .field("has_secp256k1_key", &self.secp256k1_key.is_some())
-            .field("has_ton_ed25519_seed", &self.ton_ed25519_seed.is_some())
+            .field(
+                "has_airlock_secp256k1",
+                &self.airlock_secp256k1_key.is_some(),
+            )
+            .field(
+                "has_gas_tank_secp256k1",
+                &self.gas_tank_secp256k1_key.is_some(),
+            )
+            .field("has_airlock_ton", &self.airlock_ton_ed25519_seed.is_some())
+            .field(
+                "has_gas_tank_ton",
+                &self.gas_tank_ton_ed25519_seed.is_some(),
+            )
             .finish()
     }
 }
 
-/// Destination-pinned signing engine holding an immutable verified Cold Vault policy and isolated keys.
+#[derive(Debug)]
+struct GasWindowEntry {
+    window_start: Instant,
+    spent_atomic: u128,
+}
+
+/// Destination-pinned signing engine holding an immutable verified Cold Vault policy,
+/// purpose-isolated keys, and per-chain rolling 24h `GasTopUp` budget guards.
 #[derive(Debug)]
 pub struct DestinationPinnedSigner {
     policy: VerifiedColdVaultPolicy,
     keys: SignerKeyMaterial,
+    gas_budget: Mutex<HashMap<Chain, GasWindowEntry>>,
 }
 
 impl DestinationPinnedSigner {
-    /// Creates a new signer bound to a cryptographically verified `wallets.toml` policy.
-    pub const fn new(policy: VerifiedColdVaultPolicy, keys: SignerKeyMaterial) -> Self {
-        Self { policy, keys }
+    /// Creates a new signer bound to a cryptographically verified `wallets.toml` policy after
+    /// eagerly validating all loaded signing keys.
+    pub fn new(
+        policy: VerifiedColdVaultPolicy,
+        keys: SignerKeyMaterial,
+    ) -> Result<Self, SignerError> {
+        keys.validate()?;
+        Ok(Self {
+            policy,
+            keys,
+            gas_budget: Mutex::new(HashMap::new()),
+        })
     }
 
     /// Returns the immutable verified destination policy.
@@ -75,51 +147,118 @@ impl DestinationPinnedSigner {
         &self.policy
     }
 
-    /// Verifies and signs an unsigned EIP-1559 EVM transaction.
+    fn reserve_gas_topup_budget(
+        &self,
+        chain: Chain,
+        amount_atomic: u128,
+    ) -> Result<(), SignerError> {
+        let cap = max_daily_gas_topup_atomic(chain);
+        let mut guard = self
+            .gas_budget
+            .lock()
+            .map_err(|_| SignerError::Signing("gas budget lock poisoned"))?;
+        let now = Instant::now();
+        let entry = guard.entry(chain).or_insert(GasWindowEntry {
+            window_start: now,
+            spent_atomic: 0,
+        });
+        if now.duration_since(entry.window_start) >= GAS_WINDOW_DURATION {
+            entry.window_start = now;
+            entry.spent_atomic = 0;
+        }
+        let next =
+            entry
+                .spent_atomic
+                .checked_add(amount_atomic)
+                .ok_or(SignerError::PolicyViolation(
+                    "rolling 24h GasTopUp budget overflow",
+                ))?;
+        if next > cap {
+            return Err(SignerError::PolicyViolation(
+                "rolling 24h GasTopUp cumulative budget exceeded for chain",
+            ));
+        }
+        entry.spent_atomic = next;
+        Ok(())
+    }
+
+    fn select_secp256k1_key(
+        &self,
+        purpose: SweepPurpose,
+    ) -> Result<Secp256k1SigningKey, SignerError> {
+        let key_bytes = match purpose {
+            SweepPurpose::ColdVaultSweep => self
+                .keys
+                .airlock_secp256k1_key
+                .as_ref()
+                .ok_or(SignerError::Signing("airlock secp256k1 key not loaded"))?,
+            SweepPurpose::GasTopUp { .. } => self
+                .keys
+                .gas_tank_secp256k1_key
+                .as_ref()
+                .ok_or(SignerError::Signing("gas_tank secp256k1 key not loaded"))?,
+        };
+        Secp256k1SigningKey::from_slice(key_bytes)
+            .map_err(|_| SignerError::Signing("invalid secp256k1 private key"))
+    }
+
+    fn select_ton_key(&self, purpose: SweepPurpose) -> Result<Ed25519SigningKey, SignerError> {
+        let seed = match purpose {
+            SweepPurpose::ColdVaultSweep => self
+                .keys
+                .airlock_ton_ed25519_seed
+                .as_ref()
+                .ok_or(SignerError::Signing("airlock TON Ed25519 seed not loaded"))?,
+            SweepPurpose::GasTopUp { .. } => self
+                .keys
+                .gas_tank_ton_ed25519_seed
+                .as_ref()
+                .ok_or(SignerError::Signing("gas_tank TON Ed25519 seed not loaded"))?,
+        };
+        Ok(Ed25519SigningKey::from_bytes(seed))
+    }
+
+    /// Verifies and signs an unsigned EIP-1559 EVM transaction using the purpose-isolated key.
     pub fn sign_evm_eip1559(
         &self,
         unsigned_tx: &[u8],
         purpose: SweepPurpose,
     ) -> Result<(Vec<u8>, [u8; 32], VerifiedEip1559Tx), SignerError> {
-        let key_bytes = self
-            .keys
-            .secp256k1_key
-            .as_ref()
-            .ok_or(SignerError::Signing("secp256k1 key not loaded"))?;
-        let sk = Secp256k1SigningKey::from_slice(key_bytes)
-            .map_err(|_| SignerError::Signing("invalid secp256k1 private key"))?;
+        let preview = verify_unsigned_eip1559_tx(unsigned_tx, &self.policy, purpose)?;
+        let sk = self.select_secp256k1_key(purpose)?;
+        if matches!(purpose, SweepPurpose::GasTopUp { .. }) {
+            self.reserve_gas_topup_budget(preview.chain, preview.value)?;
+        }
         verify_and_sign_eip1559(unsigned_tx, &self.policy, purpose, &sk)
     }
 
-    /// Verifies and signs a raw TRON `Transaction.raw` protobuf payload.
+    /// Verifies and signs a raw TRON `Transaction.raw` protobuf payload using the purpose-isolated key.
     pub fn sign_tron_raw(
         &self,
         raw_data: &[u8],
         expected_tx_id: Option<&[u8; 32]>,
         purpose: SweepPurpose,
     ) -> Result<([u8; 65], VerifiedTronTx), SignerError> {
-        let key_bytes = self
-            .keys
-            .secp256k1_key
-            .as_ref()
-            .ok_or(SignerError::Signing("secp256k1 key not loaded"))?;
-        let sk = Secp256k1SigningKey::from_slice(key_bytes)
-            .map_err(|_| SignerError::Signing("invalid secp256k1 private key"))?;
+        let preview = verify_tron_raw_protobuf(raw_data, expected_tx_id, &self.policy, purpose)?;
+        let sk = self.select_secp256k1_key(purpose)?;
+        if matches!(purpose, SweepPurpose::GasTopUp { .. }) {
+            self.reserve_gas_topup_budget(Chain::Tron, u128::from(preview.amount_sun))?;
+        }
         verify_and_sign_tron_raw(raw_data, expected_tx_id, &self.policy, purpose, &sk)
     }
 
-    /// Verifies and signs a TON Wallet v4R2 transfer descriptor.
+    /// Verifies and signs a TON Wallet v4R2 transfer using the purpose-isolated Ed25519 key.
     pub fn sign_ton_v4r2(
         &self,
         req: &TonUnsignedTransfer,
     ) -> Result<SignedTonTransfer, SignerError> {
-        let seed = self
-            .keys
-            .ton_ed25519_seed
-            .as_ref()
-            .ok_or(SignerError::Signing("TON Ed25519 seed not loaded"))?;
-        let sk = Ed25519SigningKey::from_bytes(seed);
-        verify_and_sign_ton_v4r2(req, &self.policy, &sk)
+        let sk = self.select_ton_key(req.purpose)?;
+        // Dry-verify policy before consuming GasTopUp budget!
+        let signed = verify_and_sign_ton_v4r2(req, &self.policy, &sk)?;
+        if matches!(req.purpose, SweepPurpose::GasTopUp { .. }) {
+            self.reserve_gas_topup_budget(Chain::Ton, u128::from(req.amount_nanotons))?;
+        }
+        Ok(signed)
     }
 }
 
@@ -156,13 +295,14 @@ pub struct SignTronResponse {
     pub is_trc20_transfer: bool,
 }
 
-/// Builds the loopback-only HTTP router for the isolated signer daemon.
+/// Builds the loopback-only HTTP router for the isolated signer daemon with a strict 16 KiB body cap.
 pub fn build_signer_router(signer: Arc<DestinationPinnedSigner>) -> Router {
     Router::new()
         .route("/healthz", get(handle_healthz))
         .route("/v1/sign/evm", post(handle_sign_evm))
         .route("/v1/sign/tron", post(handle_sign_tron))
         .route("/v1/sign/ton", post(handle_sign_ton))
+        .layer(DefaultBodyLimit::max(MAX_SIGNER_HTTP_BODY_BYTES))
         .with_state(signer)
 }
 
@@ -171,10 +311,10 @@ async fn handle_healthz(
 ) -> Json<serde_json::Value> {
     Json(serde_json::json!({
         "ok": true,
-        "merchant_id": signer.policy().merchant_id,
-        "pinned_cold_evm": signer.policy().active_evm.len(),
-        "pinned_cold_tron": signer.policy().active_tron.len(),
-        "pinned_cold_ton": signer.policy().active_ton.len(),
+        "merchant_id": signer.policy().merchant_id(),
+        "pinned_cold_evm": signer.policy().active_evm().len(),
+        "pinned_cold_tron": signer.policy().active_tron().len(),
+        "pinned_cold_ton": signer.policy().active_ton().len(),
     }))
 }
 
@@ -187,6 +327,12 @@ async fn handle_sign_evm(
         .trim()
         .strip_prefix("0x")
         .unwrap_or(req.unsigned_tx_hex.trim());
+    if raw_hex.len() > MAX_UNSIGNED_EVM_TX_BYTES * 2 {
+        return Err(err_resp(
+            StatusCode::BAD_REQUEST,
+            "unsigned_tx_hex too large",
+        ));
+    }
     let unsigned =
         hex::decode(raw_hex).map_err(|_| err_resp(StatusCode::BAD_REQUEST, "bad hex"))?;
     let (raw_signed, tx_hash, verified) = signer
@@ -204,6 +350,9 @@ async fn handle_sign_tron(
     State(signer): State<Arc<DestinationPinnedSigner>>,
     Json(req): Json<SignTronRequest>,
 ) -> Result<Json<SignTronResponse>, (StatusCode, Json<serde_json::Value>)> {
+    if req.raw_data_hex.trim().len() > 16_384 {
+        return Err(err_resp(StatusCode::BAD_REQUEST, "raw_data_hex too large"));
+    }
     let raw = hex::decode(req.raw_data_hex.trim())
         .map_err(|_| err_resp(StatusCode::BAD_REQUEST, "bad raw_data_hex"))?;
     let expected = match req.expected_tx_id_hex {
@@ -301,10 +450,13 @@ ton_base_subwallet_id = {TON_V4R2_DEFAULT_SUBWALLET_ID}
         let signer = DestinationPinnedSigner::new(
             policy,
             SignerKeyMaterial {
-                secp256k1_key: Some([0x19_u8; 32]),
-                ton_ed25519_seed: Some([0x29_u8; 32]),
+                airlock_secp256k1_key: Some([0x19_u8; 32]),
+                gas_tank_secp256k1_key: Some([0x21_u8; 32]),
+                airlock_ton_ed25519_seed: Some([0x29_u8; 32]),
+                gas_tank_ton_ed25519_seed: Some([0x31_u8; 32]),
             },
-        );
+        )
+        .unwrap();
         (signer, cold_ton, root_verifying)
     }
 
@@ -333,7 +485,7 @@ ton_base_subwallet_id = {TON_V4R2_DEFAULT_SUBWALLET_ID}
     }
 
     #[test]
-    fn tampered_wallets_manifest_is_hard_rejected() {
+    fn tampered_wallets_manifest_and_zero_secp256k1_key_are_rejected() {
         let root_key = Ed25519SigningKey::from_bytes(&[0x55_u8; 32]);
         let root_verifying = root_key.verifying_key().to_bytes();
         let toml = format!(
@@ -345,6 +497,22 @@ ton_base_subwallet_id = {TON_V4R2_DEFAULT_SUBWALLET_ID}
             VerifiedColdVaultPolicy::load_verified(&root_verifying, tampered.as_bytes(), &sig)
                 .is_err()
         );
+
+        let valid_policy =
+            VerifiedColdVaultPolicy::load_verified(&root_verifying, toml.as_bytes(), &sig).unwrap();
+        assert!(
+            DestinationPinnedSigner::new(
+                valid_policy,
+                SignerKeyMaterial {
+                    airlock_secp256k1_key: Some([0_u8; 32]),
+                    gas_tank_secp256k1_key: None,
+                    airlock_ton_ed25519_seed: None,
+                    gas_tank_ton_ed25519_seed: None,
+                }
+            )
+            .is_err(),
+            "zero secp256k1 key must fail startup validation"
+        );
     }
 
     #[test]
@@ -354,11 +522,17 @@ ton_base_subwallet_id = {TON_V4R2_DEFAULT_SUBWALLET_ID}
         let cold = EvmAddress::parse(COLD_EVM).unwrap();
         let attacker = EvmAddress::parse(ATTACKER_EVM).unwrap();
         let base_usdc = EvmAddress::parse(BASE_USDC).unwrap();
+        let mut seq = 7_u64;
+        let mut next_seq = || {
+            let cur = seq;
+            seq += 1;
+            cur
+        };
 
         // 1. Valid Base USDC ERC-20 transfer to pinned Cold Vault succeeds.
         let valid_erc20 = encode_unsigned_eip1559_tx(
             8453,
-            7,
+            next_seq(),
             1_000_000,
             20_000_000,
             65_000,
@@ -377,7 +551,7 @@ ton_base_subwallet_id = {TON_V4R2_DEFAULT_SUBWALLET_ID}
         // 2. Hard-refuse ERC-20 approve() (0x095ea7b3) even with Cold Vault as spender!
         let approve_tx = encode_unsigned_eip1559_tx(
             8453,
-            8,
+            next_seq(),
             1_000_000,
             20_000_000,
             65_000,
@@ -390,10 +564,11 @@ ton_base_subwallet_id = {TON_V4R2_DEFAULT_SUBWALLET_ID}
             Err(SignerError::PolicyViolation(_))
         ));
 
-        // 3. Hard-refuse transferFrom() (0x23b872dd) and attacker destination!
+        // 3. Hard-refuse attacker destination, rogue contract, dirty ABI, insufficient ERC-20 gas,
+        //    oversized payload (> 2 KiB), and validator fee-burn max_fee_per_gas!
         let attacker_erc20 = encode_unsigned_eip1559_tx(
             8453,
-            8,
+            next_seq(),
             1_000_000,
             20_000_000,
             65_000,
@@ -406,10 +581,9 @@ ton_base_subwallet_id = {TON_V4R2_DEFAULT_SUBWALLET_ID}
             Err(SignerError::PolicyViolation(_))
         ));
 
-        // 4. Hard-refuse rogue token contract not in ALLOWED_RAILS!
         let rogue_contract = encode_unsigned_eip1559_tx(
             8453,
-            8,
+            next_seq(),
             1_000_000,
             20_000_000,
             65_000,
@@ -422,12 +596,11 @@ ton_base_subwallet_id = {TON_V4R2_DEFAULT_SUBWALLET_ID}
             Err(SignerError::PolicyViolation(_))
         ));
 
-        // 5. Hard-refuse dirty upper ABI padding bytes!
         let mut dirty_data = erc20_calldata(ERC20_TRANSFER_SELECTOR, cold, 10_000_000);
         dirty_data[4] = 0x01;
         let dirty_tx = encode_unsigned_eip1559_tx(
             8453,
-            8,
+            next_seq(),
             1_000_000,
             20_000_000,
             65_000,
@@ -440,41 +613,73 @@ ton_base_subwallet_id = {TON_V4R2_DEFAULT_SUBWALLET_ID}
             Err(SignerError::PolicyViolation(_))
         ));
 
-        // 6. Capped GasTopUp to derived Airlock HD child #1 succeeds; oversized GasTopUp fails!
+        // Insufficient intrinsic gas for ERC-20 (21_000 < 25_000) rejected!
+        let low_gas_erc20 = encode_unsigned_eip1559_tx(
+            8453,
+            next_seq(),
+            1_000_000,
+            20_000_000,
+            21_000,
+            base_usdc,
+            0,
+            &erc20_calldata(ERC20_TRANSFER_SELECTOR, cold, 25_000_000),
+        );
+        assert!(matches!(
+            signer.sign_evm_eip1559(&low_gas_erc20, SweepPurpose::ColdVaultSweep),
+            Err(SignerError::PolicyViolation(_))
+        ));
+
+        // Validator fee-burn max_fee_per_gas (1000 gwei on Base > 50 gwei cap) rejected!
+        let fee_burn_tx = encode_unsigned_eip1559_tx(
+            8453,
+            next_seq(),
+            1_000_000_000_000,
+            1_000_000_000_000,
+            65_000,
+            base_usdc,
+            0,
+            &erc20_calldata(ERC20_TRANSFER_SELECTOR, cold, 25_000_000),
+        );
+        assert!(matches!(
+            signer.sign_evm_eip1559(&fee_burn_tx, SweepPurpose::ColdVaultSweep),
+            Err(SignerError::PolicyViolation(_))
+        ));
+
+        // Oversized raw EVM payload (> 2 KiB) rejected before RLP tree construction!
+        let giant_raw = vec![0x02_u8; MAX_UNSIGNED_EVM_TX_BYTES + 1];
+        assert!(matches!(
+            signer.sign_evm_eip1559(&giant_raw, SweepPurpose::ColdVaultSweep),
+            Err(SignerError::InvalidTransaction(_))
+        ));
+
+        // 4. Capped GasTopUp uses dedicated gas_tank key & enforces rolling 24h cumulative budget!
         let airlock_child_1 = derive_evm_child(AIRLOCK_EVM_XPUB, 1).unwrap();
         let valid_topup = encode_unsigned_eip1559_tx(
             8453,
-            1,
+            next_seq(),
             1_000_000,
             10_000_000,
             21_000,
             airlock_child_1,
-            1_000_000_000_000_000, // 0.001 ETH <= 0.005 ETH Base cap
+            5_000_000_000_000_000, // 0.005 ETH == Base single-tx cap
             &[],
         );
-        assert!(
-            signer
-                .sign_evm_eip1559(
-                    &valid_topup,
-                    SweepPurpose::GasTopUp {
-                        derivation_index: Some(1)
-                    }
-                )
-                .is_ok()
-        );
-        let oversized_topup = encode_unsigned_eip1559_tx(
-            8453,
-            2,
-            1_000_000,
-            10_000_000,
-            21_000,
-            airlock_child_1,
-            50_000_000_000_000_000, // 0.05 ETH > 0.005 ETH Base cap
-            &[],
-        );
+        for _ in 0..10 {
+            assert!(
+                signer
+                    .sign_evm_eip1559(
+                        &valid_topup,
+                        SweepPurpose::GasTopUp {
+                            derivation_index: Some(1)
+                        }
+                    )
+                    .is_ok()
+            );
+        }
+        // 11th top-up in 24h window MUST fail with rolling budget violation (CWE-770)!
         assert!(matches!(
             signer.sign_evm_eip1559(
-                &oversized_topup,
+                &valid_topup,
                 SweepPurpose::GasTopUp {
                     derivation_index: Some(1)
                 }
@@ -497,7 +702,6 @@ ton_base_subwallet_id = {TON_V4R2_DEFAULT_SUBWALLET_ID}
             b
         };
 
-        // 1. Valid TRC-20 USDT transfer to pinned Cold Vault succeeds.
         let mut data = Vec::with_capacity(68);
         data.extend_from_slice(&ERC20_TRANSFER_SELECTOR);
         data.extend_from_slice(&[0_u8; 12]);
@@ -523,8 +727,23 @@ ton_base_subwallet_id = {TON_V4R2_DEFAULT_SUBWALLET_ID}
         assert!(verified.is_trc20_transfer);
         assert_eq!(verified.recipient, cold);
 
-        // 2. Attacker recipient inside protobuf is hard-refused.
-        let mut evil_data = data.clone();
+        // Native TRON amount > i64::MAX must be rejected.
+        let mut bad_xfer = Vec::new();
+        encode_proto_bytes_field(1, &tron_21(attacker), &mut bad_xfer);
+        encode_proto_bytes_field(2, &tron_21(cold), &mut bad_xfer);
+        encode_proto_varint_field(3, (i64::MAX as u64) + 1, &mut bad_xfer);
+        let bad_xfer_raw = build_tron_raw(
+            1,
+            "type.googleapis.com/protocol.TransferContract",
+            &bad_xfer,
+        );
+        assert!(matches!(
+            signer.sign_tron_raw(&bad_xfer_raw, None, SweepPurpose::ColdVaultSweep),
+            Err(SignerError::PolicyViolation(_))
+        ));
+
+        // Attacker recipient inside protobuf is hard-refused.
+        let mut evil_data = data;
         evil_data[16..36].copy_from_slice(attacker.as_bytes());
         let mut evil_trig = Vec::new();
         encode_proto_bytes_field(1, &tron_21(attacker), &mut evil_trig);
@@ -540,7 +759,7 @@ ton_base_subwallet_id = {TON_V4R2_DEFAULT_SUBWALLET_ID}
             Err(SignerError::PolicyViolation(_))
         ));
 
-        // 3. Mismatched expected_tx_id (blind-hash swap) is hard-refused.
+        // Mismatched expected_tx_id (blind-hash swap) is hard-refused.
         assert!(matches!(
             signer.sign_tron_raw(&raw, Some(&[0xaa_u8; 32]), SweepPurpose::ColdVaultSweep),
             Err(SignerError::PolicyViolation(_))
@@ -548,7 +767,7 @@ ton_base_subwallet_id = {TON_V4R2_DEFAULT_SUBWALLET_ID}
     }
 
     #[test]
-    fn ton_v4r2_verifier_allows_destroy_sweep_and_blocks_evil_dest_and_bad_mode() {
+    fn ton_v4r2_verifier_allows_destroy_sweep_and_blocks_evil_dest_and_bad_jetton() {
         let (signer, cold_ton, _) = build_test_signer();
         let mut pk = [0_u8; 32];
         hex::decode_to_slice(TON_MASTER_PK_HEX, &mut pk).unwrap();
@@ -577,7 +796,33 @@ ton_base_subwallet_id = {TON_V4R2_DEFAULT_SUBWALLET_ID}
         );
         assert_eq!(ton_env.send_mode, 160);
 
-        // 2. Capped 0.065 TON GasTopUp to derived Airlock child #3 succeeds!
+        // 2. Jetton transfer with missing response_destination or carry-all mode 160 is refused!
+        let bad_jetton = TonUnsignedTransfer {
+            subwallet_id: sub_id,
+            valid_until: 1_900_000_000,
+            seqno: 1,
+            destination: child_addr.to_non_bounceable_uq(),
+            amount_nanotons: 65_000_000,
+            send_mode: 160,
+            is_jetton_transfer: true,
+            jetton_recipient: Some(cold_ton.to_non_bounceable_uq()),
+            response_destination: None,
+            purpose: SweepPurpose::ColdVaultSweep,
+        };
+        assert!(matches!(
+            signer.sign_ton_v4r2(&bad_jetton),
+            Err(SignerError::PolicyViolation(_))
+        ));
+
+        // 3. Valid Jetton transfer with mode=3 and pinned response_destination signs cleanly!
+        let valid_jetton = TonUnsignedTransfer {
+            send_mode: 3,
+            response_destination: Some(cold_ton.to_non_bounceable_uq()),
+            ..bad_jetton
+        };
+        assert!(signer.sign_ton_v4r2(&valid_jetton).is_ok());
+
+        // 4. Capped 0.065 TON GasTopUp to derived Airlock child #3 succeeds!
         let topup_req = TonUnsignedTransfer {
             subwallet_id: TON_V4R2_DEFAULT_SUBWALLET_ID,
             valid_until: 1_900_000_000,
@@ -594,7 +839,7 @@ ton_base_subwallet_id = {TON_V4R2_DEFAULT_SUBWALLET_ID}
         };
         assert!(signer.sign_ton_v4r2(&topup_req).is_ok());
 
-        // 3. Attacker destination or invalid send_mode (e.g. 64) is hard-refused!
+        // 5. Attacker destination is hard-refused!
         let evil_ton = TonAddress::new(0, [0x99_u8; 32]);
         let mut evil_req = sweep_req;
         evil_req.destination = evil_ton.to_non_bounceable_uq();

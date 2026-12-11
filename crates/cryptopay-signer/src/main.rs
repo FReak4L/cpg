@@ -1,7 +1,8 @@
 //! Isolated loopback-only daemon for `cryptopay-signer` (Mode B opt-in Airlock Auto-Sweep).
 //!
-//! Binds strictly to loopback (`127.0.0.1` / `::1`) by default and refuses to start unless
-//! `wallets.toml` + `wallets.toml.sig` cryptographically verify against `CRYPTOPAY_ROOT_PUBKEY_HEX`.
+//! Binds strictly to loopback (`127.0.0.1` / `::1`), eagerly validates every loaded private key,
+//! and refuses to start unless `wallets.toml` + `wallets.toml.sig` cryptographically verify
+//! against `CRYPTOPAY_ROOT_PUBKEY_HEX`.
 
 use std::net::SocketAddr;
 use std::path::PathBuf;
@@ -86,21 +87,17 @@ async fn main() -> Result<(), SignerError> {
 
     let policy = VerifiedColdVaultPolicy::load_verified(&root_pk, &manifest_bytes, &sig_bytes)?;
 
-    let secp256k1_key = load_opt_32b_env("CRYPTOPAY_SIGNER_SECP256K1_KEY_HEX")?;
-    let ton_ed25519_seed = load_opt_32b_env("CRYPTOPAY_SIGNER_TON_ED25519_SEED_HEX")?;
-    if secp256k1_key.is_none() && ton_ed25519_seed.is_none() {
-        return Err(SignerError::Signing(
-            "at least one signer key env (CRYPTOPAY_SIGNER_SECP256K1_KEY_HEX or CRYPTOPAY_SIGNER_TON_ED25519_SEED_HEX) must be provided",
-        ));
-    }
+    let keys = SignerKeyMaterial {
+        airlock_secp256k1_key: load_opt_32b_env("CRYPTOPAY_SIGNER_SECP256K1_KEY_HEX")?,
+        gas_tank_secp256k1_key: load_opt_32b_env("CRYPTOPAY_SIGNER_GAS_TANK_SECP256K1_KEY_HEX")?,
+        airlock_ton_ed25519_seed: load_opt_32b_env("CRYPTOPAY_SIGNER_TON_ED25519_SEED_HEX")?,
+        gas_tank_ton_ed25519_seed: load_opt_32b_env(
+            "CRYPTOPAY_SIGNER_GAS_TANK_TON_ED25519_SEED_HEX",
+        )?,
+    };
 
-    let signer = Arc::new(DestinationPinnedSigner::new(
-        policy,
-        SignerKeyMaterial {
-            secp256k1_key,
-            ton_ed25519_seed,
-        },
-    ));
+    // Eagerly validates every configured secp256k1 key before binding `/healthz`!
+    let signer = Arc::new(DestinationPinnedSigner::new(policy, keys)?);
     let app = build_signer_router(signer);
     let listener = tokio::net::TcpListener::bind(bind)
         .await
