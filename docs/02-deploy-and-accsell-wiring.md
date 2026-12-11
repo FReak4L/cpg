@@ -41,6 +41,8 @@ Host(`pay.<domain>`) && !Path(`/healthz`) && !Path(`/metrics`)
 
 > Re-apply this rule whenever the domain is edited in Dokploy, just like `docs/runbooks/backend-deploy.md` does for `api.<domain>`.
 
+**Required when Traefik connects over a non-loopback Docker network (`dokploy-network`):** set `CRYPTOPAY_TRUSTED_PROXY_CIDRS` to Traefik's container IP or narrowest Docker bridge subnet (for example `172.18.0.0/16` from `docker network inspect dokploy-network --format '{{(index .IPAM.Config 0).Subnet}}'`). By default `cryptopay-server` trusts only loopback (`127.0.0.0/8`, `::1`) to prevent CWE-348 `X-Forwarded-For` spoofing; without `CRYPTOPAY_TRUSTED_PROXY_CIDRS`, every customer inherits Traefik's IP and shares a single rate-limit bucket, causing HTTP `429` responses under normal checkout load. Only enable `CRYPTOPAY_TRUST_CF_HEADER=true` if Cloudflare sits in front of that trusted proxy.
+
 ## 3. Critical Production Networking Traps (Read Before Starting!)
 
 1. **`CRYPTOPAY_ALLOWED_HOSTS` MUST include BOTH the public domain AND the internal Docker hostname:**
@@ -54,7 +56,13 @@ Host(`pay.<domain>`) && !Path(`/healthz`) && !Path(`/metrics`)
    ```env
    CRYPTOPAY_WEBHOOK_URL=https://api.<domain>/payments/crypto/webhook
    ```
-3. **`Accsell.Api` `Crypto__BaseUrl` uses port `8090` (NOT `8080`) and `Crypto__CallbackUrl` hits `api.<domain>`:**
+3. **`CRYPTOPAY_TRUSTED_PROXY_CIDRS` MUST allowlist non-loopback Traefik/Docker proxies:**
+   `resolve_client_ip` (`crates/cryptopay-server/src/routes.rs`) trusts only loopback peers unless `CRYPTOPAY_TRUSTED_PROXY_CIDRS` lists your reverse proxy's IP or CIDR (comma-separated IPv4/IPv6 IPs or CIDRs). When Traefik runs on a Docker network, inspect the exact subnet (`docker network inspect dokploy-network --format '{{(index .IPAM.Config 0).Subnet}}'`) and set the narrowest range:
+   ```env
+   CRYPTOPAY_TRUSTED_PROXY_CIDRS=<traefik-ip-or-docker-subnet-cidr>
+   ```
+   Without this variable, all customers share Traefik's IP for rate limiting and checkout traffic can hit HTTP `429`. Leave `CRYPTOPAY_TRUST_CF_HEADER=false` unless traffic arrives strictly via Cloudflare -> your trusted proxy.
+4. **`Accsell.Api` `Crypto__BaseUrl` uses port `8090` (NOT `8080`) and `Crypto__CallbackUrl` hits `api.<domain>`:**
    - `Crypto__BaseUrl=http://cryptopay:8090` (matching `CRYPTOPAY_BIND=0.0.0.0:8090`; `8080` is `Accsell.Api` itself).
    - `Crypto__CallbackUrl=https://api.<domain>/payments/crypto/callback` (hitting `Accsell.Api`'s `cryptoCallback` route, which verifies and redirects the browser to `https://<domain>/pay/callback?payment={id}&key={readKey}`).
 
@@ -70,6 +78,8 @@ Host(`pay.<domain>`) && !Path(`/healthz`) && !Path(`/metrics`)
 | `CRYPTOPAY_WALLETS_SIG` | No (default `wallets.toml.sig`) | `/config/wallets.toml.sig` | Read-only Ed25519 manifest signature |
 | `CRYPTOPAY_PUBLIC_BASE_URL` | **Yes** | `https://pay.<domain>` | Canonical public URL returned in `checkout_url` & signed checkout envelopes |
 | `CRYPTOPAY_ALLOWED_HOSTS` | **Yes (Prod)** | `pay.<domain>,cryptopay` | Comma-separated canonical `Host` allowlist (`421` on mismatch; empty disables check in local tests) |
+| `CRYPTOPAY_TRUSTED_PROXY_CIDRS` | **Yes (Docker/Traefik)** | `172.18.0.0/16` | Comma-separated trusted reverse-proxy IPv4/IPv6 IPs or CIDRs (`X-Forwarded-For` rightmost untrusted hop; default trusts loopback only) |
+| `CRYPTOPAY_TRUST_CF_HEADER` | Optional (`false`) | `true` (Cloudflare only) | Trust `CF-Connecting-IP` from trusted proxy peers (`1`/`true`/`yes`); keep `false` when not behind Cloudflare |
 | `CRYPTOPAY_WEBHOOK_URL` | **Yes (Accsell)** | `https://api.<domain>/payments/crypto/webhook` | Public HTTPS Ed25519 push webhook target |
 | `CRYPTOPAY_MERCHANT_ROOT_PUBKEY_HEX` | **Yes** | `<64 hex from init-root>` | Verifies `wallets.toml.sig`; echoed & pinned by `Accsell.Api` |
 | `CRYPTOPAY_BRIDGE_VERIFYING_PUBKEY_HEX` | **Yes** | `<64 hex from gen-ed25519 bridge>` | Verifies inbound `Accsell.Api` Ed25519 bridge calls |
