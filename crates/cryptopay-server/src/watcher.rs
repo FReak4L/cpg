@@ -45,8 +45,10 @@ const EVM_MAX_BLOCKS_PER_TICK: u64 = 6_000;
 /// Overlap blocks re-scanned on cursor resume so 1-2 block RPC propagation lag never drops a tx.
 const EVM_CURSOR_OVERLAP_BLOCKS: u64 = 20;
 
-/// 1. Expires stale `created`/`awaiting_payment` invoices so active slots release promptly.
+/// 1. Expires stale `created`/`awaiting_payment` invoices so active slots release promptly,
+///    and prunes expired `replay_nonces` older than 2 hours so the table stays bounded.
 pub async fn run_expiry_sweeper_once(state: &AppState) -> Result<u64, ServerError> {
+    let _ = repo::prune_expired_replay_nonces(&state.pool).await;
     repo::expire_stale_invoices_tx(&state.pool).await
 }
 

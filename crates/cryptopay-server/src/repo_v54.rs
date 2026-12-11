@@ -1552,8 +1552,9 @@ pub async fn replay_webhook_outbox_tx(
 
 /// Prunes expired replay nonces older than 2 hours so `replay_nonces` stays bounded forever.
 pub async fn prune_expired_replay_nonces(pool: &PgPool) -> Result<u64, ServerError> {
-    let res = sqlx::query("DELETE FROM replay_nonces WHERE created_at < NOW() - INTERVAL '2 hours'")
-        .execute(pool)
-        .await?;
+    let res =
+        sqlx::query("DELETE FROM replay_nonces WHERE created_at < NOW() - INTERVAL '2 hours'")
+            .execute(pool)
+            .await?;
     Ok(res.rows_affected())
 }

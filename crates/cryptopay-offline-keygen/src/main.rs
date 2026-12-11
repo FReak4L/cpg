@@ -79,6 +79,11 @@ enum Command {
         airlock_evm_xpub: Option<String>,
         #[arg(long)]
         airlock_tron_xpub: Option<String>,
+        #[arg(long)]
+        expected_merchant_id: Option<String>,
+        /// Maximum allowed age in seconds for `generated_at_unix` (`0` disables freshness check).
+        #[arg(long, default_value_t = 86_400)]
+        max_age_secs: u64,
     },
 }
 
@@ -106,6 +111,8 @@ struct SignedSweepManifestFile {
 struct SweepManifestBody {
     version: u32,
     merchant_id: String,
+    #[serde(default)]
+    generated_at_unix: Option<i64>,
     items: Vec<SweepManifestItem>,
 }
 
@@ -154,11 +161,15 @@ fn main() -> Result<(), String> {
             manifest,
             airlock_evm_xpub,
             airlock_tron_xpub,
+            expected_merchant_id,
+            max_age_secs,
         } => run_verify_sweep_manifest(
             &server_pubkey_hex,
             &manifest,
             airlock_evm_xpub.as_deref(),
             airlock_tron_xpub.as_deref(),
+            expected_merchant_id.as_deref(),
+            max_age_secs,
         ),
     }
 }
@@ -436,22 +447,34 @@ fn run_verify_sweep_manifest(
     manifest_path: &Path,
     airlock_evm_xpub: Option<&str>,
     airlock_tron_xpub: Option<&str>,
+    expected_merchant_id: Option<&str>,
+    max_age_secs: u64,
 ) -> Result<(), String> {
     let raw = fs::read_to_string(manifest_path)
         .map_err(|e| format!("failed to read sweep manifest: {e}"))?;
+    let now_unix = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| i64::try_from(d.as_secs()).unwrap_or(i64::MAX));
     verify_sweep_manifest_json(
         expected_server_pubkey_hex,
         &raw,
         airlock_evm_xpub,
         airlock_tron_xpub,
+        expected_merchant_id,
+        max_age_secs,
+        now_unix,
     )
 }
 
+#[allow(clippy::too_many_lines)]
 fn verify_sweep_manifest_json(
     expected_server_pubkey_hex: &str,
     manifest_json: &str,
     airlock_evm_xpub: Option<&str>,
     airlock_tron_xpub: Option<&str>,
+    expected_merchant_id: Option<&str>,
+    max_age_secs: u64,
+    now_unix: i64,
 ) -> Result<(), String> {
     let mut expected_pk = [0_u8; 32];
     hex::decode_to_slice(expected_server_pubkey_hex.trim(), &mut expected_pk)
@@ -489,6 +512,25 @@ fn verify_sweep_manifest_json(
     if body.version != 1 || body.items.len() != envelope.item_count {
         return Err("invalid sweep manifest version or item_count mismatch".to_owned());
     }
+    if let Some(exp_m) = expected_merchant_id
+        && body.merchant_id != exp_m
+    {
+        return Err(format!(
+            "MERCHANT MISMATCH: expected '{exp_m}', manifest has '{}'",
+            body.merchant_id
+        ));
+    }
+    if max_age_secs > 0 {
+        let gen_ts = body.generated_at_unix.ok_or_else(|| {
+            "STALE/REPLAY REJECTION: manifest missing generated_at_unix timestamp".to_owned()
+        })?;
+        let max_age_i64 = i64::try_from(max_age_secs).unwrap_or(i64::MAX);
+        if gen_ts > now_unix.saturating_add(300) || now_unix.saturating_sub(gen_ts) > max_age_i64 {
+            return Err(format!(
+                "STALE/REPLAY REJECTION: manifest timestamp {gen_ts} outside allowed window ({max_age_secs}s)"
+            ));
+        }
+    }
 
     for item in &body.items {
         if item.airlock_status != "clean_ready_to_sweep" {
@@ -497,9 +539,9 @@ fn verify_sweep_manifest_json(
                 item.invoice_id, item.airlock_status
             ));
         }
-        if item.risk_score.is_some_and(|s| s >= 60) {
+        if item.risk_score.is_some_and(|s| s >= 30) {
             return Err(format!(
-                "AML REJECTION: invoice {} has high risk_score {:?} (>= 60)",
+                "AML REJECTION: invoice {} has non-green risk_score {:?} (>= 30)",
                 item.invoice_id, item.risk_score
             ));
         }
@@ -507,29 +549,36 @@ fn verify_sweep_manifest_json(
             let idx_u32 =
                 u32::try_from(idx).map_err(|_| "negative hd_derivation_index".to_owned())?;
             if item.chain == "tron" {
-                if let Some(xpub) = airlock_tron_xpub {
-                    let derived = derive_tron_child(xpub, idx_u32).map_err(|e| e.to_string())?;
-                    let actual = TronAddress::parse_base58(&item.deposit_address)
-                        .map_err(|e| e.to_string())?;
-                    if derived != actual {
-                        return Err(format!(
-                            "ADDRESS MISMATCH: invoice {} does not match airlock_tron_xpub/{idx_u32}",
-                            item.invoice_id
-                        ));
-                    }
+                let xpub = airlock_tron_xpub.ok_or_else(|| {
+                    format!(
+                        "SECURITY REJECTION: --airlock-tron-xpub is REQUIRED to verify HD item {}",
+                        item.invoice_id
+                    )
+                })?;
+                let derived = derive_tron_child(xpub, idx_u32).map_err(|e| e.to_string())?;
+                let actual =
+                    TronAddress::parse_base58(&item.deposit_address).map_err(|e| e.to_string())?;
+                if derived != actual {
+                    return Err(format!(
+                        "ADDRESS MISMATCH: invoice {} does not match airlock_tron_xpub/{idx_u32}",
+                        item.invoice_id
+                    ));
                 }
                 format!("m/44'/195'/0'/0/{idx_u32}")
             } else {
-                if let Some(xpub) = airlock_evm_xpub {
-                    let derived = derive_evm_child(xpub, idx_u32).map_err(|e| e.to_string())?;
-                    let actual =
-                        EvmAddress::parse(&item.deposit_address).map_err(|e| e.to_string())?;
-                    if derived != actual {
-                        return Err(format!(
-                            "ADDRESS MISMATCH: invoice {} does not match airlock_evm_xpub/{idx_u32}",
-                            item.invoice_id
-                        ));
-                    }
+                let xpub = airlock_evm_xpub.ok_or_else(|| {
+                    format!(
+                        "SECURITY REJECTION: --airlock-evm-xpub is REQUIRED to verify HD item {}",
+                        item.invoice_id
+                    )
+                })?;
+                let derived = derive_evm_child(xpub, idx_u32).map_err(|e| e.to_string())?;
+                let actual = EvmAddress::parse(&item.deposit_address).map_err(|e| e.to_string())?;
+                if derived != actual {
+                    return Err(format!(
+                        "ADDRESS MISMATCH: invoice {} does not match airlock_evm_xpub/{idx_u32}",
+                        item.invoice_id
+                    ));
                 }
                 format!("m/44'/60'/0'/0/{idx_u32}")
             }
@@ -629,6 +678,7 @@ ton_addresses = ["{non_zero_ton}"]
     }
 
     #[test]
+    #[allow(clippy::too_many_lines)]
     fn offline_sweep_manifest_verifier_accepts_clean_xpub_match_and_blocks_quarantined_or_tampered()
     {
         use ed25519_dalek::Signer as _;
@@ -647,9 +697,10 @@ ton_addresses = ["{non_zero_ton}"]
             hex::encode(sk.sign(&d).to_bytes())
         };
 
-        // 1. Clean item matching airlock_evm_xpub/1 -> PASS!
+        // 1. Clean item matching airlock_evm_xpub/1 + fresh timestamp + expected merchant -> PASS!
+        let now_ts = 1_770_000_500_i64;
         let clean_body = format!(
-            r#"{{"version":1,"merchant_id":"accsell","items":[{{"invoice_id":"inv_clean","chain":"base","asset":"USDC","deposit_address":"{child1}","airlock_status":"clean_ready_to_sweep","hd_derivation_index":1,"received_atomic":"10000000","risk_score":0}}]}}"#
+            r#"{{"version":1,"merchant_id":"accsell","generated_at_unix":{now_ts},"items":[{{"invoice_id":"inv_clean","chain":"base","asset":"USDC","deposit_address":"{child1}","airlock_status":"clean_ready_to_sweep","hd_derivation_index":1,"received_atomic":"10000000","risk_score":0}}]}}"#
         );
         let env_clean = serde_json::json!({
             "payload_json": clean_body,
@@ -658,7 +709,54 @@ ton_addresses = ["{non_zero_ton}"]
             "item_count": 1
         })
         .to_string();
-        verify_sweep_manifest_json(&pk_hex, &env_clean, Some(evm_xpub), None).unwrap();
+        verify_sweep_manifest_json(
+            &pk_hex,
+            &env_clean,
+            Some(evm_xpub),
+            None,
+            Some("accsell"),
+            3_600,
+            now_ts + 60,
+        )
+        .unwrap();
+
+        // 1b. Missing required xpub, wrong merchant_id, or stale manifest -> ALL REJECTED!
+        assert!(
+            verify_sweep_manifest_json(
+                &pk_hex,
+                &env_clean,
+                None,
+                None,
+                Some("accsell"),
+                3_600,
+                now_ts + 60
+            )
+            .is_err()
+        );
+        assert!(
+            verify_sweep_manifest_json(
+                &pk_hex,
+                &env_clean,
+                Some(evm_xpub),
+                None,
+                Some("other-merchant"),
+                3_600,
+                now_ts + 60
+            )
+            .is_err()
+        );
+        assert!(
+            verify_sweep_manifest_json(
+                &pk_hex,
+                &env_clean,
+                Some(evm_xpub),
+                None,
+                Some("accsell"),
+                3_600,
+                now_ts + 7_200
+            )
+            .is_err()
+        );
 
         // 2. Quarantined item even if signed by server -> REJECTED!
         let dirty_body = clean_body.replace("clean_ready_to_sweep", "quarantined_burned");
@@ -669,7 +767,18 @@ ton_addresses = ["{non_zero_ton}"]
             "item_count": 1
         })
         .to_string();
-        assert!(verify_sweep_manifest_json(&pk_hex, &env_dirty, Some(evm_xpub), None).is_err());
+        assert!(
+            verify_sweep_manifest_json(
+                &pk_hex,
+                &env_dirty,
+                Some(evm_xpub),
+                None,
+                Some("accsell"),
+                3_600,
+                now_ts + 60
+            )
+            .is_err()
+        );
 
         // 3. Swapped address not matching airlock_evm_xpub/1 -> REJECTED!
         let swapped_body =
@@ -681,6 +790,17 @@ ton_addresses = ["{non_zero_ton}"]
             "item_count": 1
         })
         .to_string();
-        assert!(verify_sweep_manifest_json(&pk_hex, &env_swapped, Some(evm_xpub), None).is_err());
+        assert!(
+            verify_sweep_manifest_json(
+                &pk_hex,
+                &env_swapped,
+                Some(evm_xpub),
+                None,
+                Some("accsell"),
+                3_600,
+                now_ts + 60
+            )
+            .is_err()
+        );
     }
 }

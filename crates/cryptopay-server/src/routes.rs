@@ -683,6 +683,20 @@ async fn select_checkout_rail(
         asset: payload.asset,
     };
     let _ = rail.spec()?;
+    // Enforce payment_links.allowed_rails when this invoice was opened from a restricted link (M3).
+    if let Some(inv_existing) = repo::get_invoice_by_id(&state.pool, &invoice_id).await?
+        && let Some(ref link_id) = inv_existing.payment_link_id
+        && let Some(link) = repo::get_payment_link(&state.pool, link_id).await?
+        && let Some(ref allowed) = link.allowed_rails
+        && !allowed.is_empty()
+    {
+        let rail_tag = format!("{}:{}", rail.chain.as_str(), rail.asset.as_str());
+        if !allowed.iter().any(|r| r.eq_ignore_ascii_case(&rail_tag)) {
+            return Err(ServerError::BadRequest(
+                "selected chain/asset rail is not allowed by this payment link",
+            ));
+        }
+    }
     let now_unix = now_unix_u64();
     {
         let breakers = state.breakers.read().await;
