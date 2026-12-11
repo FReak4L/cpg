@@ -36,7 +36,7 @@ flowchart TD
 | Band | Score | `requires_quarantine()` | `is_clean_for_sweep()` | Operational action |
 | :--- | :--- | :--- | :--- | :--- |
 | `Green` | `0..=29` | `false` | `true` | Auto-settle, deliver order, mark Airlock `CleanReadyToSweep` |
-| `Yellow` | `30..=59` | `false` | `false` | Exact payment still settles as `confirmed` (emits `invoice.confirmed`), while Airlock stays `pending_screening` and blocks sweep until reviewed |
+| `Yellow` | `30..=59` | `false` | `false` | Exact payment settles as `confirmed` (`invoice.confirmed`) while Airlock stays `pending_screening`; exception: a Yellow delta settling an underpaid parent marks the parent `clean_ready_to_sweep` with the Yellow score (offline `verify-sweep-manifest` still rejects `risk_score >= 30`) |
 | `Orange` | `60..=79` | `true` | `false` | Hold in `QuarantinedAmlHold`, set `airlock_status = 'quarantined_burned'` on post-payment verdict, alert admin, block auto-delivery |
 | `Red` | `80..=100` | `true` | `false` | Hard reject pre-screen or permanently burn Airlock child |
 

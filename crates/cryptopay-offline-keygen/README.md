@@ -41,7 +41,7 @@ Before signing, `validate_manifest_text` hard-rejects:
 - Secret material (`xprv`, private keys, mnemonics) via `reject_secret_material`.
 - Zero or low-order `metadata_x25519_pubkey_hex` Curve25519 points.
 - Burn or zero EVM/TRON/TON addresses, invalid checksums, or official USDT/USDC token contracts pasted as deposit wallets.
-- Any overlap between `[airlock]` and `[active]` static address lists, or between their xpub strings (compared separately; does not auto-derive `[active]` xpub children against static `[airlock]` addresses, so verify independently before signing).
+- Any overlap between `[airlock]` and `[active]` static address lists, or between their xpub strings (compared separately; does not auto-derive children of `[active]` or `[airlock]` xpubs against the other side's static addresses/xpubs, so verify overlap in both directions independently before signing).
 
 ## 4-Check Offline Sweep Verification (`verify-sweep-manifest`)
 
