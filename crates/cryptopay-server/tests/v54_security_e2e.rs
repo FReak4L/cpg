@@ -2180,7 +2180,8 @@ async fn v54_e2e_06_airlock_auto_sweep_saga_kyt_rescreen_and_reorg_cancel() {
     use cryptopay_server::auto_sweep::{
         AutoSweepConfig, DEFAULT_RBF_BUMP_BPS, EnqueueSweepOutcome, PreSweepGateDecision,
         allocate_nonce_and_record_intent, claim_next_runnable_sweep_job, confirm_rbf_broadcast,
-        enqueue_clean_sweep_job, prepare_rbf_bump, run_secondary_kyt_presweep_gate,
+        enqueue_clean_sweep_job, enqueue_eligible_clean_invoices_once, prepare_rbf_bump,
+        run_secondary_kyt_presweep_gate,
     };
 
     let pool = connect_and_reset_db().await;
@@ -2480,10 +2481,37 @@ async fn v54_e2e_06_airlock_auto_sweep_saga_kyt_rescreen_and_reorg_cancel() {
             .unwrap();
     assert_eq!(prior_status_before_confirm, "broadcast");
 
+    // Retrying prepare_rbf_bump when attempt is already `signed` ALSO resumes idempotently!
+    sqlx::query("UPDATE sweep_attempts SET status = 'signed' WHERE id = $1")
+        .bind(rbf.attempt_id)
+        .execute(&pool)
+        .await
+        .unwrap();
+    let rbf_signed_retry = prepare_rbf_bump(&pool, job_id, DEFAULT_RBF_BUMP_BPS, 3)
+        .await
+        .unwrap()
+        .expect("retrying signed RBF replacement must resume idempotently");
+    assert_eq!(rbf_signed_retry, rbf);
+
     let rbf_tx_hash = format!("0x{}", hex::encode(rand_32()));
     confirm_rbf_broadcast(&pool, job_id, rbf.attempt_id, &rbf_tx_hash)
         .await
         .unwrap();
+    // Exact replay of confirm_rbf_broadcast succeeds idempotently without double-counting rbf_bumps!
+    confirm_rbf_broadcast(&pool, job_id, rbf.attempt_id, &rbf_tx_hash)
+        .await
+        .unwrap();
+    // Conflicting hash for the same already-broadcast attempt MUST fail!
+    assert!(
+        confirm_rbf_broadcast(
+            &pool,
+            job_id,
+            rbf.attempt_id,
+            &format!("0x{}", hex::encode(rand_32())),
+        )
+        .await
+        .is_err()
+    );
     let prior_status_after_confirm: String =
         sqlx::query_scalar("SELECT status FROM sweep_attempts WHERE id = $1")
             .bind(intent.attempt_id)
@@ -2497,6 +2525,30 @@ async fn v54_e2e_06_airlock_auto_sweep_saga_kyt_rescreen_and_reorg_cancel() {
         .await
         .unwrap();
     assert_eq!(job_bumps, 1);
+
+    // Proof 1b: Enabled-only Mode B producer discovers a newly settled clean invoice and enqueues it!
+    let (prod_id, _prod_addr, _prod_exp, _prod_tx) =
+        create_clean_invoice("prod-auto", 5_000, CLEAN_SENDER.to_owned()).await;
+    let produced = enqueue_eligible_clean_invoices_once(&h.state, &cfg)
+        .await
+        .unwrap();
+    assert!(
+        produced >= 1,
+        "Mode B producer must discover & enqueue eligible clean_ready_to_sweep invoices"
+    );
+    let prod_job_exists: bool =
+        sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM sweep_jobs WHERE invoice_id = $1)")
+            .bind(&prod_id)
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+    assert!(prod_job_exists);
+    // Clean up producer job so Proof 2 claims deterministically.
+    sqlx::query("DELETE FROM sweep_jobs WHERE invoice_id = $1")
+        .bind(&prod_id)
+        .execute(&pool)
+        .await
+        .unwrap();
 
     // --- Proof 2: Late sanctions hit DURING soak window (fresh random sender per run + audit_log proof) ---
     let late_taint_sender = format!("0x{}", hex::encode(&rand_32()[..20]));
