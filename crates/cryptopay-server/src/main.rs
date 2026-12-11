@@ -230,11 +230,11 @@ fn spawn_background_loops(state: Arc<AppState>, fees_primed: bool) {
         }
     });
 
-    // 8. Opt-in Mode B Airlock Auto-Sweep Worker (disabled by default; Mode A offline manifest stays default)
+    // 8. Opt-in Mode B Airlock Pre-Sweep Queue & Secondary KYT Worker (disabled by default; Mode A stays default)
     let auto_sweep_cfg = cryptopay_server::auto_sweep::AutoSweepConfig::from_env();
     if auto_sweep_cfg.enabled {
         eprintln!(
-            "Airlock Mode B auto-sweep worker enabled (soak_secs={} max_gas_bps={} daily_cap_usd_cents={} signer_configured={})",
+            "Airlock Mode B pre-sweep screening & queue worker enabled (soak_secs={} max_gas_bps={} daily_cap_usd_cents={} signer_configured={}; signing/broadcast delegated to isolated cryptopay-signer)",
             auto_sweep_cfg.effective_soak_secs(),
             auto_sweep_cfg.effective_max_gas_bps(),
             auto_sweep_cfg.daily_velocity_cap_usd_cents,
