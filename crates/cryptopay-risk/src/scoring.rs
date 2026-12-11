@@ -27,6 +27,12 @@ impl RiskBand {
     pub const fn requires_quarantine(self) -> bool {
         matches!(self, Self::Orange | Self::Red)
     }
+
+    /// Returns `true` ONLY for `Green` (`0..=29`); `Yellow` (`30..=59`) must NEVER silently
+    /// enter `clean_ready_to_sweep` without explicit clearance!
+    pub const fn is_clean_for_sweep(self) -> bool {
+        matches!(self, Self::Green)
+    }
 }
 
 /// Complete observable signal vector fed into the integer `0..=100` risk engine.
@@ -141,9 +147,11 @@ pub fn evaluate_risk(
         }
     }
 
-    // --- 2b. Fail-Safe Guard when ALL live on-chain screening sources failed ---
+    // --- 2b. Fail-Closed Guard when required live on-chain or commercial KYT screening failed ---
+    // Weight +65 maps directly to RiskBand::Orange (requires_quarantine() == true) so outages
+    // NEVER clear silently into clean_ready_to_sweep / Cold Vault!
     if onchain.onchain_screening_degraded {
-        score = score.saturating_add(40);
+        score = score.saturating_add(65);
         reasons.push("onchain_screening_unavailable_fail_safe".to_owned());
     }
 

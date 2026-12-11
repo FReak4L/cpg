@@ -157,15 +157,12 @@ pub async fn query_commercial_kyt_unchecked_url(
     let raw_score = val
         .get("risk_score")
         .or_else(|| val.get("score"))
-        .and_then(|v| {
-            v.as_u64()
-                .or_else(|| v.as_str().and_then(|s| s.trim().parse::<u64>().ok()))
-        })
+        .and_then(parse_kyt_score_ceil_0_100)
         .ok_or_else(|| RiskError::UpstreamUnavailable {
             provider: creds.kind.as_str().to_owned(),
-            detail: "missing integer risk_score".to_owned(),
+            detail: "missing numeric risk_score".to_owned(),
         })?;
-    let capped = u8::try_from(raw_score.min(100)).unwrap_or(100);
+    let capped = raw_score.min(100);
     let summary = val
         .get("label")
         .or_else(|| val.get("summary"))
@@ -180,6 +177,39 @@ pub async fn query_commercial_kyt_unchecked_url(
         risk_score_0_100: capped,
         summary,
     })
+}
+
+/// Parses an integer or decimal JSON risk score (`82`, `82.5`, `"69.1"`) strictly via integer
+/// parsing with ceiling rounding (ZERO floating-point arithmetic, fail-safe upward rounding!).
+fn parse_kyt_score_ceil_0_100(val: &serde_json::Value) -> Option<u8> {
+    let raw_str = match val {
+        serde_json::Value::Number(n) => n.to_string(),
+        serde_json::Value::String(s) => s.trim().to_owned(),
+        _ => return None,
+    };
+    if raw_str.is_empty() || raw_str.starts_with('-') {
+        return None;
+    }
+    let clean = raw_str.strip_prefix('+').unwrap_or(&raw_str);
+    let (int_part, frac_part) = match clean.split_once('.') {
+        Some((i, f)) => (i, Some(f)),
+        None => (clean, None),
+    };
+    if int_part.is_empty() || !int_part.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    let base = int_part.parse::<u64>().ok()?;
+    let bump = match frac_part {
+        None => 0_u64,
+        Some(f) => {
+            if f.is_empty() || !f.bytes().all(|b| b.is_ascii_digit()) {
+                return None;
+            }
+            u64::from(f.bytes().any(|b| b != b'0'))
+        }
+    };
+    let ceiled = base.saturating_add(bump).min(100);
+    u8::try_from(ceiled).ok()
 }
 
 #[cfg(test)]
@@ -199,5 +229,16 @@ mod tests {
         assert!(!should_invoke_commercial_kyt(&enabled, 9_999, false));
         assert!(!should_invoke_commercial_kyt(&enabled, 50_000, true));
         assert!(should_invoke_commercial_kyt(&enabled, 10_000, false));
+    }
+
+    #[test]
+    fn kyt_score_parser_handles_integers_and_decimal_ceil_without_floats() {
+        assert_eq!(parse_kyt_score_ceil_0_100(&json!(75)), Some(75));
+        assert_eq!(parse_kyt_score_ceil_0_100(&json!(69.1)), Some(70));
+        assert_eq!(parse_kyt_score_ceil_0_100(&json!(69.00)), Some(69));
+        assert_eq!(parse_kyt_score_ceil_0_100(&json!("82.4")), Some(83));
+        assert_eq!(parse_kyt_score_ceil_0_100(&json!(150.5)), Some(100));
+        assert_eq!(parse_kyt_score_ceil_0_100(&json!(-5)), None);
+        assert_eq!(parse_kyt_score_ceil_0_100(&json!("nan")), None);
     }
 }

@@ -97,7 +97,7 @@ fn vector_03_risk_engine_enforces_hard_veto_100_and_fails_safe_when_onchain_degr
     assert!(ton_scam.hard_veto);
     assert_eq!(ton_scam.band, RiskBand::Red);
 
-    // Total on-chain RPC outage MUST NEVER yield Green/0 (fails safe to Yellow/40)!
+    // Screening RPC outage MUST fail CLOSED to Orange (>= 65, requires_quarantine() == true)!
     let degraded = evaluate_risk(
         &OnChainRiskSignals {
             onchain_screening_degraded: true,
@@ -105,8 +105,12 @@ fn vector_03_risk_engine_enforces_hard_veto_100_and_fails_safe_when_onchain_degr
         },
         &BehavioralRiskSignals::default(),
     );
-    assert_eq!(degraded.score, 40);
-    assert_eq!(degraded.band, RiskBand::Yellow);
+    assert_eq!(degraded.score, 65);
+    assert_eq!(degraded.band, RiskBand::Orange);
+    assert!(degraded.band.requires_quarantine());
+    assert!(!degraded.band.is_clean_for_sweep());
+    assert!(!RiskBand::Yellow.is_clean_for_sweep());
+    assert!(RiskBand::Green.is_clean_for_sweep());
     assert!(
         degraded
             .reasons
@@ -114,7 +118,7 @@ fn vector_03_risk_engine_enforces_hard_veto_100_and_fails_safe_when_onchain_degr
             .any(|r| r == "onchain_screening_unavailable_fail_safe")
     );
 
-    // Degraded + triangle-scam mismatch + high-value first order escalates straight to Red (80)!
+    // Degraded + triangle-scam mismatch + high-value first order escalates straight to Red (100)!
     let degraded_plus_triangle = evaluate_risk(
         &OnChainRiskSignals {
             onchain_screening_degraded: true,
@@ -126,7 +130,7 @@ fn vector_03_risk_engine_enforces_hard_veto_100_and_fails_safe_when_onchain_degr
             ..Default::default()
         },
     );
-    assert_eq!(degraded_plus_triangle.score, 80);
+    assert_eq!(degraded_plus_triangle.score, 100);
     assert_eq!(degraded_plus_triangle.band, RiskBand::Red);
 }
 
