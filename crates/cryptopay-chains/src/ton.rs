@@ -392,7 +392,7 @@ async fn fetch_toncenter_native_event(
     let aborted = tx
         .pointer("/description/aborted")
         .and_then(serde_json::Value::as_bool)
-        .unwrap_or(false);
+        .unwrap_or(true);
 
     let in_msg = tx.get("in_msg").ok_or(ChainError::InvalidAbiData(
         "Toncenter native tx missing in_msg",
@@ -862,6 +862,17 @@ async fn fetch_tonapi_jetton_event(
         })?;
     let ev_json = read_bounded_json(ev_http, "tonapi", MAX_RPC_RESPONSE_BYTES).await?;
 
+    if let Some(hash_val) = tx_json.get("hash")
+        && !hash_val.is_null()
+    {
+        let raw_hash = hash_val
+            .as_str()
+            .ok_or(ChainError::InvalidAbiData("TONAPI tx hash is not a string"))?;
+        if canonicalize_ton_hash(raw_hash)? != tx_hex {
+            return Err(ChainError::TxNotFound);
+        }
+    }
+
     let lt = tx_json
         .get("lt")
         .and_then(serde_json::Value::as_i64)
@@ -895,19 +906,21 @@ async fn fetch_tonapi_jetton_event(
         if act.get("type").and_then(serde_json::Value::as_str) != Some("JettonTransfer") {
             continue;
         }
-        // When TONAPI returns trace-level `base_transactions`, bind strictly to actions
-        // that include `tx_hex` so multi-transfer batch traces cannot confuse sibling legs.
-        if let Some(base_txs) = act
+        // Fail closed: require non-empty `base_transactions` containing `tx_hex` so trace-level
+        // multi-transfer responses can never match an unrelated sibling action.
+        let Some(base_txs) = act
             .get("base_transactions")
             .and_then(serde_json::Value::as_array)
-            && !base_txs.is_empty()
-            && !base_txs.iter().any(|h| {
-                h.as_str()
-                    .and_then(|s| canonicalize_ton_hash(s).ok())
-                    .as_deref()
-                    == Some(tx_hex)
-            })
-        {
+            .filter(|arr| !arr.is_empty())
+        else {
+            continue;
+        };
+        if !base_txs.iter().any(|h| {
+            h.as_str()
+                .and_then(|s| canonicalize_ton_hash(s).ok())
+                .as_deref()
+                == Some(tx_hex)
+        }) {
             continue;
         }
         let Some(jt) = act.get("JettonTransfer") else {
@@ -989,5 +1002,172 @@ mod tests {
         assert!(jetton.starts_with("https://app.tonkeeper.com/transfer/UQ"));
         assert!(jetton.contains("jetton=EQCxE6mUtQJKFnGfaROTKOt1lZbDiiX1kCixRv7Nw2Id_sDs"));
         assert!(jetton.contains("amount=10010000"));
+    }
+
+    #[tokio::test]
+    async fn toncenter_native_missing_aborted_flag_fails_closed() {
+        use axum::{Json, Router, routing::get};
+        use serde_json::json;
+        use tokio::net::TcpListener;
+
+        let tx_hex = hex::encode([0x44_u8; 32]);
+        let msg_hex = hex::encode([0x55_u8; 32]);
+        let sender = TonAddress::new(0, [0x11; 32]).to_raw();
+        let recipient = TonAddress::new(0, [0x22; 32]).to_raw();
+
+        let app = Router::new().route(
+            "/transactions",
+            get({
+                let tx_hex = tx_hex.clone();
+                let msg_hex = msg_hex.clone();
+                let sender = sender.clone();
+                let recipient = recipient.clone();
+                move || {
+                    let tx_hex = tx_hex.clone();
+                    let msg_hex = msg_hex.clone();
+                    let sender = sender.clone();
+                    let recipient = recipient.clone();
+                    async move {
+                        Json(json!({
+                            "transactions": [{
+                                "hash": tx_hex,
+                                "lt": "55000001000001",
+                                "now": 1_796_000_500,
+                                "mc_block_seqno": 100,
+                                "emulated": false,
+                                "finality": "finalized",
+                                // Missing `/description/aborted` -> must fail closed as Aborted!
+                                "description": {},
+                                "in_msg": {
+                                    "hash": msg_hex,
+                                    "source": sender,
+                                    "destination": recipient,
+                                    "value": "2500000000",
+                                    "bounced": false,
+                                    "opcode": "0x00000000"
+                                }
+                            }]
+                        }))
+                    }
+                }
+            }),
+        );
+        let l = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let a = l.local_addr().unwrap();
+        tokio::spawn(async move {
+            let _ = axum::serve(l, app).await;
+        });
+
+        let client = reqwest::Client::new();
+        let ev = fetch_toncenter_native_event(&client, &format!("http://{a}"), &tx_hex)
+            .await
+            .unwrap();
+        assert_eq!(
+            ev.state,
+            TonExecutionState::Aborted,
+            "missing /description/aborted MUST fail closed as Aborted"
+        );
+    }
+
+    #[tokio::test]
+    async fn tonapi_jetton_checks_tx_hash_and_requires_non_empty_base_transactions() {
+        use axum::{Json, Router, routing::get};
+        use serde_json::json;
+        use tokio::net::TcpListener;
+
+        let tx_hex = hex::encode([0x77_u8; 32]);
+        let wrong_hex = hex::encode([0x88_u8; 32]);
+        let sender = TonAddress::new(0, [0x11; 32]).to_raw();
+        let recipient = TonAddress::new(0, [0x22; 32]);
+        let recipient_raw = recipient.to_raw();
+        let master = "EQCxE6mUtQJKFnGfaROTKOt1lZbDiiX1kCixRv7Nw2Id_sDs";
+
+        let spawn_tonapi = |tx_body: serde_json::Value, ev_body: serde_json::Value| async move {
+            let app = Router::new()
+                .route(
+                    "/blockchain/transactions/{h}",
+                    get(move || {
+                        let v = tx_body.clone();
+                        async move { Json(v) }
+                    }),
+                )
+                .route(
+                    "/events/{h}",
+                    get(move || {
+                        let v = ev_body.clone();
+                        async move { Json(v) }
+                    }),
+                );
+            let l = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let a = l.local_addr().unwrap();
+            tokio::spawn(async move {
+                let _ = axum::serve(l, app).await;
+            });
+            format!("http://{a}")
+        };
+
+        let make_ev = |base_txs: Option<serde_json::Value>| {
+            let mut act = json!({
+                "type": "JettonTransfer",
+                "status": "ok",
+                "JettonTransfer": {
+                    "sender": {"address": sender},
+                    "recipient": {"address": recipient_raw},
+                    "amount": "10000000",
+                    "jetton": {"address": master}
+                }
+            });
+            if let Some(bt) = base_txs {
+                act["base_transactions"] = bt;
+            }
+            json!({ "actions": [act] })
+        };
+
+        let client = reqwest::Client::new();
+
+        // 1. Mismatched tx_json["hash"] -> rejected with TxNotFound!
+        let bad_hash_url = spawn_tonapi(
+            json!({"hash": wrong_hex, "lt": 100_i64, "utime": 1_796_000_500_u64, "success": true, "aborted": false}),
+            make_ev(Some(json!([tx_hex]))),
+        )
+        .await;
+        assert!(matches!(
+            fetch_tonapi_jetton_event(&client, &bad_hash_url, &tx_hex, recipient).await,
+            Err(ChainError::TxNotFound)
+        ));
+
+        // 2. Missing base_transactions -> fails closed (TxNotFound)!
+        let missing_bt_url = spawn_tonapi(
+            json!({"hash": tx_hex, "lt": 100_i64, "utime": 1_796_000_500_u64, "success": true, "aborted": false}),
+            make_ev(None),
+        )
+        .await;
+        assert!(matches!(
+            fetch_tonapi_jetton_event(&client, &missing_bt_url, &tx_hex, recipient).await,
+            Err(ChainError::TxNotFound)
+        ));
+
+        // 3. Empty base_transactions -> fails closed (TxNotFound)!
+        let empty_bt_url = spawn_tonapi(
+            json!({"hash": tx_hex, "lt": 100_i64, "utime": 1_796_000_500_u64, "success": true, "aborted": false}),
+            make_ev(Some(json!([]))),
+        )
+        .await;
+        assert!(matches!(
+            fetch_tonapi_jetton_event(&client, &empty_bt_url, &tx_hex, recipient).await,
+            Err(ChainError::TxNotFound)
+        ));
+
+        // 4. Matching tx_json["hash"] AND non-empty base_transactions containing tx_hex -> succeeds!
+        let good_url = spawn_tonapi(
+            json!({"hash": tx_hex, "lt": 100_i64, "utime": 1_796_000_500_u64, "success": true, "aborted": false}),
+            make_ev(Some(json!([tx_hex]))),
+        )
+        .await;
+        let ev = fetch_tonapi_jetton_event(&client, &good_url, &tx_hex, recipient)
+            .await
+            .expect("matching hash + base_transactions must succeed");
+        assert_eq!(ev.amount_atomic, 10_000_000);
+        assert_eq!(ev.state, TonExecutionState::ConfirmedFinalized);
     }
 }

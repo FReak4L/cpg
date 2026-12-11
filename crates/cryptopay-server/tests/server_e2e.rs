@@ -107,6 +107,7 @@ async fn spawn_mock_evm_rpc(
             "eth_blockNumber" => json!("0x2625a20"), // 40_000_032
             "eth_getBlockByNumber" => json!({ "number": "0x2625a10" }), // finalized = 40_000_016 >= 40_000_000
             "eth_getBlockByHash" => json!({
+                "hash": format!("0x{}", "11".repeat(32)),
                 "number": "0x2625a00", // 40_000_000 (32 confs > BSC 15 confs!)
                 "timestamp": st.block_timestamp_hex,
             }),

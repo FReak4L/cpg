@@ -416,6 +416,11 @@ pub async fn fetch_and_verify_evm_tx(
             }
             let receipt: EvmReceipt = serde_json::from_value(receipt_val)
                 .map_err(|_| ChainError::InvalidAbiData("malformed EVM receipt JSON"))?;
+            if validate_evm_tx_hash(&receipt.transaction_hash)? != h {
+                return Err(ChainError::InvalidAbiData(
+                    "EVM receipt transactionHash does not match requested tx_hash",
+                ));
+            }
 
             let tx_obj = if need_tx_obj {
                 let tv = evm_rpc_call(&c, &ep, "eth_getTransactionByHash", json!([h])).await?;
@@ -439,6 +444,16 @@ pub async fn fetch_and_verify_evm_tx(
             )
             .await?;
             if tx_blk.is_null() {
+                return Err(ChainError::LogRemoved);
+            }
+            let expected_block_hash = validate_evm_tx_hash(&receipt.block_hash)?;
+            let actual_block_hash = tx_blk
+                .get("hash")
+                .and_then(serde_json::Value::as_str)
+                .ok_or(ChainError::InvalidAbiData(
+                    "missing block hash on pinned block",
+                ))?;
+            if validate_evm_tx_hash(actual_block_hash)? != expected_block_hash {
                 return Err(ChainError::LogRemoved);
             }
             let blk_num = tx_blk
@@ -593,7 +608,9 @@ async fn evm_rpc_call(
             detail: e.to_string(),
         })?;
     let resp = read_bounded_json(raw_resp, &ep.name, MAX_RPC_RESPONSE_BYTES).await?;
-    if let Some(err) = resp.get("error") {
+    if let Some(err) = resp.get("error")
+        && !err.is_null()
+    {
         return Err(ChainError::RpcTransport {
             provider: ep.name.clone(),
             detail: err.to_string(),
@@ -749,5 +766,147 @@ mod tests {
             .expect("ERC-721 log on unrelated contract must not abort valid USDC settlement");
         assert_eq!(verified.len(), 1);
         assert_eq!(verified[0].amount, AtomicAmount(10_000_000));
+    }
+
+    #[tokio::test]
+    #[allow(clippy::too_many_lines)]
+    async fn evm_fetch_verifies_receipt_tx_hash_block_hash_and_ignores_null_rpc_error() {
+        use axum::{Json, Router, routing::post};
+        use tokio::net::TcpListener;
+
+        let recipient = EvmAddress::parse("0x9858EfFD232B4033E47d90003D41EC34EcaEda94").unwrap();
+        let sender = EvmAddress::parse("0x71C7656EC7ab88b098defB751B7401B5f6d8976F").unwrap();
+        let req_tx_hash = format!("0x{}", "11".repeat(32));
+        let wrong_tx_hash = format!("0x{}", "99".repeat(32));
+        let blk_hash = format!("0x{}", "22".repeat(32));
+        let wrong_blk_hash = format!("0x{}", "33".repeat(32));
+        let topic0 = format!("0x{}", hex::encode(ERC20_TRANSFER_TOPIC0));
+        let topic_from = format!("0x{:0>64}", hex::encode(sender.as_bytes()));
+        let topic_to = format!("0x{:0>64}", hex::encode(recipient.as_bytes()));
+        let data = format!("0x{:0>64x}", 10_000_000_u128);
+
+        let spawn_evm = |receipt_tx_hash: String, pinned_blk_hash: Option<String>| {
+            let blk_hash = blk_hash.clone();
+            let topic0 = topic0.clone();
+            let topic_from = topic_from.clone();
+            let topic_to = topic_to.clone();
+            let data = data.clone();
+            async move {
+                let app = Router::new().route(
+                    "/",
+                    post(move |Json(req): Json<serde_json::Value>| {
+                        let receipt_tx_hash = receipt_tx_hash.clone();
+                        let pinned_blk_hash = pinned_blk_hash.clone();
+                        let blk_hash = blk_hash.clone();
+                        let topic0 = topic0.clone();
+                        let topic_from = topic_from.clone();
+                        let topic_to = topic_to.clone();
+                        let data = data.clone();
+                        async move {
+                            let method = req.get("method").and_then(serde_json::Value::as_str);
+                            let result = match method {
+                                Some("eth_chainId") => json!("0x2105"), // Base
+                                Some("eth_getTransactionReceipt") => json!({
+                                    "transactionHash": receipt_tx_hash,
+                                    "blockNumber": "0x100",
+                                    "blockHash": blk_hash,
+                                    "status": "0x1",
+                                    "logs": [{
+                                        "address": "0x833589fCD6eDb6E08f4c7C32D4f71b54bdA02913",
+                                        "topics": [topic0, topic_from, topic_to],
+                                        "data": data,
+                                        "logIndex": "0x0",
+                                        "removed": false
+                                    }]
+                                }),
+                                Some("eth_getBlockByHash") => {
+                                    let mut obj = json!({
+                                        "number": "0x100",
+                                        "timestamp": format!("0x{:x}", 1_770_000_100_u64)
+                                    });
+                                    if let Some(h) = pinned_blk_hash {
+                                        obj["hash"] = json!(h);
+                                    }
+                                    obj
+                                }
+                                Some("eth_blockNumber") => json!("0x120"),
+                                Some("eth_getBlockByNumber") => json!({"number": "0x110"}),
+                                _ => serde_json::Value::Null,
+                            };
+                            // Include `"error": null` to verify null JSON-RPC errors are ignored!
+                            Json(json!({
+                                "jsonrpc": "2.0",
+                                "id": 1,
+                                "error": null,
+                                "result": result
+                            }))
+                        }
+                    }),
+                );
+                let l = TcpListener::bind("127.0.0.1:0").await.unwrap();
+                let a = l.local_addr().unwrap();
+                tokio::spawn(async move {
+                    let _ = axum::serve(l, app).await;
+                });
+                format!("http://{a}")
+            }
+        };
+
+        let target = EvmInvoiceTarget {
+            chain: Chain::Base,
+            asset: Asset::Usdc,
+            recipient,
+            invoice_created_unix: 1_770_000_000,
+            invoice_usd_cents: 1_000,
+        };
+        let client = reqwest::Client::new();
+
+        // 1. Receipt transactionHash mismatch -> rejected!
+        let bad_tx_eps = vec![
+            ProviderEndpoint::new_test_loopback(
+                "r1",
+                spawn_evm(wrong_tx_hash.clone(), Some(blk_hash.clone())).await,
+            ),
+            ProviderEndpoint::new_test_loopback(
+                "r2",
+                spawn_evm(wrong_tx_hash, Some(blk_hash.clone())).await,
+            ),
+        ];
+        assert!(
+            fetch_and_verify_evm_tx(&client, &bad_tx_eps, target, &req_tx_hash)
+                .await
+                .is_err()
+        );
+
+        // 2. Pinned block hash mismatch / missing -> rejected!
+        let bad_blk_eps = vec![
+            ProviderEndpoint::new_test_loopback(
+                "r1",
+                spawn_evm(req_tx_hash.clone(), Some(wrong_blk_hash)).await,
+            ),
+            ProviderEndpoint::new_test_loopback("r2", spawn_evm(req_tx_hash.clone(), None).await),
+        ];
+        assert!(
+            fetch_and_verify_evm_tx(&client, &bad_blk_eps, target, &req_tx_hash)
+                .await
+                .is_err()
+        );
+
+        // 3. Matching hashes + `"error": null` -> succeeds!
+        let good_eps = vec![
+            ProviderEndpoint::new_test_loopback(
+                "r1",
+                spawn_evm(req_tx_hash.clone(), Some(blk_hash.clone())).await,
+            ),
+            ProviderEndpoint::new_test_loopback(
+                "r2",
+                spawn_evm(req_tx_hash.clone(), Some(blk_hash.clone())).await,
+            ),
+        ];
+        let q = fetch_and_verify_evm_tx(&client, &good_eps, target, &req_tx_hash)
+            .await
+            .expect("matching receipt/block hashes with `error: null` must succeed");
+        assert_eq!(q.value[0].tx_hash, req_tx_hash);
+        assert_eq!(q.value[0].block_hash, blk_hash);
     }
 }

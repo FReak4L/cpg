@@ -22,6 +22,9 @@ pub const MAX_DEX_SPREAD_BPS: u64 = 150;
 pub const MIN_TON_POOL_USDT_RESERVE_ATOMIC: u128 = 10_000_000_000;
 /// Number of recent Dual-DEX samples retained for the sliding median TWAP ring buffer.
 pub const TON_TWAP_WINDOW: usize = 5;
+/// Maximum age (seconds) of a retained TON Dual-DEX TWAP sample (`900s = 15 minutes`).
+/// Samples older than this window are pruned on every observation so pre-outage prices cannot poison the median.
+pub const TON_TWAP_MAX_AGE_SECS: i64 = 900;
 
 /// Immutable Chainlink on-chain price feed configuration (live-verified on mainnet `2026-11-29`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -319,11 +322,19 @@ fn parse_ton_stack_num(item: &serde_json::Value) -> Result<u128, ChainError> {
 }
 
 /// Anti-Flash-Loan Dual-DEX TON/USD Median TWAP Tracker (`STON.fi` + `DeDust`).
-/// Rejects any cross-DEX spread `> MAX_DEX_SPREAD_BPS` (`1.5%`) and smooths single-block anomalies
-/// via a bounded 5-sample median ring buffer.
+/// Rejects any cross-DEX spread `> MAX_DEX_SPREAD_BPS` (`1.5%`), prunes samples older than
+/// `TON_TWAP_MAX_AGE_SECS` (`900s`) on every observation, clears stale samples when spread
+/// exceeds bounds (crash/outage recovery), and smooths single-block anomalies via a bounded
+/// 5-sample median ring buffer.
 #[derive(Debug, Default, Clone)]
 pub struct TonDualDexTwap {
-    samples: VecDeque<u128>,
+    samples: VecDeque<(i64, u128)>,
+}
+
+fn current_unix_timestamp() -> i64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| i64::try_from(d.as_secs()).unwrap_or(i64::MAX))
 }
 
 impl TonDualDexTwap {
@@ -333,13 +344,40 @@ impl TonDualDexTwap {
         }
     }
 
-    /// Validates cross-DEX spread (`<= 150 bps`), records the midpoint sample, and returns the
-    /// current median TWAP price in integer USD micros (`10^6`).
+    /// Removes all samples strictly older than `TON_TWAP_MAX_AGE_SECS` (`900s`) relative to `now_unix`.
+    fn prune_stale(&mut self, now_unix: i64) {
+        self.samples
+            .retain(|&(ts, _)| now_unix.saturating_sub(ts) <= TON_TWAP_MAX_AGE_SECS);
+    }
+
+    /// Validates cross-DEX spread (`<= 150 bps`) at the current wall-clock unix timestamp,
+    /// prunes stale entries (`> 900s`), records the midpoint sample, and returns the median TWAP
+    /// price in integer USD micros (`10^6`).
     pub fn record_dual_dex_quote(
         &mut self,
         stonfi_usd_micros: u128,
         dedust_usd_micros: u128,
     ) -> Result<u128, ChainError> {
+        self.record_dual_dex_quote_at(
+            current_unix_timestamp(),
+            stonfi_usd_micros,
+            dedust_usd_micros,
+        )
+    }
+
+    /// Deterministic variant of [`Self::record_dual_dex_quote`] parameterized by `now_unix`
+    /// (seconds since UNIX epoch):
+    /// - Prunes entries older than `TON_TWAP_MAX_AGE_SECS` (`900s`).
+    /// - Clears all retained samples if `OracleSpreadTooWide` fires so stale pre-crash prices
+    ///   cannot poison post-crash medians.
+    pub fn record_dual_dex_quote_at(
+        &mut self,
+        now_unix: i64,
+        stonfi_usd_micros: u128,
+        dedust_usd_micros: u128,
+    ) -> Result<u128, ChainError> {
+        self.prune_stale(now_unix);
+
         let min_p = stonfi_usd_micros.min(dedust_usd_micros);
         let max_p = stonfi_usd_micros.max(dedust_usd_micros);
         if min_p == 0 {
@@ -354,6 +392,8 @@ impl TonDualDexTwap {
         )
         .unwrap_or(u64::MAX);
         if spread_bps > MAX_DEX_SPREAD_BPS {
+            // Wipe historical samples so pre-crash / pre-divergence quotes cannot poison recovery!
+            self.samples.clear();
             return Err(ChainError::OracleSpreadTooWide {
                 spread_bps,
                 max_bps: MAX_DEX_SPREAD_BPS,
@@ -361,19 +401,19 @@ impl TonDualDexTwap {
         }
 
         let midpoint = min_p + (diff / 2);
-        if self.samples.len() >= TON_TWAP_WINDOW {
+        while self.samples.len() >= TON_TWAP_WINDOW {
             let _ = self.samples.pop_front();
         }
-        self.samples.push_back(midpoint);
+        self.samples.push_back((now_unix, midpoint));
         Ok(self.median())
     }
 
-    /// Returns the median across stored samples (100% immune to a 1-block or 2-block flash spike).
+    /// Returns the median across currently retained samples (100% immune to a 1-block or 2-block flash spike).
     pub fn median(&self) -> u128 {
         if self.samples.is_empty() {
             return 0;
         }
-        let mut sorted: Vec<u128> = self.samples.iter().copied().collect();
+        let mut sorted: Vec<u128> = self.samples.iter().map(|&(_, price)| price).collect();
         sorted.sort_unstable();
         sorted[sorted.len() / 2]
     }
@@ -660,5 +700,50 @@ mod tests {
             store.get_fresh_price(Asset::Eth, 1_795_978_500, 120),
             Err(ChainError::OracleStale { .. })
         ));
+    }
+
+    #[test]
+    fn ton_twap_prunes_samples_older_than_900s_and_clears_on_wide_spread() {
+        let mut twap = TonDualDexTwap::new();
+        // Fill 4 pre-outage samples at $5.00 around t = 10_000
+        for offset in 0..4 {
+            assert_eq!(
+                twap.record_dual_dex_quote_at(10_000 + offset, 5_000_000, 5_000_000)
+                    .unwrap(),
+                5_000_000
+            );
+        }
+
+        // After > 900s outage (t = 10_904 -> oldest 4 samples are 901..904s old), all old samples are pruned!
+        let post_outage = twap
+            .record_dual_dex_quote_at(10_904, 2_000_000, 2_000_000)
+            .unwrap();
+        assert_eq!(
+            post_outage, 2_000_000,
+            "stale samples >900s old must be pruned instead of poisoning median"
+        );
+
+        // Now fill 4 fresh samples at $5.00, then trigger OracleSpreadTooWide during a flash crash
+        let mut twap2 = TonDualDexTwap::new();
+        for offset in 0..4 {
+            twap2
+                .record_dual_dex_quote_at(20_000 + offset, 5_000_000, 5_000_000)
+                .unwrap();
+        }
+        assert!(matches!(
+            twap2.record_dual_dex_quote_at(20_010, 2_000_000, 3_000_000),
+            Err(ChainError::OracleSpreadTooWide { .. })
+        ));
+        assert_eq!(
+            twap2.median(),
+            0,
+            "OracleSpreadTooWide must clear retained samples"
+        );
+
+        // Next converged post-crash sample at $2.00 must NOT be dragged back up to $5.00!
+        let recovered = twap2
+            .record_dual_dex_quote_at(20_020, 2_000_000, 2_000_000)
+            .unwrap();
+        assert_eq!(recovered, 2_000_000);
     }
 }
