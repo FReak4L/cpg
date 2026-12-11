@@ -2179,13 +2179,13 @@ async fn v54_e2e_05_auto_sweep_zero_taint_sql_trigger_and_idempotency() {
 async fn v54_e2e_06_airlock_auto_sweep_saga_kyt_rescreen_and_reorg_cancel() {
     use cryptopay_server::auto_sweep::{
         AutoSweepConfig, DEFAULT_RBF_BUMP_BPS, EnqueueSweepOutcome, PreSweepGateDecision,
-        allocate_nonce_and_record_intent, claim_next_runnable_sweep_job, enqueue_clean_sweep_job,
-        prepare_rbf_bump, run_secondary_kyt_presweep_gate,
+        allocate_nonce_and_record_intent, claim_next_runnable_sweep_job, confirm_rbf_broadcast,
+        enqueue_clean_sweep_job, prepare_rbf_bump, run_secondary_kyt_presweep_gate,
     };
 
     let pool = connect_and_reset_db().await;
-    // Clear any leftover queued jobs from earlier non-reset local runs so SKIP LOCKED claims are deterministic.
-    sqlx::query("DELETE FROM sweep_jobs WHERE status = 'queued'")
+    // Clear any leftover runnable jobs from earlier non-reset local runs so SKIP LOCKED claims are deterministic.
+    sqlx::query("DELETE FROM sweep_jobs WHERE status IN ('queued', 'prescreening')")
         .execute(&pool)
         .await
         .unwrap();
@@ -2194,7 +2194,7 @@ async fn v54_e2e_06_airlock_auto_sweep_saga_kyt_rescreen_and_reorg_cancel() {
     let run_tag = hex::encode(&rand_32()[..6]);
 
     // Helper to create & cleanly settle a Base USDC invoice
-    let create_clean_invoice = |suffix: &'static str, cents: i64, sender: &'static str| {
+    let create_clean_invoice = |suffix: &'static str, cents: i64, sender: String| {
         let c = client.clone();
         let hh = &h;
         let pool_ref = &pool;
@@ -2233,7 +2233,7 @@ async fn v54_e2e_06_airlock_auto_sweep_saga_kyt_rescreen_and_reorg_cancel() {
                 log_index: 0,
                 block_number: 200,
                 block_hash: CANONICAL_BLOCK_HASH.to_owned(),
-                from_address: Some(sender.to_owned()),
+                from_address: Some(sender),
                 to_address: addr.clone(),
                 amount_atomic: cryptopay_types::AtomicAmount(exp),
                 ton_lt: None,
@@ -2265,26 +2265,29 @@ async fn v54_e2e_06_airlock_auto_sweep_saga_kyt_rescreen_and_reorg_cancel() {
         }
     };
 
+    // Intentionally pass unsafe soak (0s) and gas (2_000 bps) to prove hard safety floors clamp to >=900s & <=500 bps!
     let cfg = AutoSweepConfig {
         enabled: true,
         signer_base_url: Some("http://127.0.0.1:8099".to_owned()),
         soak_cooldown_secs: 0,
-        max_gas_bps: 500,
+        max_gas_bps: 2_000,
         max_rbf_bumps: 3,
         daily_velocity_cap_usd_cents: 5_000_000,
     };
 
-    // --- Proof 1: High-gas (> 500 bps) is deferred; <= 500 bps enqueues, claims via SKIP LOCKED,
-    //              allocates serialized nonce, records write-ahead intent, and prepares +15% RBF bump ---
+    // --- Proof 1: Hard gas cap (<= 500 bps) + hard soak floor (>= 900s) + real competing-lock SKIP LOCKED
+    //              + idempotent nonce reuse + idempotent RBF bump + confirm_rbf_broadcast ---
     let (clean_id, clean_addr, _clean_exp, _clean_tx) =
-        create_clean_invoice("clean-happy", 3_000, CLEAN_SENDER).await;
+        create_clean_invoice("clean-happy", 3_000, CLEAN_SENDER.to_owned()).await;
+    let (second_clean_id, _second_addr, _second_exp, _second_tx) =
+        create_clean_invoice("clean-skip", 3_100, CLEAN_SENDER.to_owned()).await;
 
     let deferred = enqueue_clean_sweep_job(
         &pool,
         &clean_id,
         COLD_VAULT_EVM,
         2_000_000_000_000_000,
-        1_600_000,  // $1.60 gas on $30.00 = 534 bps > 500 bps
+        1_600_000, // $1.60 gas on $30.00 = 534 bps > hard cap 500 bps (even though cfg asked for 2_000!)
         30_000_000, // $30.00
         &cfg,
     )
@@ -2314,49 +2317,191 @@ async fn v54_e2e_06_airlock_auto_sweep_saga_kyt_rescreen_and_reorg_cancel() {
     };
     assert_eq!(gas_bps, 100);
 
-    // Claim via SKIP LOCKED; second concurrent claim finds no other queued job for this invoice.
+    // Prove 15-minute hard soak floor (>= 890s in future) was enforced even though cfg had soak_cooldown_secs = 0!
+    let soak_future_ok: bool = sqlx::query_scalar(
+        "SELECT soak_until >= NOW() + INTERVAL '890 seconds' FROM sweep_jobs WHERE id = $1",
+    )
+    .bind(job_id)
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    assert!(
+        soak_future_ok,
+        "enqueue_clean_sweep_job MUST enforce >= 900s soak floor"
+    );
+    assert!(
+        claim_next_runnable_sweep_job(&pool, Chain::Base)
+            .await
+            .unwrap()
+            .is_none(),
+        "soaked job must not be claimable before soak_until elapses"
+    );
+
+    let EnqueueSweepOutcome::Queued {
+        job_id: job2_id, ..
+    } = enqueue_clean_sweep_job(
+        &pool,
+        &second_clean_id,
+        COLD_VAULT_EVM,
+        200_000_000_000_000,
+        300_000,
+        31_000_000,
+        &cfg,
+    )
+    .await
+    .unwrap()
+    else {
+        panic!("expected second clean job to enqueue");
+    };
+
+    // Fast-forward both jobs past the 15-minute soak window for deterministic E2E execution.
+    sqlx::query(
+        "UPDATE sweep_jobs SET soak_until = NOW() - INTERVAL '1 second' WHERE id IN ($1, $2)",
+    )
+    .bind(job_id)
+    .bind(job2_id)
+    .execute(&pool)
+    .await
+    .unwrap();
+
+    // Real SKIP LOCKED proof: hold a competing FOR UPDATE row lock on Job 1 in another PG16 tx,
+    // then assert claim_next_runnable_sweep_job immediately claims Job 2 without blocking!
+    let mut lock_tx = pool.begin().await.unwrap();
+    let locked_id: i64 = sqlx::query_scalar("SELECT id FROM sweep_jobs WHERE id = $1 FOR UPDATE")
+        .bind(job_id)
+        .fetch_one(&mut *lock_tx)
+        .await
+        .unwrap();
+    assert_eq!(locked_id, job_id);
+
+    let claimed2 = tokio::time::timeout(
+        Duration::from_secs(3),
+        claim_next_runnable_sweep_job(&pool, Chain::Base),
+    )
+    .await
+    .expect("SKIP LOCKED claim MUST NOT block on competing FOR UPDATE row lock")
+    .unwrap()
+    .expect("should immediately skip locked Job 1 and claim Job 2");
+    assert_eq!(claimed2.id, job2_id);
+    assert_eq!(claimed2.status, "prescreening");
+
+    // Release lock on Job 1 and prove Job 2's abandoned prescreening claim is recoverable after lease expiry.
+    lock_tx.rollback().await.unwrap();
     let claimed = claim_next_runnable_sweep_job(&pool, Chain::Base)
         .await
         .unwrap()
-        .expect("should claim newly queued clean job");
+        .expect("should claim newly unlocked Job 1");
     assert_eq!(claimed.id, job_id);
-    assert_eq!(claimed.status, "prescreening");
 
-    // Secondary KYT pre-sweep check passes cleanly -> advances job to `signing`.
+    // Expire Job 2's prescreening lease, reclaim it, and prove the stale worker's old lease token is rejected!
+    sqlx::query("UPDATE sweep_jobs SET next_retry_at = NOW() - INTERVAL '1 second' WHERE id = $1")
+        .bind(job2_id)
+        .execute(&pool)
+        .await
+        .unwrap();
+    let reclaimed2 = claim_next_runnable_sweep_job(&pool, Chain::Base)
+        .await
+        .unwrap()
+        .expect("abandoned prescreening claim must be recoverable once lease expires");
+    assert_eq!(reclaimed2.id, job2_id);
+    assert_ne!(reclaimed2.claim_lease_token, claimed2.claim_lease_token);
+    let stale_res = run_secondary_kyt_presweep_gate(&h.state, &claimed2)
+        .await
+        .unwrap();
+    assert!(matches!(
+        stale_res,
+        PreSweepGateDecision::StaleOrCancelled { job_id: j, .. } if j == job2_id
+    ));
+    let reclaimed_res = run_secondary_kyt_presweep_gate(&h.state, &reclaimed2)
+        .await
+        .unwrap();
+    assert_eq!(
+        reclaimed_res,
+        PreSweepGateDecision::ApprovedForSigning { job_id: job2_id }
+    );
+
+    // Secondary KYT pre-sweep check passes cleanly for Job 1 -> advances job to `signing`.
     let gate = run_secondary_kyt_presweep_gate(&h.state, &claimed)
         .await
         .unwrap();
     assert_eq!(gate, PreSweepGateDecision::ApprovedForSigning { job_id });
 
-    // Serialized nonce allocation + write-ahead `intent_recorded` attempt.
+    // Serialized nonce allocation + idempotent retry (MUST reuse nonce 4 & attempt 1, NOT allocate nonce 5!).
     let intent =
         allocate_nonce_and_record_intent(&pool, job_id, Chain::Base, &clean_addr, 4, 1_000_000_000)
             .await
             .unwrap();
     assert_eq!(intent.nonce, 4);
     assert_eq!(intent.attempt_no, 1);
+    let retry_intent =
+        allocate_nonce_and_record_intent(&pool, job_id, Chain::Base, &clean_addr, 4, 1_000_000_000)
+            .await
+            .unwrap();
+    assert_eq!(
+        retry_intent, intent,
+        "retrying initial intent creation MUST reuse committed nonce & attempt idempotently"
+    );
 
-    // Simulate broadcast & prepare +15% integer RBF bump (preserving exact nonce = 4).
+    // Simulate broadcast of attempt 1 & prove idempotent +15% RBF bump preparation + confirmation.
+    let first_tx_hash = format!("0x{}", hex::encode(rand_32()));
+    sqlx::query("UPDATE sweep_attempts SET status = 'broadcast', tx_hash = $2 WHERE id = $1")
+        .bind(intent.attempt_id)
+        .bind(&first_tx_hash)
+        .execute(&pool)
+        .await
+        .unwrap();
     sqlx::query(
         "UPDATE sweep_jobs SET status = 'broadcast', tx_hash = $2, updated_at = NOW() WHERE id = $1",
     )
     .bind(job_id)
-    .bind(format!("0x{}", hex::encode(rand_32())))
+    .bind(&first_tx_hash)
     .execute(&pool)
     .await
     .unwrap();
+
     let rbf = prepare_rbf_bump(&pool, job_id, DEFAULT_RBF_BUMP_BPS, 3)
         .await
         .unwrap()
-        .expect("RBF bump must be generated for stuck broadcast");
+        .expect("RBF bump intent must be generated for stuck broadcast");
     assert_eq!(rbf.nonce, 4);
     assert_eq!(rbf.attempt_no, 2);
     assert_eq!(rbf.max_fee_per_gas, 1_150_000_000);
+    // Retrying prepare_rbf_bump before broadcast returns the exact same pending intent & preserves prior attempt!
+    let rbf_retry = prepare_rbf_bump(&pool, job_id, DEFAULT_RBF_BUMP_BPS, 3)
+        .await
+        .unwrap()
+        .expect("retrying pending RBF intent must resume idempotently");
+    assert_eq!(rbf_retry, rbf);
+    let prior_status_before_confirm: String =
+        sqlx::query_scalar("SELECT status FROM sweep_attempts WHERE id = $1")
+            .bind(intent.attempt_id)
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+    assert_eq!(prior_status_before_confirm, "broadcast");
 
-    // --- Proof 2: Late sanctions hit DURING soak window is caught by Secondary KYT Pre-Sweep Gate ---
-    let late_taint_sender = "0x3f5CE5FBFe3E9af3971dD833D26bA9b5C936f0bE";
+    let rbf_tx_hash = format!("0x{}", hex::encode(rand_32()));
+    confirm_rbf_broadcast(&pool, job_id, rbf.attempt_id, &rbf_tx_hash)
+        .await
+        .unwrap();
+    let prior_status_after_confirm: String =
+        sqlx::query_scalar("SELECT status FROM sweep_attempts WHERE id = $1")
+            .bind(intent.attempt_id)
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+    assert_eq!(prior_status_after_confirm, "replaced_rbf");
+    let job_bumps: i16 = sqlx::query_scalar("SELECT rbf_bumps FROM sweep_jobs WHERE id = $1")
+        .bind(job_id)
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+    assert_eq!(job_bumps, 1);
+
+    // --- Proof 2: Late sanctions hit DURING soak window (fresh random sender per run + audit_log proof) ---
+    let late_taint_sender = format!("0x{}", hex::encode(&rand_32()[..20]));
     let (late_id, _late_addr, _late_exp, _late_tx) =
-        create_clean_invoice("late-taint", 4_000, late_taint_sender).await;
+        create_clean_invoice("late-taint", 4_000, late_taint_sender.clone()).await;
     let EnqueueSweepOutcome::Queued {
         job_id: late_job_id,
         ..
@@ -2374,17 +2519,26 @@ async fn v54_e2e_06_airlock_auto_sweep_saga_kyt_rescreen_and_reorg_cancel() {
     else {
         panic!("expected late-taint invoice to enqueue while initially clean");
     };
+    sqlx::query("UPDATE sweep_jobs SET soak_until = NOW() - INTERVAL '1 second' WHERE id = $1")
+        .bind(late_job_id)
+        .execute(&pool)
+        .await
+        .unwrap();
 
-    // During soak window, sender is newly added to OFAC `threat_addresses`!
-    sqlx::query(
+    // During soak window, the fresh sender is newly added to OFAC `threat_addresses` (MUST insert 1 fresh row!).
+    let inserted_threat = sqlx::query(
         "INSERT INTO threat_addresses (chain_family, address_norm, category, source) \
-         VALUES ('evm', $1, 'ofac', 'late_soak_feed') \
-         ON CONFLICT DO NOTHING",
+         VALUES ('evm', $1, 'ofac', 'late_soak_feed')",
     )
     .bind(late_taint_sender.to_ascii_lowercase())
     .execute(&pool)
     .await
     .unwrap();
+    assert_eq!(
+        inserted_threat.rows_affected(),
+        1,
+        "fresh late-sanctions sender must insert exactly 1 new threat_addresses row"
+    );
 
     let claimed_late = claim_next_runnable_sweep_job(&pool, Chain::Base)
         .await
@@ -2414,10 +2568,22 @@ async fn v54_e2e_06_airlock_auto_sweep_saga_kyt_rescreen_and_reorg_cancel() {
         .await
         .unwrap();
     assert_eq!(late_job_status, "aborted_quarantine");
+    let audit_count: i64 = sqlx::query_scalar(
+        "SELECT COUNT(*) FROM audit_log \
+         WHERE target = $1 AND action = 'airlock.presweep_quarantine_burn'",
+    )
+    .bind(&late_id)
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    assert_eq!(
+        audit_count, 1,
+        "late-sanctions quarantine MUST append immutable audit_log entry"
+    );
 
-    // --- Proof 3: Atomic Reorg Cancellation via `repo::mark_invoice_reorged_tx` ---
-    let (reorg_id, _reorg_addr, reorg_exp, _reorg_tx) =
-        create_clean_invoice("reorg-cancel", 2_000, CLEAN_SENDER).await;
+    // --- Proof 3: Atomic Reorg Cancellation via `repo::mark_invoice_reorged_tx` + cancelled-job intent guard ---
+    let (reorg_id, reorg_addr, reorg_exp, _reorg_tx) =
+        create_clean_invoice("reorg-cancel", 2_000, CLEAN_SENDER.to_owned()).await;
     let EnqueueSweepOutcome::Queued {
         job_id: reorg_job_id,
         ..
@@ -2462,5 +2628,20 @@ async fn v54_e2e_06_airlock_auto_sweep_saga_kyt_rescreen_and_reorg_cancel() {
     assert_eq!(
         reorg_job_status, "cancelled_reorg",
         "mark_invoice_reorged_tx MUST atomically cancel in-flight sweep jobs"
+    );
+
+    // Signing intent MUST be rejected for a cancelled_reorg job!
+    let cancelled_intent = allocate_nonce_and_record_intent(
+        &pool,
+        reorg_job_id,
+        Chain::Base,
+        &reorg_addr,
+        1,
+        1_000_000_000,
+    )
+    .await;
+    assert!(
+        cancelled_intent.is_err(),
+        "allocate_nonce_and_record_intent MUST reject cancelled_reorg sweep jobs"
     );
 }
