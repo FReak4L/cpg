@@ -141,6 +141,8 @@ struct WalletSet {
     tron_addresses: Vec<String>,
     #[serde(default)]
     ton_addresses: Vec<String>,
+    #[serde(default)]
+    ton_jetton_wallets: Vec<String>,
     evm_xpub: Option<String>,
     tron_xpub: Option<String>,
 }
@@ -276,6 +278,20 @@ fn validate_manifest_text(text: &str) -> Result<WalletManifest, String> {
             if is_official_token_contract(addr) {
                 return Err(format!(
                     "FUND-LOSS REJECTION: token contract '{addr}' cannot be used as deposit wallet"
+                ));
+            }
+        }
+        for addr in &set.ton_jetton_wallets {
+            let parsed = TonAddress::parse(addr)
+                .map_err(|e| format!("invalid TON Jetton wallet address '{addr}': {e}"))?;
+            if parsed.is_zero() {
+                return Err(format!(
+                    "FUND-LOSS REJECTION: zero TON Jetton wallet address '{addr}' is forbidden"
+                ));
+            }
+            if is_official_token_contract(addr) {
+                return Err(format!(
+                    "FUND-LOSS REJECTION: Jetton master contract '{addr}' cannot be pinned in ton_jetton_wallets"
                 ));
             }
         }
@@ -1190,5 +1206,77 @@ metadata_x25519_pubkey_hex = "8520f0098930a754748b7ddcb43ef75a0dbf3a0d26381af4eb
                 );
             }
         }
+    }
+
+    #[test]
+    fn offline_sign_and_verify_validate_ton_jetton_wallets_in_active_and_airlock() {
+        let dir = std::env::temp_dir().join(format!(
+            "cp_keygen_jetton_wallets_test_{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        run_init_root(&dir, false).unwrap();
+
+        let key_path = dir.join("root.ed25519.key");
+        let key_hex = fs::read_to_string(&key_path).unwrap();
+        let mut seed = [0_u8; 32];
+        hex::decode_to_slice(key_hex.trim(), &mut seed).unwrap();
+        let sk = SigningKey::from_bytes(&seed);
+        let root_pub_hex = hex::encode(sk.verifying_key().to_bytes());
+
+        let cold_ton = TonAddress::new(0, [0x11_u8; 32]).to_non_bounceable_uq();
+        let valid_jetton_active = TonAddress::new(0, [0x22_u8; 32]).to_non_bounceable_uq();
+        let valid_jetton_airlock = TonAddress::new(0, [0x33_u8; 32]).to_non_bounceable_uq();
+        let valid_toml = format!(
+            r#"
+version = 2
+merchant_id = "accsell-jetton"
+metadata_x25519_pubkey_hex = "8520f0098930a754748b7ddcb43ef75a0dbf3a0d26381af4eba4a98eaa9b4e6a"
+
+[active]
+ton_addresses = ["{cold_ton}"]
+ton_jetton_wallets = ["{valid_jetton_active}"]
+
+[airlock]
+ton_jetton_wallets = ["{valid_jetton_airlock}"]
+"#
+        );
+        let wpath = dir.join("wallets.toml");
+        let spath = dir.join("wallets.toml.sig");
+        fs::write(&wpath, &valid_toml).unwrap();
+        run_sign_wallets(&key_path, &wpath, &spath).unwrap();
+        run_verify_wallets(&root_pub_hex, &wpath, &spath).unwrap();
+
+        // Malformed, zero, and testnet entries in [active] or [airlock] ton_jetton_wallets
+        // must be rejected by both `sign-wallets` and `verify-wallets`.
+        let bad_manifests = [
+            valid_toml.replace(&valid_jetton_active, "not-a-ton-address"),
+            valid_toml.replace(&valid_jetton_airlock, "not-a-ton-address"),
+            valid_toml.replace(
+                &valid_jetton_airlock,
+                "UQAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAJKZ",
+            ),
+            // Valid-CRC16 non-zero testnet tag (0xD1 -> 0Q...) must be rejected by TonAddress::parse.
+            valid_toml.replace(
+                &valid_jetton_active,
+                "0QAiIiIiIiIiIiIiIiIiIiIiIiIiIiIiIiIiIiIiIiIiInuN",
+            ),
+        ];
+        for bad in bad_manifests {
+            fs::write(&wpath, &bad).unwrap();
+            assert!(
+                run_sign_wallets(&key_path, &wpath, &spath).is_err(),
+                "sign-wallets must reject invalid ton_jetton_wallets"
+            );
+            // Even if signed directly with the root key, `verify-wallets` must still reject it.
+            let raw_sig = sign_wallet_manifest(&sk, bad.as_bytes());
+            fs::write(&spath, format!("{}\n", hex::encode(raw_sig))).unwrap();
+            assert!(
+                run_verify_wallets(&root_pub_hex, &wpath, &spath).is_err(),
+                "verify-wallets must reject invalid ton_jetton_wallets"
+            );
+        }
+
+        let _ = fs::remove_dir_all(&dir);
     }
 }

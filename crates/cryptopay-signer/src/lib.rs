@@ -1008,7 +1008,8 @@ ton_jetton_wallets = ["{jetton_wallet_uq}"]
         ));
 
         // 3. Valid Jetton transfer with mode=3, pinned Jetton wallet, positive jetton_amount,
-        //    and pinned response_destination succeeds and commits jetton_amount into the digest!
+        //    and pinned response_destination succeeds, matches the independently verified TL-B
+        //    cell representation hash, and commits jetton_amount into the signing digest!
         let valid_jetton = TonUnsignedTransfer {
             send_mode: 3,
             response_destination: Some(cold_ton.to_non_bounceable_uq()),
@@ -1018,6 +1019,17 @@ ton_jetton_wallets = ["{jetton_wallet_uq}"]
         assert_eq!(
             jetton_env.verified_recipient_uq,
             cold_ton.to_non_bounceable_uq()
+        );
+        // Independently verified bit-for-bit via pure-Python TON TVM TL-B cell representation
+        // hasher (`SHA-256(d1 || d2 || bits || ref_depth || ref_hash)`), cross-checked against
+        // both `@ton/core` native vectors above (`01388009...` and `79c32b91...`):
+        // - TEP-74 body cell (depth=0): `8c90961a40a8ff1eb58e4a50b5a6f2d0c4351220c42cfe436c3b21aa13fe0624`
+        // - MessageRelaxed cell (depth=1): `51f896a6475909a846262a40c724876b47699046ac67c87fef8adac68caa2d71`
+        // - Wallet v4R2 signing body (depth=2): `e968337f7b14e97ae8c145b3bebb3ca4927a69df5479f6724f12768766143dd9`
+        assert_eq!(
+            jetton_env.signing_digest_hex,
+            "e968337f7b14e97ae8c145b3bebb3ca4927a69df5479f6724f12768766143dd9",
+            "TON TEP-74 Jetton transfer digest must match independently verified TL-B cell hash"
         );
         let valid_jetton_diff_amt = TonUnsignedTransfer {
             jetton_amount: Some(50_000_001),
