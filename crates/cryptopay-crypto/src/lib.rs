@@ -31,4 +31,8 @@ pub use signing::{
     BridgeHeaders, NonceReplayCache, sign_bridge_request, sign_wallet_manifest,
     verify_bridge_request, verify_wallet_manifest,
 };
-pub use watchonly::{derive_evm_child, derive_ton_subwallet_id, derive_tron_child};
+pub use watchonly::{
+    TON_V4R2_CODE_DEPTH, TON_V4R2_CODE_HASH, TON_V4R2_DEFAULT_SUBWALLET_ID, derive_evm_child,
+    derive_ton_subwallet_id, derive_ton_v4r2_invoice_subwallet, derive_ton_v4r2_subwallet,
+    derive_tron_child,
+};
