@@ -99,7 +99,18 @@ jobs:
         env:
           IMAGE_DIGEST: ${{ env.REGISTRY }}/${{ steps.img.outputs.name }}@${{ steps.push.outputs.digest }}
         run: |
-          cosign sign --yes "$IMAGE_DIGEST"
+          set -euo pipefail
+          for attempt in 1 2 3 4 5; do
+            if cosign sign --yes "$IMAGE_DIGEST"; then
+              break
+            fi
+            if [[ "$attempt" -eq 5 ]]; then
+              exit 1
+            fi
+            delay=$((2 ** attempt))
+            echo "cosign sign failed (attempt ${attempt}/5); retrying in ${delay}s..." >&2
+            sleep "$delay"
+          done
 
       - name: Generate GitHub SLSA Build Provenance Attestation
         if: ${{ !github.event.repository.private }}
@@ -151,11 +162,27 @@ jobs:
           ATTEST_BUNDLE_PATH: ${{ steps.attest_keygen.outputs.bundle-path }}
         run: |
           set -euo pipefail
-          cosign sign-blob --yes \
-            --bundle dist/cryptopay-offline-keygen-linux-x86_64.sigstore.json \
+          cosign_sign_blob_retry() {
+            local bundle_path="$1"
+            local artifact_path="$2"
+            local attempt delay
+            for attempt in 1 2 3 4 5; do
+              if cosign sign-blob --yes --bundle "$bundle_path" "$artifact_path"; then
+                return 0
+              fi
+              if [[ "$attempt" -eq 5 ]]; then
+                return 1
+              fi
+              delay=$((2 ** attempt))
+              echo "cosign sign-blob failed for ${artifact_path} (attempt ${attempt}/5); retrying in ${delay}s..." >&2
+              sleep "$delay"
+            done
+          }
+          cosign_sign_blob_retry \
+            dist/cryptopay-offline-keygen-linux-x86_64.sigstore.json \
             dist/cryptopay-offline-keygen-linux-x86_64
-          cosign sign-blob --yes \
-            --bundle dist/SHA256SUMS.txt.sigstore.json \
+          cosign_sign_blob_retry \
+            dist/SHA256SUMS.txt.sigstore.json \
             dist/SHA256SUMS.txt
           if [[ -n "$ATTEST_BUNDLE_PATH" && -f "$ATTEST_BUNDLE_PATH" ]]; then
             cp "$ATTEST_BUNDLE_PATH" dist/cryptopay-offline-keygen-linux-x86_64.intoto.jsonl
