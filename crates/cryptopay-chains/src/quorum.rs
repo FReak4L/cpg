@@ -1,4 +1,4 @@
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::future::Future;
 
 use cryptopay_types::Chain;
@@ -42,18 +42,76 @@ pub struct ChainRpcPool {
     pub providers: Vec<ProviderEndpoint>,
 }
 
+/// Normalizes a provider URL's hostname to lowercase without trailing DNS root dots
+/// so `eth.drpc.org` and `ETH.DRPC.ORG.` collapse to the same operator identity.
+fn normalized_provider_host(raw_url: &str) -> Result<String, ChainError> {
+    let parsed =
+        url::Url::parse(raw_url).map_err(|_| ChainError::InvalidUrl("malformed provider URL"))?;
+    let host = parsed
+        .host_str()
+        .ok_or(ChainError::InvalidUrl("provider URL missing host"))?
+        .trim_end_matches('.')
+        .to_ascii_lowercase();
+    if host.is_empty() {
+        return Err(ChainError::InvalidUrl("provider URL missing host"));
+    }
+    Ok(host)
+}
+
+/// Computes the quorum vote deduplication key for an endpoint.
+///
+/// For all production (`https://`, `wss://`, or any non-loopback) endpoints, the vote key is
+/// strictly the normalized hostname (ignoring port, path, case, and trailing root dot) so two
+/// aliases on the same host can never forge a 2-of-N quorum. For local `http://` loopback IP
+/// test mocks (`127.0.0.1:<port>`, `[::1]:<port>`), includes the port so distinct local mock
+/// listeners on ephemeral ports remain distinguishable while duplicate paths on the same mock
+/// server still deduplicate.
+fn quorum_vote_key(raw_url: &str) -> Result<String, ChainError> {
+    let parsed =
+        url::Url::parse(raw_url).map_err(|_| ChainError::InvalidUrl("malformed provider URL"))?;
+    let host = parsed
+        .host_str()
+        .ok_or(ChainError::InvalidUrl("provider URL missing host"))?
+        .trim_end_matches('.')
+        .to_ascii_lowercase();
+    if host.is_empty() {
+        return Err(ChainError::InvalidUrl("provider URL missing host"));
+    }
+    let is_loopback_ip = match parsed.host() {
+        Some(url::Host::Ipv4(v4)) => v4.is_loopback(),
+        Some(url::Host::Ipv6(v6)) => v6.is_loopback(),
+        _ => false,
+    };
+    if parsed.scheme() == "http" && is_loopback_ip {
+        let port = parsed.port_or_known_default().unwrap_or(80);
+        return Ok(format!("{host}:{port}"));
+    }
+    Ok(host)
+}
+
 impl ChainRpcPool {
-    /// Constructs a quorum pool requiring `>= 2` providers on **distinct hostnames**
-    /// so a misconfiguration can never collapse 2-of-N quorum onto 1 single RPC operator.
+    /// Constructs a quorum pool requiring `>= 2` providers with unique names AND **distinct
+    /// normalized hostnames** (`distinct_hosts.len() == providers.len()`) so a misconfiguration
+    /// can never collapse 2-of-N quorum onto 1 single RPC operator.
     pub fn new(chain: Chain, providers: Vec<ProviderEndpoint>) -> Result<Self, ChainError> {
-        let mut distinct_hosts = std::collections::HashSet::with_capacity(providers.len());
+        if providers.len() < 2 {
+            return Err(ChainError::CircuitOpen {
+                chain,
+                healthy: providers.len(),
+            });
+        }
+        let mut distinct_names = HashSet::with_capacity(providers.len());
+        let mut distinct_hosts = HashSet::with_capacity(providers.len());
         for p in &providers {
-            let parsed = url::Url::parse(&p.url)
-                .map_err(|_| ChainError::InvalidUrl("malformed provider URL"))?;
-            let host = parsed
-                .host_str()
-                .ok_or(ChainError::InvalidUrl("provider URL missing host"))?
-                .to_ascii_lowercase();
+            if p.name.trim().is_empty() {
+                return Err(ChainError::InvalidUrl("provider name must not be empty"));
+            }
+            if !distinct_names.insert(p.name.as_str()) {
+                return Err(ChainError::InvalidUrl(
+                    "duplicate provider name in RPC pool",
+                ));
+            }
+            let host = normalized_provider_host(&p.url)?;
             distinct_hosts.insert(host);
         }
         if distinct_hosts.len() < 2 {
@@ -61,6 +119,11 @@ impl ChainRpcPool {
                 chain,
                 healthy: distinct_hosts.len(),
             });
+        }
+        if distinct_hosts.len() != providers.len() {
+            return Err(ChainError::InvalidUrl(
+                "duplicate provider hostname in RPC pool",
+            ));
         }
         Ok(Self { chain, providers })
     }
@@ -149,8 +212,40 @@ pub struct QuorumResult<T> {
     pub agreed_providers: Vec<String>,
 }
 
+fn finalize_quorum_failure<T>(
+    buckets: &[(T, Vec<String>, HashSet<String>)],
+    not_found_keys: &HashSet<String>,
+    pre_invoice_keys: &HashSet<String>,
+    reverted_keys: &HashSet<String>,
+    fake_contract_keys: &HashSet<String>,
+    error_count: usize,
+) -> ChainError {
+    if buckets.len() >= 2 {
+        return ChainError::QuorumDisagreement;
+    }
+    if buckets.is_empty() {
+        if not_found_keys.len() >= 2 {
+            return ChainError::TxNotFound;
+        }
+        if pre_invoice_keys.len() >= 2 {
+            return ChainError::PreInvoiceTx;
+        }
+        if reverted_keys.len() >= 2 {
+            return ChainError::TxReverted("quorum confirmed reverted transaction".to_owned());
+        }
+        if fake_contract_keys.len() >= 2 {
+            return ChainError::FakeContract;
+        }
+    }
+    let max_agreed = buckets.iter().map(|(_, _, k)| k.len()).max().unwrap_or(0);
+    ChainError::QuorumNotReached {
+        agreed: max_agreed,
+        errors: error_count,
+    }
+}
+
 /// Executes `query_fn` in parallel across all independent `providers` and enforces **2-of-N Quorum**:
-/// - Returns `Ok(QuorumResult)` ONLY when at least **2 distinct providers** return equal (`Eq`) values.
+/// - Returns `Ok(QuorumResult)` ONLY when at least **2 distinct hosts** return equal (`Eq`) values.
 /// - If `>= 2` providers succeed with **conflicting** values and no value reaches 2 agreements ->
 ///   returns `Err(ChainError::QuorumDisagreement)` (rogue/compromised RPC caught!).
 /// - Otherwise returns `Err(ChainError::QuorumNotReached)`.
@@ -170,38 +265,45 @@ where
         });
     }
 
-    let mut set: JoinSet<(String, Result<T, ChainError>)> = JoinSet::new();
+    let mut set: JoinSet<(String, String, Result<T, ChainError>)> = JoinSet::new();
+    let mut error_count = 0_usize;
     for p in providers {
+        let Ok(vote_key) = quorum_vote_key(&p.url) else {
+            error_count += 1;
+            continue;
+        };
         let ep = p.clone();
         let name = ep.name.clone();
         let fut = query_fn(ep);
-        set.spawn(async move { (name, fut.await) });
+        set.spawn(async move { (name, vote_key, fut.await) });
     }
 
-    let mut buckets: Vec<(T, Vec<String>)> = Vec::new();
-    let mut error_count = 0_usize;
-    let mut not_found_count = 0_usize;
-    let mut pre_invoice_count = 0_usize;
-    let mut reverted_count = 0_usize;
-    let mut fake_contract_count = 0_usize;
+    let mut buckets: Vec<(T, Vec<String>, HashSet<String>)> = Vec::new();
+    let mut not_found_keys: HashSet<String> = HashSet::new();
+    let mut pre_invoice_keys: HashSet<String> = HashSet::new();
+    let mut reverted_keys: HashSet<String> = HashSet::new();
+    let mut fake_contract_keys: HashSet<String> = HashSet::new();
 
     while let Some(joined) = set.join_next().await {
-        let Ok((provider_name, outcome)) = joined else {
+        let Ok((provider_name, vote_key, outcome)) = joined else {
             error_count += 1;
             continue;
         };
         match outcome {
             Ok(val) => {
-                if let Some((_, names)) = buckets.iter_mut().find(|(existing, _)| *existing == val)
+                if let Some((_, names, keys)) =
+                    buckets.iter_mut().find(|(existing, _, _)| *existing == val)
                 {
-                    if !names.contains(&provider_name) {
+                    if !names.contains(&provider_name) && keys.insert(vote_key) {
                         names.push(provider_name);
                     }
-                    if names.len() >= 2 {
-                        // Early-exit quorum reached! Cancel remaining slow tail RPCs cleanly.
+                    if keys.len() >= 2 {
                         set.abort_all();
-                        let idx = buckets.iter().position(|(_, n)| n.len() >= 2).unwrap_or(0);
-                        let (agreed_val, mut agreed_providers) = buckets.swap_remove(idx);
+                        let idx = buckets
+                            .iter()
+                            .position(|(_, _, k)| k.len() >= 2)
+                            .unwrap_or(0);
+                        let (agreed_val, mut agreed_providers, _) = buckets.swap_remove(idx);
                         agreed_providers.sort();
                         return Ok(QuorumResult {
                             value: agreed_val,
@@ -209,24 +311,26 @@ where
                         });
                     }
                 } else {
-                    buckets.push((val, vec![provider_name]));
+                    let mut keys = HashSet::with_capacity(2);
+                    keys.insert(vote_key);
+                    buckets.push((val, vec![provider_name], keys));
                 }
             }
             Err(ChainError::TxNotFound) => {
                 error_count += 1;
-                not_found_count += 1;
+                not_found_keys.insert(vote_key);
             }
             Err(ChainError::PreInvoiceTx) => {
                 error_count += 1;
-                pre_invoice_count += 1;
+                pre_invoice_keys.insert(vote_key);
             }
             Err(ChainError::TxReverted(_)) => {
                 error_count += 1;
-                reverted_count += 1;
+                reverted_keys.insert(vote_key);
             }
             Err(ChainError::FakeContract) => {
                 error_count += 1;
-                fake_contract_count += 1;
+                fake_contract_keys.insert(vote_key);
             }
             Err(_) => {
                 error_count += 1;
@@ -234,30 +338,14 @@ where
         }
     }
 
-    if buckets.len() >= 2 {
-        return Err(ChainError::QuorumDisagreement);
-    }
-    if buckets.is_empty() {
-        if not_found_count >= 2 {
-            return Err(ChainError::TxNotFound);
-        }
-        if pre_invoice_count >= 2 {
-            return Err(ChainError::PreInvoiceTx);
-        }
-        if reverted_count >= 2 {
-            return Err(ChainError::TxReverted(
-                "quorum confirmed reverted transaction".to_owned(),
-            ));
-        }
-        if fake_contract_count >= 2 {
-            return Err(ChainError::FakeContract);
-        }
-    }
-    let max_agreed = buckets.iter().map(|(_, n)| n.len()).max().unwrap_or(0);
-    Err(ChainError::QuorumNotReached {
-        agreed: max_agreed,
-        errors: error_count,
-    })
+    Err(finalize_quorum_failure(
+        &buckets,
+        &not_found_keys,
+        &pre_invoice_keys,
+        &reverted_keys,
+        &fake_contract_keys,
+        error_count,
+    ))
 }
 
 /// Fail-closed per-chain circuit breaker tracking provider failures & cooldowns.
@@ -431,5 +519,62 @@ mod tests {
         ));
         // After cooldown expires -> healthy again!
         cb.ensure_quorum_available(1062).unwrap();
+    }
+
+    #[test]
+    fn pool_rejects_trailing_dot_duplicate_hosts_and_duplicate_names() {
+        // 3 providers where 2 share the same host via trailing-dot / uppercase normalization -> rejected!
+        let trailing_dot_pool = vec![
+            ProviderEndpoint::new_public("drpc_a", "https://eth.drpc.org").unwrap(),
+            ProviderEndpoint::new_public("drpc_b", "https://ETH.DRPC.ORG./v2").unwrap(),
+            ProviderEndpoint::new_public("onerpc", "https://1rpc.io/eth").unwrap(),
+        ];
+        assert!(matches!(
+            ChainRpcPool::new(Chain::Ethereum, trailing_dot_pool),
+            Err(ChainError::InvalidUrl(_))
+        ));
+
+        // 2 providers with distinct hosts but duplicate provider names -> rejected!
+        let dup_name_pool = vec![
+            ProviderEndpoint::new_public("same_name", "https://eth.drpc.org").unwrap(),
+            ProviderEndpoint::new_public("same_name", "https://1rpc.io/eth").unwrap(),
+        ];
+        assert!(matches!(
+            ChainRpcPool::new(Chain::Ethereum, dup_name_pool),
+            Err(ChainError::InvalidUrl(_))
+        ));
+    }
+
+    #[tokio::test]
+    async fn run_quorum_deduplicates_votes_by_normalized_host_even_with_trailing_dot_or_port() {
+        // Two endpoints on the same normalized host cannot forge a 2-of-N quorum!
+        let same_host_aliases = vec![
+            ProviderEndpoint::new_public("alias_1", "https://eth.drpc.org").unwrap(),
+            ProviderEndpoint::new_public("alias_2", "https://ETH.DRPC.ORG.:8443/v2").unwrap(),
+        ];
+        let res = run_quorum_2_of_n(&same_host_aliases, |_| async { Ok(42_u128) }).await;
+        assert!(matches!(
+            res,
+            Err(ChainError::QuorumNotReached {
+                agreed: 1,
+                errors: 0
+            })
+        ));
+
+        // Two rogue aliases on one host cannot outvote 1 honest host (must return QuorumDisagreement!)
+        let sybil_pool = vec![
+            ProviderEndpoint::new_public("rogue_1", "https://eth.drpc.org").unwrap(),
+            ProviderEndpoint::new_public("rogue_2", "https://eth.drpc.org./alt").unwrap(),
+            ProviderEndpoint::new_public("honest", "https://1rpc.io/eth").unwrap(),
+        ];
+        let split = run_quorum_2_of_n(&sybil_pool, |ep| async move {
+            if ep.name == "honest" {
+                Ok(100_u128)
+            } else {
+                Ok(999_u128)
+            }
+        })
+        .await;
+        assert!(matches!(split, Err(ChainError::QuorumDisagreement)));
     }
 }

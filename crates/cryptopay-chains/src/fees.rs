@@ -22,6 +22,12 @@ use crate::ssrf::{MAX_RPC_RESPONSE_BYTES, read_bounded_json};
 
 /// Maximum acceptable age (seconds) for a live on-chain fee sample before degrading to fallback.
 pub const MAX_FEE_SAMPLE_AGE_SECS: u64 = 180;
+/// Maximum sane EVM gas price (`10,000 Gwei`) accepted from an RPC sample before rejecting as rogue/corrupt.
+pub const MAX_SANE_EVM_GAS_PRICE_WEI: u128 = 10_000 * GWEI;
+/// Maximum sane TRON `getEnergyFee` (`10,000 sun/energy`) accepted from an RPC sample.
+pub const MAX_SANE_TRON_ENERGY_FEE_SUN: u64 = 10_000;
+/// Maximum sane TRON `getTransactionFee` (`100,000 sun/byte`) accepted from an RPC sample.
+pub const MAX_SANE_TRON_TX_FEE_SUN: u64 = 100_000;
 
 const WEI_PER_ETH: u128 = 1_000_000_000_000_000_000;
 const GWEI: u128 = 1_000_000_000;
@@ -167,14 +173,54 @@ pub fn parse_tron_chain_parameters(body: &Value) -> Result<(u64, u64), ChainErro
     }
     let ef = energy_fee.ok_or(ChainError::InvalidAbiData("missing TRON getEnergyFee"))?;
     let tf = tx_fee.ok_or(ChainError::InvalidAbiData("missing TRON getTransactionFee"))?;
+    if ef > MAX_SANE_TRON_ENERGY_FEE_SUN {
+        return Err(ChainError::InvalidAbiData(
+            "TRON getEnergyFee exceeds sane protocol ceiling",
+        ));
+    }
+    if tf > MAX_SANE_TRON_TX_FEE_SUN {
+        return Err(ChainError::InvalidAbiData(
+            "TRON getTransactionFee exceeds sane protocol ceiling",
+        ));
+    }
     Ok((ef, tf))
 }
 
-/// Queries `eth_gasPrice` across independent EVM providers and returns the median wei value.
+fn median_u128(sorted: &[u128]) -> u128 {
+    let mid = sorted.len() / 2;
+    if sorted.len() % 2 == 1 {
+        sorted[mid]
+    } else {
+        let lo = sorted[mid - 1];
+        let hi = sorted[mid];
+        lo + (hi - lo) / 2
+    }
+}
+
+fn median_u64(sorted: &[u64]) -> u64 {
+    let mid = sorted.len() / 2;
+    if sorted.len() % 2 == 1 {
+        sorted[mid]
+    } else {
+        let lo = sorted[mid - 1];
+        let hi = sorted[mid];
+        lo + (hi - lo) / 2
+    }
+}
+
+/// Queries `eth_gasPrice` across independent EVM providers, rejecting rogue prices above
+/// `MAX_SANE_EVM_GAS_PRICE_WEI` (`10,000 Gwei`), requiring `>= 2` valid samples, and returning
+/// the median wei value.
 pub async fn fetch_evm_gas_price_wei(
     client: &reqwest::Client,
     providers: &[ProviderEndpoint],
 ) -> Result<u128, ChainError> {
+    if providers.len() < 2 {
+        return Err(ChainError::QuorumNotReached {
+            agreed: 0,
+            errors: 0,
+        });
+    }
     let mut set = JoinSet::new();
     for p in providers {
         let c = client.clone();
@@ -189,38 +235,65 @@ pub async fn fetch_evm_gas_price_wei(
                 .map_err(|e| ChainError::RpcTransport {
                     provider: pname.clone(),
                     detail: e.to_string(),
+                })?
+                .error_for_status()
+                .map_err(|e| ChainError::RpcTransport {
+                    provider: pname.clone(),
+                    detail: e.to_string(),
                 })?;
             let body: Value = read_bounded_json(resp, &pname, MAX_RPC_RESPONSE_BYTES).await?;
+            if let Some(err) = body.get("error")
+                && !err.is_null()
+            {
+                return Err(ChainError::RpcTransport {
+                    provider: pname,
+                    detail: err.to_string(),
+                });
+            }
             let hex = body
                 .get("result")
                 .and_then(Value::as_str)
                 .ok_or(ChainError::InvalidAbiData("missing eth_gasPrice result"))?;
-            parse_evm_hex_u128(hex)
+            let wei = parse_evm_hex_u128(hex)?;
+            if wei == 0 || wei > MAX_SANE_EVM_GAS_PRICE_WEI {
+                return Err(ChainError::InvalidAbiData(
+                    "eth_gasPrice outside sane protocol bounds",
+                ));
+            }
+            Ok(wei)
         });
     }
 
     let mut samples = Vec::with_capacity(providers.len());
+    let mut errors = 0_usize;
     while let Some(res) = set.join_next().await {
-        if let Ok(Ok(wei)) = res
-            && wei > 0
-        {
-            samples.push(wei);
+        match res {
+            Ok(Ok(wei)) => samples.push(wei),
+            _ => errors += 1,
         }
     }
-    if samples.is_empty() {
-        return Err(ChainError::InvalidAbiData(
-            "no EVM RPC returned valid eth_gasPrice",
-        ));
+    if samples.len() < 2 {
+        return Err(ChainError::QuorumNotReached {
+            agreed: samples.len(),
+            errors,
+        });
     }
     samples.sort_unstable();
-    Ok(samples[samples.len() / 2])
+    Ok(median_u128(&samples))
 }
 
-/// Queries TRON `/wallet/getchainparameters` across independent providers and returns median `(energy_fee_sun, tx_fee_sun)`.
+/// Queries TRON `/wallet/getchainparameters` across independent providers, rejecting rogue values
+/// above protocol ceilings, requiring `>= 2` valid samples, and returning median `(energy_fee_sun, tx_fee_sun)`.
 pub async fn fetch_tron_chain_parameters(
     client: &reqwest::Client,
     providers: &[ProviderEndpoint],
 ) -> Result<(u64, u64), ChainError> {
+    if providers.len() < 2 {
+        return Err(ChainError::QuorumNotReached {
+            agreed: 0,
+            errors: 0,
+        });
+    }
     let mut set = JoinSet::new();
     for p in providers {
         let c = client.clone();
@@ -234,6 +307,11 @@ pub async fn fetch_tron_chain_parameters(
                 .map_err(|e| ChainError::RpcTransport {
                     provider: pname.clone(),
                     detail: e.to_string(),
+                })?
+                .error_for_status()
+                .map_err(|e| ChainError::RpcTransport {
+                    provider: pname.clone(),
+                    detail: e.to_string(),
                 })?;
             let body: Value = read_bounded_json(resp, &pname, MAX_RPC_RESPONSE_BYTES).await?;
             parse_tron_chain_parameters(&body)
@@ -242,23 +320,25 @@ pub async fn fetch_tron_chain_parameters(
 
     let mut energy_samples = Vec::with_capacity(providers.len());
     let mut tx_samples = Vec::with_capacity(providers.len());
+    let mut errors = 0_usize;
     while let Some(res) = set.join_next().await {
-        if let Ok(Ok((ef, tf))) = res {
-            energy_samples.push(ef);
-            tx_samples.push(tf);
+        match res {
+            Ok(Ok((ef, tf))) => {
+                energy_samples.push(ef);
+                tx_samples.push(tf);
+            }
+            _ => errors += 1,
         }
     }
-    if energy_samples.is_empty() {
-        return Err(ChainError::InvalidAbiData(
-            "no TRON RPC returned valid chain parameters",
-        ));
+    if energy_samples.len() < 2 {
+        return Err(ChainError::QuorumNotReached {
+            agreed: energy_samples.len(),
+            errors,
+        });
     }
     energy_samples.sort_unstable();
     tx_samples.sort_unstable();
-    Ok((
-        energy_samples[energy_samples.len() / 2],
-        tx_samples[tx_samples.len() / 2],
-    ))
+    Ok((median_u64(&energy_samples), median_u64(&tx_samples)))
 }
 
 /// Polls one chain's live on-chain fee parameters (returns `None` on transient transport failure).
@@ -450,9 +530,11 @@ pub fn estimate_rail_fee_for_recipient(
         .filter(|s| now_unix.saturating_sub(s.updated_at_unix) <= max_fee_age_secs);
 
     let (fee_micros_u128, chain_cong, fee_source, updated_at) = if spec.rail.chain.is_evm() {
-        let (gas_wei, rpc_src, ts) = match live_sample
-            .and_then(|s| s.gas_price_wei.map(|w| (w, s.source, s.updated_at_unix)))
-        {
+        let (gas_wei, rpc_src, ts) = match live_sample.and_then(|s| {
+            s.gas_price_wei
+                .filter(|&w| w > 0 && w <= MAX_SANE_EVM_GAS_PRICE_WEI)
+                .map(|w| (w, s.source, s.updated_at_unix))
+        }) {
             Some(v) => v,
             None => (
                 fallback_evm_gas_price_wei(spec.rail.chain),
@@ -488,7 +570,11 @@ pub fn estimate_rail_fee_for_recipient(
     } else if spec.rail.chain == Chain::Tron {
         let (energy_sun, tx_sun, rpc_src, ts) = match live_sample.and_then(|s| {
             s.tron_energy_fee_sun
-                .zip(s.tron_tx_fee_sun)
+                .filter(|&ef| ef > 0 && ef <= MAX_SANE_TRON_ENERGY_FEE_SUN)
+                .zip(
+                    s.tron_tx_fee_sun
+                        .filter(|&tf| tf > 0 && tf <= MAX_SANE_TRON_TX_FEE_SUN),
+                )
                 .map(|(ef, tf)| (ef, tf, s.source, s.updated_at_unix))
         }) {
             Some(v) => v,
@@ -690,5 +776,160 @@ mod tests {
         assert!(b.fee_usd_micros > 5_000_000);
         assert_eq!(b.fee_display, "$5.07");
         assert_eq!(b.effective_eta_secs, 10);
+    }
+
+    #[tokio::test]
+    #[allow(clippy::too_many_lines)]
+    async fn fee_probers_require_at_least_two_samples_and_reject_rogue_ceilings() {
+        use axum::{
+            Json, Router,
+            routing::{get, post},
+        };
+        use tokio::net::TcpListener;
+
+        let spawn_evm_gas = |hex_gas: &'static str| async move {
+            let app = Router::new().route(
+                "/",
+                post(move || async move {
+                    Json(json!({"jsonrpc": "2.0", "id": 1, "error": null, "result": hex_gas}))
+                }),
+            );
+            let l = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let a = l.local_addr().unwrap();
+            tokio::spawn(async move {
+                let _ = axum::serve(l, app).await;
+            });
+            format!("http://{a}")
+        };
+
+        let spawn_tron_params = |ef: u64, tf: u64| async move {
+            let app = Router::new().route(
+                "/wallet/getchainparameters",
+                get(move || async move {
+                    Json(json!({
+                        "chainParameter": [
+                            {"key": "getEnergyFee", "value": ef},
+                            {"key": "getTransactionFee", "value": tf}
+                        ]
+                    }))
+                }),
+            );
+            let l = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let a = l.local_addr().unwrap();
+            tokio::spawn(async move {
+                let _ = axum::serve(l, app).await;
+            });
+            format!("http://{a}")
+        };
+
+        let client = reqwest::Client::new();
+
+        // 1. Single EVM provider is rejected (< 2 samples)
+        let honest_1 = spawn_evm_gas("0x77359400").await; // 2 Gwei
+        let single_ep = vec![ProviderEndpoint::new_test_loopback("e1", honest_1.clone())];
+        assert!(matches!(
+            fetch_evm_gas_price_wei(&client, &single_ep).await,
+            Err(ChainError::QuorumNotReached { agreed: 0, .. })
+        ));
+
+        // 2. 1 honest + 1 rogue (u128::MAX) -> rogue rejected by ceiling, only 1 valid sample left -> rejected!
+        let rogue_max = spawn_evm_gas("0xffffffffffffffffffffffffffffffff").await;
+        let one_plus_rogue = vec![
+            ProviderEndpoint::new_test_loopback("e1", honest_1.clone()),
+            ProviderEndpoint::new_test_loopback("rogue", rogue_max.clone()),
+        ];
+        assert!(matches!(
+            fetch_evm_gas_price_wei(&client, &one_plus_rogue).await,
+            Err(ChainError::QuorumNotReached {
+                agreed: 1,
+                errors: 1
+            })
+        ));
+
+        // 3. 2 honest + 1 rogue (u128::MAX) -> rogue dropped, 2 honest samples succeed with median!
+        let honest_2 = spawn_evm_gas("0xee6b2800").await; // 4 Gwei
+        let two_plus_rogue = vec![
+            ProviderEndpoint::new_test_loopback("e1", honest_1),
+            ProviderEndpoint::new_test_loopback("e2", honest_2),
+            ProviderEndpoint::new_test_loopback("rogue", rogue_max),
+        ];
+        assert_eq!(
+            fetch_evm_gas_price_wei(&client, &two_plus_rogue)
+                .await
+                .unwrap(),
+            3 * GWEI
+        );
+
+        // 4. TRON rogue parameters above ceiling rejected both in parser and prober
+        let rogue_tron_json = json!({
+            "chainParameter": [
+                {"key": "getEnergyFee", "value": 999_999},
+                {"key": "getTransactionFee", "value": 1_000}
+            ]
+        });
+        assert!(parse_tron_chain_parameters(&rogue_tron_json).is_err());
+
+        let tron_ok1 = spawn_tron_params(100, 1_000).await;
+        let tron_ok2 = spawn_tron_params(120, 1_000).await;
+        let tron_rogue = spawn_tron_params(50_000, 1_000).await;
+        assert!(matches!(
+            fetch_tron_chain_parameters(
+                &client,
+                &[
+                    ProviderEndpoint::new_test_loopback("t1", tron_ok1.clone()),
+                    ProviderEndpoint::new_test_loopback("rogue", tron_rogue.clone()),
+                ]
+            )
+            .await,
+            Err(ChainError::QuorumNotReached {
+                agreed: 1,
+                errors: 1
+            })
+        ));
+        assert_eq!(
+            fetch_tron_chain_parameters(
+                &client,
+                &[
+                    ProviderEndpoint::new_test_loopback("t1", tron_ok1),
+                    ProviderEndpoint::new_test_loopback("t2", tron_ok2),
+                    ProviderEndpoint::new_test_loopback("rogue", tron_rogue),
+                ]
+            )
+            .await
+            .unwrap(),
+            (110, 1_000)
+        );
+
+        // 5. Defense-in-depth: poisoned ChainFeeSample with u128::MAX falls back instead of u64::MAX
+        let now = 1_750_000_000;
+        let oracle = sample_oracle(now);
+        let eth_usdt = PaymentRail {
+            chain: Chain::Ethereum,
+            asset: Asset::Usdt,
+        }
+        .spec()
+        .unwrap();
+        let mut poisoned_snap = FeeSnapshot::default();
+        poisoned_snap.samples.insert(
+            Chain::Ethereum,
+            ChainFeeSample {
+                chain: Chain::Ethereum,
+                gas_price_wei: Some(u128::MAX),
+                tron_energy_fee_sun: None,
+                tron_tx_fee_sun: None,
+                updated_at_unix: now,
+                source: FeeSource::LiveRpc,
+            },
+        );
+        let est = estimate_rail_fee(
+            eth_usdt,
+            &poisoned_snap,
+            &oracle,
+            50,
+            now,
+            MAX_FEE_SAMPLE_AGE_SECS,
+        );
+        assert_eq!(est.fee_source, FeeSource::FallbackEstimate);
+        assert!(est.fee_usd_micros < 10_000_000);
     }
 }

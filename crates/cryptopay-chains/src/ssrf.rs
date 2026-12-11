@@ -14,15 +14,15 @@ pub fn is_forbidden_ip(ip: IpAddr) -> bool {
     match ip {
         IpAddr::V4(v4) => is_forbidden_v4(v4),
         IpAddr::V6(v6) => {
-            if let Some(mapped_v4) = v6.to_ipv4_mapped() {
-                return is_forbidden_v4(mapped_v4);
+            if is_forbidden_v6(v6) {
+                return true;
             }
             if let Some(compat_v4) = v6.to_ipv4()
                 && !v6.is_loopback()
             {
                 return is_forbidden_v4(compat_v4);
             }
-            is_forbidden_v6(v6)
+            false
         }
     }
 }
@@ -53,8 +53,17 @@ const fn is_forbidden_v6(v6: Ipv6Addr) -> bool {
         || (segs[0] & 0xfe00) == 0xfc00                 // fc00::/7 Unique Local (ULA)
         || (segs[0] & 0xffc0) == 0xfe80                 // fe80::/10 link-local
         || (segs[0] & 0xffc0) == 0xfec0                 // fec0::/10 deprecated site-local
+        || (segs[0] == 0x0100 && segs[1] == 0 && segs[2] == 0 && segs[3] == 0) // 100::/64 discard-only (RFC 6666)
+        || (segs[0] == 0x2001 && segs[1] == 0x0000)     // 2001::/32 Teredo tunneling (RFC 4380)
         || (segs[0] == 0x2001 && segs[1] == 0x0db8)     // 2001:db8::/32 documentation
-        || (segs[0] == 0x0064 && segs[1] == 0xff9b) // 64:ff9b::/96 NAT64 well-known prefix
+        || segs[0] == 0x2002                            // 2002::/16 6to4 tunneling (RFC 3056)
+        || (segs[0] == 0x0064 && segs[1] == 0xff9b)     // 64:ff9b::/96 NAT64 well-known prefix
+        || (segs[0] == 0
+            && segs[1] == 0
+            && segs[2] == 0
+            && segs[3] == 0
+            && segs[4] == 0
+            && segs[5] == 0xffff) // ::ffff:0:0/96 IPv4-mapped IPv6
 }
 
 /// Validates an admin-configured RPC or webhook URL **pre-DNS**:
@@ -240,5 +249,34 @@ mod tests {
             res.is_err(),
             "post-DNS resolver MUST reject localhost resolving to 127.0.0.1/::1"
         );
+    }
+
+    #[test]
+    fn blocks_ipv6_transition_and_special_ranges() {
+        let blocked = [
+            "100::1",
+            "100::ffff:ffff:ffff:ffff",
+            "2001::1",
+            "2001:0:4136:e378:8000:63bf:3fff:fdd2",
+            "2002:7f00:1::1",
+            "2002:a9fe:a9fe::1",
+            "::ffff:127.0.0.1",
+            "::ffff:1.1.1.1",
+        ];
+        for raw in blocked {
+            let ip: IpAddr = raw.parse().unwrap();
+            assert!(
+                is_forbidden_ip(ip),
+                "IPv6 transition/special range MUST be blocked: {raw}"
+            );
+            let url = format!("https://[{raw}]/rpc");
+            assert!(
+                validate_public_url(&url).is_err(),
+                "validate_public_url MUST block {url}"
+            );
+        }
+        // Legitimate public IPv6 outside transition ranges stays allowed
+        assert!(!is_forbidden_ip("2001:4860:4860::8888".parse().unwrap()));
+        assert!(!is_forbidden_ip("2606:4700:4700::1111".parse().unwrap()));
     }
 }

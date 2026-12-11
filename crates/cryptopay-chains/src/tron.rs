@@ -318,15 +318,21 @@ pub async fn fetch_and_verify_tron_tx(
                 json!({"value": h}),
             )
             .await?;
-            let tx_id = tx_json
+            let raw_tx_id = tx_json
                 .get("txID")
                 .and_then(serde_json::Value::as_str)
                 .ok_or(ChainError::TxNotFound)?;
+            let tx_id = validate_tron_tx_hash(raw_tx_id)?;
+            if tx_id != h {
+                return Err(ChainError::InvalidAbiData(
+                    "TRON gettransactionbyid txID mismatch",
+                ));
+            }
             let info_json = tron_post(
                 &c,
                 &ep.name,
                 &format!("{base}/walletsolidity/gettransactioninfobyid"),
-                json!({"value": tx_id}),
+                json!({"value": &tx_id}),
             )
             .await?;
             let block_number = info_json
@@ -355,7 +361,7 @@ pub async fn fetch_and_verify_tron_tx(
                 .to_ascii_lowercase();
 
             let (record, info) = parse_tron_solidity_responses(
-                tx_id,
+                &tx_id,
                 &tx_json,
                 &info_json,
                 block_number,
@@ -444,8 +450,13 @@ fn parse_tron_solidity_responses(
         })
         .unwrap_or_default();
 
+    let info_id = info_json
+        .get("id")
+        .and_then(serde_json::Value::as_str)
+        .unwrap_or("")
+        .to_owned();
     let info = TronTxInfo {
-        id: tx_id.to_owned(),
+        id: info_id,
         block_number,
         block_hash,
         block_timestamp_ms,
@@ -496,4 +507,166 @@ async fn tron_post(
             detail: e.to_string(),
         })?;
     read_bounded_json(raw, provider, MAX_RPC_RESPONSE_BYTES).await
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use axum::{Json, Router, routing::post};
+    use tokio::net::TcpListener;
+
+    async fn spawn_mock_tron(
+        tx_resp: serde_json::Value,
+        info_resp: serde_json::Value,
+        blk_resp: serde_json::Value,
+    ) -> String {
+        let app = Router::new()
+            .route(
+                "/walletsolidity/gettransactionbyid",
+                post(move || {
+                    let v = tx_resp.clone();
+                    async move { Json(v) }
+                }),
+            )
+            .route(
+                "/walletsolidity/gettransactioninfobyid",
+                post(move || {
+                    let v = info_resp.clone();
+                    async move { Json(v) }
+                }),
+            )
+            .route(
+                "/walletsolidity/getblock",
+                post(move || {
+                    let v = blk_resp.clone();
+                    async move { Json(v) }
+                }),
+            );
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+        format!("http://{addr}")
+    }
+
+    #[tokio::test]
+    #[allow(clippy::too_many_lines)]
+    async fn tron_fetch_verifies_txid_and_info_id_match_requested_hash() {
+        let req_hash = "ab".repeat(32);
+        let wrong_hash = "cd".repeat(32);
+        let sender = TronAddress::from_bytes([0x11; 20]);
+        let recipient = TronAddress::from_bytes([0x22; 20]);
+
+        let valid_tx = |tx_id: &str| {
+            json!({
+                "txID": tx_id,
+                "ret": [{"contractRet": "SUCCESS"}],
+                "raw_data": {
+                    "contract": [{
+                        "type": "TransferContract",
+                        "parameter": {
+                            "value": {
+                                "owner_address": sender.to_base58(),
+                                "to_address": recipient.to_base58(),
+                                "amount": 5_000_000_u64
+                            }
+                        }
+                    }]
+                }
+            })
+        };
+        let blk = json!({"blockID": "99".repeat(32)});
+        let client = reqwest::Client::new();
+
+        // 1. Mismatched tx_json["txID"] -> rejected!
+        let bad_tx_1 = spawn_mock_tron(
+            valid_tx(&wrong_hash),
+            json!({"id": wrong_hash, "blockNumber": 100, "blockTimeStamp": 1_796_000_500_000_u64}),
+            blk.clone(),
+        )
+        .await;
+        let bad_tx_2 = spawn_mock_tron(
+            valid_tx(&wrong_hash),
+            json!({"id": wrong_hash, "blockNumber": 100, "blockTimeStamp": 1_796_000_500_000_u64}),
+            blk.clone(),
+        )
+        .await;
+        let bad_tx_eps = vec![
+            ProviderEndpoint::new_test_loopback("t1", bad_tx_1),
+            ProviderEndpoint::new_test_loopback("t2", bad_tx_2),
+        ];
+        assert!(
+            fetch_and_verify_tron_tx(
+                &client,
+                &bad_tx_eps,
+                Asset::Trx,
+                &req_hash,
+                recipient,
+                1_796_000_000
+            )
+            .await
+            .is_err()
+        );
+
+        // 2. Mismatched or missing info_json["id"] -> rejected (NOT hardcoded to tx_id)!
+        let bad_info_1 = spawn_mock_tron(
+            valid_tx(&req_hash),
+            json!({"id": wrong_hash, "blockNumber": 100, "blockTimeStamp": 1_796_000_500_000_u64}),
+            blk.clone(),
+        )
+        .await;
+        let bad_info_2 = spawn_mock_tron(
+            valid_tx(&req_hash),
+            json!({"blockNumber": 100, "blockTimeStamp": 1_796_000_500_000_u64}),
+            blk.clone(),
+        )
+        .await;
+        let bad_info_eps = vec![
+            ProviderEndpoint::new_test_loopback("t1", bad_info_1),
+            ProviderEndpoint::new_test_loopback("t2", bad_info_2),
+        ];
+        assert!(
+            fetch_and_verify_tron_tx(
+                &client,
+                &bad_info_eps,
+                Asset::Trx,
+                &req_hash,
+                recipient,
+                1_796_000_000
+            )
+            .await
+            .is_err()
+        );
+
+        // 3. Matching txID (uppercase normalized) and info.id -> 2-of-2 quorum succeeds!
+        let good_1 = spawn_mock_tron(
+            valid_tx(&req_hash.to_ascii_uppercase()),
+            json!({"id": req_hash, "blockNumber": 100, "blockTimeStamp": 1_796_000_500_000_u64}),
+            blk.clone(),
+        )
+        .await;
+        let good_2 = spawn_mock_tron(
+            valid_tx(&req_hash),
+            json!({"id": req_hash.to_ascii_uppercase(), "blockNumber": 100, "blockTimeStamp": 1_796_000_500_000_u64}),
+            blk,
+        )
+        .await;
+        let good_eps = vec![
+            ProviderEndpoint::new_test_loopback("t1", good_1),
+            ProviderEndpoint::new_test_loopback("t2", good_2),
+        ];
+        let q = fetch_and_verify_tron_tx(
+            &client,
+            &good_eps,
+            Asset::Trx,
+            &req_hash,
+            recipient,
+            1_796_000_000,
+        )
+        .await
+        .expect("matching TRON txID and info.id must verify");
+        assert_eq!(q.value[0].tx_hash, req_hash);
+        assert_eq!(q.value[0].amount, AtomicAmount(5_000_000));
+    }
 }

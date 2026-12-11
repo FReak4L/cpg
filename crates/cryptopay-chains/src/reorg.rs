@@ -71,7 +71,7 @@ async fn fetch_evm_block_hash(
             detail: e.to_string(),
         })?;
     let val = read_bounded_json(resp, &ep.name, MAX_RPC_RESPONSE_BYTES).await?;
-    if val.get("error").is_some() {
+    if !matches!(val.get("error"), None | Some(serde_json::Value::Null)) {
         return Err(ChainError::RpcTransport {
             provider: ep.name.clone(),
             detail: "eth_getBlockByNumber returned JSON-RPC error".to_owned(),
@@ -184,5 +184,49 @@ mod tests {
             matches!(res, Err(ChainError::QuorumNotReached { .. })),
             "HTTP 200 TRON error must NOT be treated as a confirmed reorg (Ok(false)), got {res:?}"
         );
+    }
+
+    #[tokio::test]
+    async fn evm_json_rpc_null_error_field_is_ignored_and_canonical_block_verifies() {
+        let canonical = format!("0x{}", "cc".repeat(32));
+        let mk_app = |h: String| {
+            Router::new().route(
+                "/",
+                post(move || {
+                    let h = h.clone();
+                    async move {
+                        Json(json!({
+                            "jsonrpc": "2.0",
+                            "id": 1,
+                            "error": null,
+                            "result": { "hash": h }
+                        }))
+                    }
+                }),
+            )
+        };
+        let l1 = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let a1 = l1.local_addr().unwrap();
+        tokio::spawn(async move { axum::serve(l1, mk_app(canonical.clone())).await.unwrap() });
+        let l2 = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let a2 = l2.local_addr().unwrap();
+        let canonical2 = format!("0x{}", "cc".repeat(32));
+        tokio::spawn(async move { axum::serve(l2, mk_app(canonical2)).await.unwrap() });
+
+        let providers = vec![
+            ProviderEndpoint::new_test_loopback("evm1", format!("http://{a1}")),
+            ProviderEndpoint::new_test_loopback("evm2", format!("http://{a2}")),
+        ];
+        let client = reqwest::Client::new();
+        let ok = verify_block_still_canonical(
+            &client,
+            &providers,
+            Chain::Ethereum,
+            1_000,
+            &format!("0x{}", "cc".repeat(32)),
+        )
+        .await
+        .expect("JSON-RPC response with `error: null` must be treated as success");
+        assert!(ok);
     }
 }
