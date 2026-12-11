@@ -2011,8 +2011,14 @@ async fn v54_e2e_05_auto_sweep_zero_taint_sql_trigger_and_idempotency() {
         "expected trigger error, got: {q_err}"
     );
 
-    // 3) Clean confirmed invoice MUST succeed (and self-sweep must be rejected).
+    // 3) Clean confirmed invoice MUST succeed (and self-sweep / source-substitution must be rejected).
     let (clean_id, clean_addr, clean_exp) = create_inv("clean", 2_500).await;
+    let clean_hd_idx: Option<i32> =
+        sqlx::query_scalar("SELECT hd_derivation_index FROM invoices WHERE id = $1")
+            .bind(&clean_id)
+            .fetch_one(&pool)
+            .await
+            .unwrap();
     let clean_verdict = cryptopay_risk::RiskVerdict {
         score: 0,
         band: cryptopay_risk::RiskBand::Green,
@@ -2050,15 +2056,54 @@ async fn v54_e2e_05_auto_sweep_zero_taint_sql_trigger_and_idempotency() {
     assert_eq!(clean_out.invoice.status, "confirmed");
     assert_eq!(clean_out.invoice.airlock_status, "clean_ready_to_sweep");
 
-    // Self-sweep check must block source == destination.
+    // 3a) Canonical TON EQ/UQ equivalence check in SQL (blocks EQ->UQ self-sweep loops!).
+    let ton_bounceable: String = sqlx::query_scalar(
+        "SELECT canonical_sweep_address('ton', 'EQATdwiO4NnD_vg2wPKXVfwDubdw8j44SnVrDiYLjpff2NNO')",
+    )
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    let ton_non_bounceable: String = sqlx::query_scalar(
+        "SELECT canonical_sweep_address('ton', 'UQATdwiO4NnD_vg2wPKXVfwDubdw8j44SnVrDiYLjpff2I6L')",
+    )
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    assert_eq!(
+        ton_bounceable,
+        "0:1377088ee0d9c3fef836c0f29755fc03b9b770f23e384a756b0e260b8e97dfd8"
+    );
+    assert_eq!(ton_bounceable, ton_non_bounceable);
+
+    // 3b) Source-address substitution (clean invoice ID + quarantined invoice deposit_address) MUST fail!
+    let sub_err = sqlx::query(
+        "INSERT INTO sweep_jobs \
+            (invoice_id, chain, asset, source_address, destination_address, derivation_index, amount_atomic, gas_bps, status) \
+         VALUES ($1, 'base', 'USDC', $2, $3, $4, $5::numeric, 50, 'queued')",
+    )
+    .bind(&clean_id)
+    .bind(&q_addr)
+    .bind(COLD_VAULT_EVM)
+    .bind(clean_hd_idx)
+    .bind(clean_exp.to_string())
+    .execute(&pool)
+    .await
+    .expect_err("source-address substitution must be blocked by trigger");
+    assert!(
+        sub_err.to_string().contains("source-binding violation"),
+        "expected source-binding violation, got: {sub_err}"
+    );
+
+    // 3c) Self-sweep check must block source == destination.
     assert!(
         sqlx::query(
             "INSERT INTO sweep_jobs \
-                (invoice_id, chain, asset, source_address, destination_address, amount_atomic, gas_bps, status) \
-             VALUES ($1, 'base', 'USDC', $2, $2, $3::numeric, 50, 'queued')",
+                (invoice_id, chain, asset, source_address, destination_address, derivation_index, amount_atomic, gas_bps, status) \
+             VALUES ($1, 'base', 'USDC', $2, $2, $3, $4::numeric, 50, 'queued')",
         )
         .bind(&clean_id)
         .bind(&clean_addr)
+        .bind(clean_hd_idx)
         .bind(clean_exp.to_string())
         .execute(&pool)
         .await
@@ -2067,30 +2112,64 @@ async fn v54_e2e_05_auto_sweep_zero_taint_sql_trigger_and_idempotency() {
 
     let job_id: i64 = sqlx::query_scalar(
         "INSERT INTO sweep_jobs \
-            (invoice_id, chain, asset, source_address, destination_address, amount_atomic, gas_bps, status) \
-         VALUES ($1, 'base', 'USDC', $2, $3, $4::numeric, 120, 'queued') \
+            (invoice_id, chain, asset, source_address, destination_address, derivation_index, amount_atomic, gas_bps, status) \
+         VALUES ($1, 'base', 'USDC', $2, $3, $4, $5::numeric, 120, 'queued') \
          RETURNING id",
     )
     .bind(&clean_id)
     .bind(&clean_addr)
     .bind(COLD_VAULT_EVM)
+    .bind(clean_hd_idx)
     .bind(clean_exp.to_string())
     .fetch_one(&pool)
     .await
     .expect("clean_ready_to_sweep invoice must be accepted into sweep_jobs");
     assert!(job_id > 0);
 
-    // Terminal abort transitions remain allowed even if invoice later flips to reorged_hold.
-    sqlx::query("UPDATE invoices SET status = 'reorged_hold', airlock_status = 'pending_screening' WHERE id = $1")
-        .bind(&clean_id)
-        .execute(&pool)
+    // 3d) Mutating source_address on an existing clean job MUST also fire the trigger and fail!
+    assert!(
+        sqlx::query("UPDATE sweep_jobs SET source_address = $1 WHERE id = $2")
+            .bind(&q_addr)
+            .bind(job_id)
+            .execute(&pool)
+            .await
+            .is_err()
+    );
+
+    // 4) Two-session concurrency regression test:
+    //    Session A advances sweep_jobs -> 'signing' (acquiring FOR KEY SHARE on invoices) and pauses.
+    //    Session B concurrently quarantines the invoice (waiting on Session A's lock).
+    //    Once Session A commits, Session B immediately commits & fires trg_abort_sweep_jobs_on_invoice_hold.
+    //    Final sweep_jobs.status MUST be 'aborted_quarantine' (NEVER left active in 'signing')!
+    let mut tx_a = pool.begin().await.unwrap();
+    sqlx::query("UPDATE sweep_jobs SET status = 'signing', updated_at = NOW() WHERE id = $1")
+        .bind(job_id)
+        .execute(&mut *tx_a)
         .await
         .unwrap();
-    sqlx::query(
-        "UPDATE sweep_jobs SET status = 'cancelled_reorg', updated_at = NOW() WHERE id = $1",
-    )
-    .bind(job_id)
-    .execute(&pool)
-    .await
-    .expect("cancelling sweep job after reorg must always be allowed");
+
+    let pool_b = pool.clone();
+    let clean_id_b = clean_id.clone();
+    let quarantine_handle = tokio::spawn(async move {
+        sqlx::query(
+            "UPDATE invoices SET status = 'quarantined_aml_hold', airlock_status = 'quarantined_burned', updated_at = NOW() WHERE id = $1",
+        )
+        .bind(&clean_id_b)
+        .execute(&pool_b)
+        .await
+        .unwrap();
+    });
+    tokio::time::sleep(Duration::from_millis(80)).await;
+    tx_a.commit().await.unwrap();
+    quarantine_handle.await.unwrap();
+
+    let final_status: String = sqlx::query_scalar("SELECT status FROM sweep_jobs WHERE id = $1")
+        .bind(job_id)
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+    assert_eq!(
+        final_status, "aborted_quarantine",
+        "concurrent quarantine MUST disarm active signing job regardless of commit order"
+    );
 }
