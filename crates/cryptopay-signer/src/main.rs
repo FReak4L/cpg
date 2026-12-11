@@ -36,6 +36,10 @@ struct Cli {
     /// Pinned Merchant Root Ed25519 public key (64 hex chars; default: env `CRYPTOPAY_ROOT_PUBKEY_HEX`).
     #[arg(long)]
     root_pubkey_hex: Option<String>,
+
+    /// Durable file path for sliding 24h `GasTopUp` reservation ledger (default: env `CRYPTOPAY_SIGNER_GAS_LEDGER_PATH` or `signer-gas-ledger.json`).
+    #[arg(long)]
+    gas_ledger: Option<PathBuf>,
 }
 
 #[tokio::main]
@@ -96,8 +100,19 @@ async fn main() -> Result<(), SignerError> {
         )?,
     };
 
-    // Eagerly validates every configured secp256k1 key before binding `/healthz`!
-    let signer = Arc::new(DestinationPinnedSigner::new(policy, keys)?);
+    let gas_ledger = cli.gas_ledger.unwrap_or_else(|| {
+        PathBuf::from(
+            std::env::var("CRYPTOPAY_SIGNER_GAS_LEDGER_PATH")
+                .unwrap_or_else(|_| "signer-gas-ledger.json".to_owned()),
+        )
+    });
+
+    // Eagerly validates every configured secp256k1 key & restores unexpired 24h GasTopUp reservations before binding `/healthz`!
+    let signer = Arc::new(DestinationPinnedSigner::new_with_ledger(
+        policy,
+        keys,
+        Some(gas_ledger),
+    )?);
     let app = build_signer_router(signer);
     let listener = tokio::net::TcpListener::bind(bind)
         .await
