@@ -19,9 +19,13 @@ pub fn reject_secret_material(input: &str) -> Result<(), CryptoError> {
         ));
     }
 
-    for token in input
-        .split(|c: char| c.is_whitespace() || matches!(c, '"' | '\'' | ',' | '[' | ']' | '=' | ';'))
-    {
+    for token in input.split(|c: char| {
+        c.is_whitespace()
+            || matches!(
+                c,
+                '"' | '\'' | ',' | '[' | ']' | '(' | ')' | '{' | '}' | ':' | '=' | ';'
+            )
+    }) {
         let t = token.trim();
         if t.is_empty() {
             continue;
@@ -81,6 +85,9 @@ pub fn reject_secret_material(input: &str) -> Result<(), CryptoError> {
         if let Some((_, rhs)) = trimmed.split_once('=') {
             candidates.push(rhs.trim());
         }
+        if let Some((_, rhs)) = trimmed.split_once(':') {
+            candidates.push(rhs.trim());
+        }
         for quote in ['"', '\''] {
             let mut parts = trimmed.split(quote);
             let _ = parts.next();
@@ -90,10 +97,11 @@ pub fn reject_secret_material(input: &str) -> Result<(), CryptoError> {
             }
         }
         for candidate in candidates {
-            let cleaned = candidate
-                .trim()
-                .trim_matches(|c| matches!(c, '"' | '\'' | ',' | '[' | ']'));
-            let words: Vec<&str> = cleaned.split_whitespace().collect();
+            let words: Vec<&str> = candidate
+                .split(|c: char| c.is_whitespace() || c == ',')
+                .map(trim_bip39_punct)
+                .filter(|w| !w.is_empty())
+                .collect();
             if matches!(words.len(), 12 | 15 | 18 | 21 | 24)
                 && words.iter().all(|w| is_bip39_word_shape(w))
             {
@@ -103,10 +111,11 @@ pub fn reject_secret_material(input: &str) -> Result<(), CryptoError> {
             }
         }
 
-        // Track multi-line wrapped seeds (e.g., 3 lines x 4 words = 12 words)
+        // Track multi-line wrapped seeds (e.g., 3 lines x 4 words = 12 words or JSON array lines)
         let line_words: Vec<&str> = trimmed
-            .trim_matches(|c| matches!(c, '"' | '\'' | ',' | '[' | ']'))
-            .split_whitespace()
+            .split(|c: char| c.is_whitespace() || c == ',')
+            .map(trim_bip39_punct)
+            .filter(|w| !w.is_empty())
             .collect();
         if !line_words.is_empty() && line_words.iter().all(|w| is_bip39_word_shape(w)) {
             consecutive_bip39_words += line_words.len();
@@ -121,6 +130,15 @@ pub fn reject_secret_material(input: &str) -> Result<(), CryptoError> {
     }
 
     Ok(())
+}
+
+fn trim_bip39_punct(s: &str) -> &str {
+    s.trim_matches(|c| {
+        matches!(
+            c,
+            '"' | '\'' | ',' | '[' | ']' | '(' | ')' | '{' | '}' | ':' | ';'
+        )
+    })
 }
 
 fn is_bip39_word_shape(w: &str) -> bool {
@@ -176,5 +194,37 @@ ton_addresses = ["UQAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAJKZ"]
 evm_xpub = "xpub661MyMwAqRbcFtXgS5sYJABqqG9YLmC4Q1Rdap9gSE8NqtwybGhePY2gZ29ESFjqJoCu1Rupje8YtGqsefD265TMg7usUDFdp6W1EGMcet8"
 "#;
         reject_secret_material(valid_manifest).unwrap();
+        // Raw TON workchain:64-hex address (no 0x prefix) must still be allowed.
+        reject_secret_material(
+            "0:1111111111111111111111111111111111111111111111111111111111111111",
+        )
+        .unwrap();
+    }
+
+    #[test]
+    fn rejects_colon_brace_paren_wrapped_secrets_and_json_comma_bip39_lists() {
+        let xprv = format!("xprv9s21ZrQH143K{}", "a".repeat(97));
+        let hex_priv = format!("0x{}", "ab".repeat(32));
+
+        assert!(reject_secret_material(&format!("key:{xprv}")).is_err());
+        assert!(reject_secret_material(&format!("key:{hex_priv}")).is_err());
+        assert!(reject_secret_material(&format!("{{secret:({xprv})}}")).is_err());
+        assert!(reject_secret_material(&format!(r#"{{"priv":"{hex_priv}"}}"#)).is_err());
+
+        // JSON array (with and without spaces), comma-separated, and punctuation-wrapped BIP-39 lists
+        let json_words_compact = r#"["abandon","abandon","abandon","abandon","abandon","abandon","abandon","abandon","abandon","abandon","abandon","about"]"#;
+        assert!(reject_secret_material(json_words_compact).is_err());
+
+        let json_words_spaced = r#"{"seed": ["abandon", "abandon", "abandon", "abandon", "abandon", "abandon", "abandon", "abandon", "abandon", "abandon", "abandon", "about"]}"#;
+        assert!(reject_secret_material(json_words_spaced).is_err());
+
+        let comma_list = "abandon,abandon,abandon,abandon,abandon,abandon,abandon,abandon,abandon,abandon,abandon,about";
+        assert!(reject_secret_material(comma_list).is_err());
+
+        let paren_list = "(abandon, abandon, abandon, abandon, abandon, abandon, abandon, abandon, abandon, abandon, abandon, about);";
+        assert!(reject_secret_material(paren_list).is_err());
+
+        let multiline_json = "[\n  \"abandon\",\n  \"abandon\",\n  \"abandon\",\n  \"abandon\",\n  \"abandon\",\n  \"abandon\",\n  \"abandon\",\n  \"abandon\",\n  \"abandon\",\n  \"abandon\",\n  \"abandon\",\n  \"about\"\n]";
+        assert!(reject_secret_material(multiline_json).is_err());
     }
 }
