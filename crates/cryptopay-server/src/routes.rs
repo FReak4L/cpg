@@ -161,7 +161,14 @@ pub fn build_router(state: Arc<AppState>) -> Router {
         .route("/v1/links", post(bridge_create_link))
         // Standalone Admin Console API (Argon2id + RFC 6238 TOTP 2FA + PASETO v4 HttpOnly Cookie)
         .route("/admin/login", post(admin_login))
+        .route("/admin/logout", post(routes_v54::admin_logout))
         .route("/admin/api/overview", get(admin_overview))
+        .route("/admin/api/invoices", get(routes_v54::admin_list_invoices))
+        .route("/admin/api/webhooks", get(routes_v54::admin_list_webhooks))
+        .route(
+            "/admin/api/webhooks/{id}/replay",
+            post(routes_v54::admin_replay_webhook),
+        )
         .route("/admin/api/links", post(admin_create_link))
         .route(
             "/admin/api/links/{id}/revoke",

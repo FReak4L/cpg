@@ -10,9 +10,34 @@ use time::{Duration, OffsetDateTime};
 use crate::error::ServerError;
 use crate::repo;
 
-/// Maximum webhook delivery retry attempts over 24h before transitioning to `dead_letter`.
-pub const MAX_WEBHOOK_ATTEMPTS: i32 = 8;
+/// Maximum webhook delivery retry attempts over ~24h before transitioning to `dead_letter`.
+pub const MAX_WEBHOOK_ATTEMPTS: i32 = 12;
 const WEBHOOK_HTTP_TIMEOUT: StdDuration = StdDuration::from_secs(10);
+
+/// Deterministic 24-hour exponential retry schedule in seconds (sum = `86_190s` ≈ `23h 56m`).
+pub const WEBHOOK_RETRY_DELAYS_SECS: &[i64] = &[
+    30, 60, 120, 240, 480, 960, 1_800, 3_600, 7_200, 14_400, 28_800, 28_800,
+];
+
+/// Extracts canonical `path` + optional `?query` for Ed25519 bridge request signing so webhook
+/// receivers behind query-routed endpoints verify signatures cleanly.
+pub fn webhook_signing_path_and_query(target_url: &str) -> String {
+    url::Url::parse(target_url).map_or_else(
+        |_| "/webhook".to_owned(),
+        |u| match u.query() {
+            Some(q) if !q.is_empty() => format!("{}?{q}", u.path()),
+            _ => u.path().to_owned(),
+        },
+    )
+}
+
+/// Returns retry delay in seconds for the given 1-based attempt number (`1..MAX_WEBHOOK_ATTEMPTS`).
+pub fn retry_delay_secs_for_attempt(next_attempt_num: i32) -> i64 {
+    let idx = usize::try_from(next_attempt_num.saturating_sub(1).max(0))
+        .unwrap_or(0)
+        .min(WEBHOOK_RETRY_DELAYS_SECS.len() - 1);
+    WEBHOOK_RETRY_DELAYS_SECS[idx]
+}
 
 /// Claims up to `batch_limit` due rows from `webhook_outbox` (`FOR UPDATE SKIP LOCKED`),
 /// verifies the target host is not in `threat_domains` (when `bloom` is supplied), signs each
@@ -79,8 +104,7 @@ pub async fn process_due_webhooks_guarded(
             continue;
         }
 
-        let parsed_path = url::Url::parse(&target_url)
-            .map_or_else(|_| "/webhook".to_owned(), |u| u.path().to_owned());
+        let parsed_path = webhook_signing_path_and_query(&target_url);
         let now_unix = OffsetDateTime::now_utc().unix_timestamp();
         let nonce_raw = generate_opaque_id("whk")?;
         let nonce_hex = hex::encode(nonce_raw.as_bytes());
@@ -169,11 +193,7 @@ async fn schedule_retry(
         .execute(pool)
         .await?;
     } else {
-        // Exponential backoff: 30s, 60s, 120s, 240s, 480s, 960s, 1920s
-        let shift = u32::try_from(next_attempt_num.saturating_sub(1).max(0))
-            .unwrap_or(0)
-            .min(6);
-        let delay_secs = 30_i64.saturating_mul(1_i64 << shift);
+        let delay_secs = retry_delay_secs_for_attempt(next_attempt_num);
         let next_at = OffsetDateTime::now_utc() + Duration::seconds(delay_secs);
         sqlx::query(
             "UPDATE webhook_outbox SET attempts = $2, next_attempt_at = $3, last_http_status = $4, last_error = $5 WHERE id = $1",
@@ -187,4 +207,28 @@ async fn schedule_retry(
         .await?;
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn webhook_retry_schedule_covers_24_hours_and_signs_query_strings() {
+        let total_secs: i64 = (1..=MAX_WEBHOOK_ATTEMPTS)
+            .map(retry_delay_secs_for_attempt)
+            .sum();
+        assert!(
+            total_secs >= 86_000,
+            "12-attempt webhook backoff must cover ~24h (got {total_secs}s)"
+        );
+        assert_eq!(
+            webhook_signing_path_and_query("https://shop.example/hooks/cpg?tenant=42&v=1"),
+            "/hooks/cpg?tenant=42&v=1"
+        );
+        assert_eq!(
+            webhook_signing_path_and_query("https://shop.example/hooks/cpg"),
+            "/hooks/cpg"
+        );
+    }
 }
