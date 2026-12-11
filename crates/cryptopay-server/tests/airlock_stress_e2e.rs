@@ -18,7 +18,7 @@ use cryptopay_risk::{RiskBand, RiskVerdict, ThreatBloom};
 use cryptopay_server::auto_sweep::{
     AutoSweepConfig, EnqueueSweepOutcome, PreSweepGateDecision, claim_next_runnable_sweep_job,
     enqueue_clean_sweep_job, enqueue_eligible_clean_invoices_once, release_manual_review_sweep_job,
-    run_secondary_kyt_presweep_gate,
+    run_secondary_kyt_presweep_gate, run_secondary_kyt_presweep_gate_with_config,
 };
 use cryptopay_server::guards::{
     GcraRateLimiter, NegativeTxidCache, SseConnectionTracker, TxidSingleflight,
@@ -1125,6 +1125,18 @@ async fn stress_06_manual_override_queue_recovery_delta_taint_and_amount_reconci
     assert_eq!(yel_inv_after.risk_score, Some(45));
     assert_eq!(yel_inv_after.airlock_status, "clean_ready_to_sweep");
 
+    // Mode A offline sweep manifest exporter MUST strictly exclude released Yellow manual-override
+    // invoices (`COALESCE(risk_score, 0) < 30`) so 1 Mode B override never breaks Mode A verification!
+    let mode_a_items = repo::list_clean_sweep_candidates(&pool)
+        .await
+        .expect("list_clean_sweep_candidates failed");
+    assert!(
+        !mode_a_items
+            .iter()
+            .any(|item| item.invoice_id == yel_inv_id),
+        "Mode B released Yellow invoice (risk_score=45) MUST NEVER appear in Mode A sweep manifest"
+    );
+
     // Claiming & presweep gate MUST honor the audited Yellow override and advance to `signing`!
     let claimed_yel = claim_next_runnable_sweep_job(&pool, Chain::Bsc)
         .await
@@ -1138,6 +1150,101 @@ async fn stress_06_manual_override_queue_recovery_delta_taint_and_amount_reconci
     assert_eq!(
         gate_yel,
         PreSweepGateDecision::ApprovedForSigning { job_id: yel_job_id }
+    );
+
+    // Deterministic FRESH Yellow verdict re-screen proof (>120% overpayment -> score 30 Yellow):
+    // 1) Without `manual_override_approved`, the fresh Yellow verdict MUST hold (`DeferredManualReview`).
+    // 2) After `release_manual_review_sweep_job`, the exact same fresh Yellow re-screen MUST advance to `signing`!
+    let (fy_inv_id, fy_addr, fy_exp, _) =
+        create_hd_invoice(&state, Chain::Bsc, Asset::Usdc, 5_000, "s06-fresh-yellow").await;
+    let fy_overpay_amt = (fy_exp * 130) / 100; // 130% > 120% -> deterministic score=30 Yellow in evaluate_deposit_risk
+    let fy_tx = make_transfer(
+        Chain::Bsc,
+        Asset::Usdc,
+        CLEAN_SENDER,
+        &fy_addr,
+        fy_overpay_amt,
+    );
+    repo::settle_transfer_with_risk_tx(
+        &pool,
+        &state.keys,
+        &fy_inv_id,
+        &fy_tx,
+        &green_verdict,
+        &[],
+        None,
+    )
+    .await
+    .expect("settle fresh-yellow fixture failed");
+    let EnqueueSweepOutcome::Queued {
+        job_id: fy_job_id, ..
+    } = enqueue_clean_sweep_job(
+        &pool,
+        &fy_inv_id,
+        COLD_VAULT_EVM,
+        0,
+        100_000,
+        65_000_000,
+        &cfg,
+    )
+    .await
+    .expect("enqueue fresh-yellow fixture failed")
+    else {
+        panic!("expected fresh-yellow job queued");
+    };
+    sqlx::query("UPDATE sweep_jobs SET soak_until = NOW() - INTERVAL '1 second' WHERE id = $1")
+        .bind(fy_job_id)
+        .execute(&pool)
+        .await
+        .unwrap();
+    let claimed_fy_unapproved = claim_next_runnable_sweep_job(&pool, Chain::Bsc)
+        .await
+        .unwrap()
+        .expect("unapproved fresh-yellow job must be claimable before re-screen");
+    assert_eq!(claimed_fy_unapproved.id, fy_job_id);
+    assert!(!claimed_fy_unapproved.manual_override_approved);
+    let gate_fy_unapproved = run_secondary_kyt_presweep_gate(&state, &claimed_fy_unapproved)
+        .await
+        .expect("fresh-yellow presweep gate without override failed");
+    assert!(
+        matches!(
+            &gate_fy_unapproved,
+            PreSweepGateDecision::DeferredManualReview { job_id, score, reasons }
+                if *job_id == fy_job_id
+                    && *score == 30
+                    && reasons.iter().any(|r| r == "overpayment_anomaly_gt_120pct")
+        ),
+        "fresh Yellow verdict WITHOUT manual_override_approved MUST defer, got: {gate_fy_unapproved:?}"
+    );
+    release_manual_review_sweep_job(
+        &pool,
+        fy_job_id,
+        "compliance_bob",
+        "verified 130% overpayment refund with customer",
+        &cfg,
+    )
+    .await
+    .expect("release_manual_review_sweep_job must succeed for fresh-yellow job");
+    let mode_a_after_fy = repo::list_clean_sweep_candidates(&pool).await.unwrap();
+    assert!(
+        !mode_a_after_fy
+            .iter()
+            .any(|item| item.invoice_id == fy_inv_id),
+        "released fresh-yellow invoice (risk_score=30) must stay excluded from Mode A manifest"
+    );
+    let claimed_fy_approved = claim_next_runnable_sweep_job(&pool, Chain::Bsc)
+        .await
+        .unwrap()
+        .expect("released fresh-yellow override job must be claimable");
+    assert_eq!(claimed_fy_approved.id, fy_job_id);
+    assert!(claimed_fy_approved.manual_override_approved);
+    let gate_fy_approved = run_secondary_kyt_presweep_gate(&state, &claimed_fy_approved)
+        .await
+        .expect("fresh-yellow presweep gate with override failed");
+    assert_eq!(
+        gate_fy_approved,
+        PreSweepGateDecision::ApprovedForSigning { job_id: fy_job_id },
+        "approved Yellow override MUST advance to signing even when fresh secondary KYT re-screen returns Yellow"
     );
 
     // Negative control: Even with `manual_override_approved = TRUE`, a newly-elevated late OFAC hit
@@ -1529,9 +1636,564 @@ async fn stress_06_manual_override_queue_recovery_delta_taint_and_amount_reconci
     );
 
     // Strictly scoped cleanup of this test's fixtures.
-    let cleanup_jobs = vec![yel_job_id, stale_job_id, live_job_id];
+    let cleanup_jobs = vec![yel_job_id, fy_job_id, stale_job_id, live_job_id];
     sqlx::query(
         "UPDATE sweep_jobs SET status = 'failed', last_error = 'stress_06_cleanup' WHERE id = ANY($1)",
+    )
+    .bind(&cleanup_jobs)
+    .execute(&pool)
+    .await
+    .unwrap();
+}
+
+#[tokio::test]
+async fn stress_07_prescreen_dos_green_queue_recovery_and_velocity_hardening() {
+    let _guard = suite_lock().lock().await;
+    let Some(pool) = connect_db_or_skip().await else {
+        return;
+    };
+    let state = build_stress_state(pool.clone()).await;
+    let cfg = AutoSweepConfig {
+        enabled: true,
+        daily_velocity_cap_usd_cents: 100_000_000,
+        ..AutoSweepConfig::default()
+    };
+    let green_verdict = RiskVerdict {
+        score: 0,
+        band: RiskBand::Green,
+        hard_veto: false,
+        reasons: vec![],
+    };
+    let red_hard_veto = RiskVerdict {
+        score: 100,
+        band: RiskBand::Red,
+        hard_veto: true,
+        reasons: vec!["sanctioned_ofac_or_oracle".to_owned()],
+    };
+
+    // --- Part A (CWE-345): Advisory `pre_screen` hard_veto MUST NOT DoS a cleanly funded invoice,
+    //     while a deposit-backed `post_deposit` hard_veto MUST STILL block sweeping! ---
+    let (pre_inv_id, pre_addr, pre_exp, _) = create_hd_invoice(
+        &state,
+        Chain::Polygon,
+        Asset::Usdc,
+        5_000,
+        "s07-prescreen-dos",
+    )
+    .await;
+    // Unauthenticated attacker calls public prescreen with an OFAC address -> writes `phase = 'pre_screen', hard_veto = TRUE`.
+    repo::record_prescreen_assessment(
+        &pool,
+        Some(&pre_inv_id),
+        Chain::Polygon,
+        SANCTIONED_SENDER,
+        &red_hard_veto,
+        &["local_threat:ofac".to_owned()],
+    )
+    .await
+    .expect("recording advisory prescreen hard_veto failed");
+    // Legitimate buyer funds the invoice cleanly.
+    let pre_tx = make_transfer(
+        Chain::Polygon,
+        Asset::Usdc,
+        CLEAN_SENDER,
+        &pre_addr,
+        pre_exp,
+    );
+    repo::settle_transfer_with_risk_tx(
+        &pool,
+        &state.keys,
+        &pre_inv_id,
+        &pre_tx,
+        &green_verdict,
+        &[],
+        None,
+    )
+    .await
+    .expect("clean settle after advisory prescreen failed");
+    let EnqueueSweepOutcome::Queued {
+        job_id: pre_job_id, ..
+    } = enqueue_clean_sweep_job(
+        &pool,
+        &pre_inv_id,
+        COLD_VAULT_EVM,
+        0,
+        100_000,
+        50_000_000,
+        &cfg,
+    )
+    .await
+    .expect("advisory prescreen hard_veto MUST NOT block enqueue of cleanly funded invoice")
+    else {
+        panic!("expected Queued despite advisory prescreen hard_veto");
+    };
+    sqlx::query("UPDATE sweep_jobs SET soak_until = NOW() - INTERVAL '1 second' WHERE id = $1")
+        .bind(pre_job_id)
+        .execute(&pool)
+        .await
+        .unwrap();
+    let claimed_pre = claim_next_runnable_sweep_job(&pool, Chain::Polygon)
+        .await
+        .expect("advisory prescreen hard_veto MUST NOT block claim")
+        .expect("expected pre_job_id claimed");
+    assert_eq!(claimed_pre.id, pre_job_id);
+    let gate_pre = run_secondary_kyt_presweep_gate_with_config(&state, &claimed_pre, &cfg)
+        .await
+        .expect("advisory prescreen hard_veto MUST NOT block presweep gate");
+    assert_eq!(
+        gate_pre,
+        PreSweepGateDecision::ApprovedForSigning { job_id: pre_job_id }
+    );
+    // Advisory prescreen row MUST remain intact in immutable audit table.
+    let prescreen_audit_rows: i64 = sqlx::query_scalar(
+        "SELECT COUNT(*) FROM risk_assessments \
+         WHERE invoice_id = $1 AND phase = 'pre_screen' AND hard_veto = TRUE",
+    )
+    .bind(&pre_inv_id)
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    assert_eq!(prescreen_audit_rows, 1);
+
+    // Contrast: a deposit-backed `post_deposit` hard_veto STILL blocks Mode B sweep!
+    let (dep_hv_inv, dep_hv_addr, dep_hv_exp, dep_hv_hd) = create_hd_invoice(
+        &state,
+        Chain::Polygon,
+        Asset::Usdc,
+        5_000,
+        "s07-dep-hardveto",
+    )
+    .await;
+    let dep_hv_tx = make_transfer(
+        Chain::Polygon,
+        Asset::Usdc,
+        CLEAN_SENDER,
+        &dep_hv_addr,
+        dep_hv_exp,
+    );
+    repo::settle_transfer_with_risk_tx(
+        &pool,
+        &state.keys,
+        &dep_hv_inv,
+        &dep_hv_tx,
+        &green_verdict,
+        &[],
+        None,
+    )
+    .await
+    .unwrap();
+    sqlx::query(
+        "INSERT INTO risk_assessments (invoice_id, phase, chain, sender_address, score, band, hard_veto, reasons_json, sources_json) \
+         VALUES ($1, 'post_deposit', 'polygon', $2, 100, 'red', TRUE, '[\"sanctioned_ofac_or_oracle\"]'::jsonb, '[\"test\"]'::jsonb)",
+    )
+    .bind(&dep_hv_inv)
+    .bind(SANCTIONED_SENDER)
+    .execute(&pool)
+    .await
+    .unwrap();
+    let dep_hv_err = sqlx::query(
+        "INSERT INTO sweep_jobs \
+            (invoice_id, chain, asset, source_address, destination_address, derivation_index, \
+             amount_atomic, gas_bps, status) \
+         VALUES ($1, 'polygon', 'USDC', $2, $3, $4, $5::numeric, 50, 'queued')",
+    )
+    .bind(&dep_hv_inv)
+    .bind(&dep_hv_addr)
+    .bind(COLD_VAULT_EVM)
+    .bind(dep_hv_hd)
+    .bind(dep_hv_exp.to_string())
+    .execute(&pool)
+    .await
+    .expect_err("deposit-backed post_deposit hard_veto MUST still be rejected by DB trigger");
+    assert!(dep_hv_err.to_string().contains("zero-taint violation"));
+
+    // --- Part B: Poisoned Green job (deposit-backed hard_veto arriving after enqueue) MUST retire
+    //     to `aborted_quarantine` inside `claim_next_runnable_sweep_job` and NEVER stall the queue! ---
+    let (poison_inv, poison_addr, poison_exp, _) = create_hd_invoice(
+        &state,
+        Chain::Polygon,
+        Asset::Usdc,
+        5_000,
+        "s07-poison-green",
+    )
+    .await;
+    let (healthy_inv, healthy_addr, healthy_exp, _) = create_hd_invoice(
+        &state,
+        Chain::Polygon,
+        Asset::Usdc,
+        5_000,
+        "s07-healthy-next",
+    )
+    .await;
+    for (id, addr, exp) in [
+        (&poison_inv, &poison_addr, poison_exp),
+        (&healthy_inv, &healthy_addr, healthy_exp),
+    ] {
+        let tx = make_transfer(Chain::Polygon, Asset::Usdc, CLEAN_SENDER, addr, exp);
+        repo::settle_transfer_with_risk_tx(&pool, &state.keys, id, &tx, &green_verdict, &[], None)
+            .await
+            .unwrap();
+    }
+    let EnqueueSweepOutcome::Queued {
+        job_id: poison_job_id,
+        ..
+    } = enqueue_clean_sweep_job(
+        &pool,
+        &poison_inv,
+        COLD_VAULT_EVM,
+        0,
+        100_000,
+        50_000_000,
+        &cfg,
+    )
+    .await
+    .unwrap()
+    else {
+        panic!("expected poison_job_id queued");
+    };
+    let EnqueueSweepOutcome::Queued {
+        job_id: healthy_job_id,
+        ..
+    } = enqueue_clean_sweep_job(
+        &pool,
+        &healthy_inv,
+        COLD_VAULT_EVM,
+        0,
+        100_000,
+        50_000_000,
+        &cfg,
+    )
+    .await
+    .unwrap()
+    else {
+        panic!("expected healthy_job_id queued");
+    };
+    sqlx::query(
+        "UPDATE sweep_jobs SET soak_until = NOW() - INTERVAL '1 second' WHERE id IN ($1, $2)",
+    )
+    .bind(poison_job_id)
+    .bind(healthy_job_id)
+    .execute(&pool)
+    .await
+    .unwrap();
+    // Inject a deposit-backed hard_veto onto the queued Green job (manual_override_approved = FALSE).
+    sqlx::query(
+        "INSERT INTO risk_assessments (invoice_id, phase, chain, sender_address, score, band, hard_veto, reasons_json, sources_json) \
+         VALUES ($1, 'post_deposit', 'polygon', $2, 100, 'red', TRUE, '[\"late_deposit_veto\"]'::jsonb, '[\"test\"]'::jsonb)",
+    )
+    .bind(&poison_inv)
+    .bind(SANCTIONED_SENDER)
+    .execute(&pool)
+    .await
+    .unwrap();
+    // Single claim call MUST retire `poison_job_id` to `aborted_quarantine` and claim `healthy_job_id`!
+    let claimed_healthy = claim_next_runnable_sweep_job(&pool, Chain::Polygon)
+        .await
+        .expect("poisoned Green job MUST NOT error or stall claim_next_runnable_sweep_job")
+        .expect("claim MUST continue and return healthy_job_id");
+    assert_eq!(claimed_healthy.id, healthy_job_id);
+    let (poison_st, poison_err): (String, Option<String>) =
+        sqlx::query_as("SELECT status, last_error FROM sweep_jobs WHERE id = $1")
+            .bind(poison_job_id)
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+    assert_eq!(poison_st, "aborted_quarantine");
+    assert_eq!(poison_err.as_deref(), Some("hard_veto_before_claim"));
+
+    // --- Part C: Late Green deposit velocity cap check during `prescreening -> signing` ---
+    // Retire earlier Polygon fixture jobs so rolling 24h velocity starts at 0 on Chain::Polygon.
+    sqlx::query(
+        "UPDATE sweep_jobs SET status = 'failed', last_error = 's07_velocity_reset' WHERE id IN ($1, $2)",
+    )
+    .bind(pre_job_id)
+    .bind(healthy_job_id)
+    .execute(&pool)
+    .await
+    .unwrap();
+
+    let tight_cap_cfg = AutoSweepConfig {
+        enabled: true,
+        daily_velocity_cap_usd_cents: 10_000, // $100.00 rolling 24h cap
+        ..AutoSweepConfig::default()
+    };
+    let (vel_inv, vel_addr, vel_exp, _) = create_hd_invoice(
+        &state,
+        Chain::Polygon,
+        Asset::Usdc,
+        6_000,
+        "s07-late-vel-cap",
+    )
+    .await;
+    let vel_tx1 = make_transfer(
+        Chain::Polygon,
+        Asset::Usdc,
+        CLEAN_SENDER,
+        &vel_addr,
+        vel_exp,
+    );
+    repo::settle_transfer_with_risk_tx(
+        &pool,
+        &state.keys,
+        &vel_inv,
+        &vel_tx1,
+        &green_verdict,
+        &[],
+        None,
+    )
+    .await
+    .unwrap();
+    let EnqueueSweepOutcome::Queued {
+        job_id: vel_job_id, ..
+    } = enqueue_clean_sweep_job(
+        &pool,
+        &vel_inv,
+        COLD_VAULT_EVM,
+        0,
+        100_000,
+        60_000_000,
+        &tight_cap_cfg,
+    )
+    .await
+    .unwrap()
+    else {
+        panic!("expected $60 job to fit within $100 cap");
+    };
+    // Late Green deposit adds another $60 (carried total = $120 > $100 cap)!
+    let vel_tx2 = make_transfer(
+        Chain::Polygon,
+        Asset::Usdc,
+        CLEAN_SENDER,
+        &vel_addr,
+        vel_exp,
+    );
+    repo::settle_transfer_with_risk_tx(
+        &pool,
+        &state.keys,
+        &vel_inv,
+        &vel_tx2,
+        &green_verdict,
+        &[],
+        None,
+    )
+    .await
+    .unwrap();
+    sqlx::query("UPDATE sweep_jobs SET soak_until = NOW() - INTERVAL '1 second' WHERE id = $1")
+        .bind(vel_job_id)
+        .execute(&pool)
+        .await
+        .unwrap();
+    let claimed_vel = claim_next_runnable_sweep_job(&pool, Chain::Polygon)
+        .await
+        .unwrap()
+        .expect("should claim vel_job_id");
+    assert_eq!(claimed_vel.id, vel_job_id);
+    let gate_vel_deferred =
+        run_secondary_kyt_presweep_gate_with_config(&state, &claimed_vel, &tight_cap_cfg)
+            .await
+            .expect("late-Green velocity deferral must not error");
+    assert_eq!(
+        gate_vel_deferred,
+        PreSweepGateDecision::DeferredVelocityCap {
+            job_id: vel_job_id,
+            rolling_24h_usd_cents: 0,
+            cap_usd_cents: 10_000,
+        },
+        "late Green deposit pushing carried sweep to $120 MUST defer under $100 cap"
+    );
+    let (def_st, def_err, def_amt, retry_in_future): (String, Option<String>, String, bool) =
+        sqlx::query_as(
+            "SELECT status, last_error, amount_atomic::text, (next_retry_at > NOW()) \
+             FROM sweep_jobs WHERE id = $1",
+        )
+        .bind(vel_job_id)
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+    assert_eq!(def_st, "queued");
+    assert_eq!(def_err.as_deref(), Some("deferred_velocity_cap_late_green"));
+    assert_eq!(def_amt, vel_exp.to_string());
+    assert!(retry_in_future);
+
+    // Once cap accommodates $120 and backoff elapses, job approves and updates `amount_atomic` to full $120!
+    let wider_cap_cfg = AutoSweepConfig {
+        enabled: true,
+        daily_velocity_cap_usd_cents: 15_000, // $150.00
+        ..AutoSweepConfig::default()
+    };
+    sqlx::query("UPDATE sweep_jobs SET next_retry_at = NOW() - INTERVAL '1 second' WHERE id = $1")
+        .bind(vel_job_id)
+        .execute(&pool)
+        .await
+        .unwrap();
+    let reclaimed_vel = claim_next_runnable_sweep_job(&pool, Chain::Polygon)
+        .await
+        .unwrap()
+        .expect("should reclaim deferred vel_job_id");
+    assert_eq!(reclaimed_vel.id, vel_job_id);
+    let gate_vel_ok =
+        run_secondary_kyt_presweep_gate_with_config(&state, &reclaimed_vel, &wider_cap_cfg)
+            .await
+            .expect("late-Green approval under wider cap failed");
+    assert_eq!(
+        gate_vel_ok,
+        PreSweepGateDecision::ApprovedForSigning { job_id: vel_job_id }
+    );
+    let (ok_amt, ok_err): (String, Option<String>) =
+        sqlx::query_as("SELECT amount_atomic::text, last_error FROM sweep_jobs WHERE id = $1")
+            .bind(vel_job_id)
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+    assert_eq!(ok_amt, (vel_exp * 2).to_string());
+    assert!(ok_err.is_none());
+
+    // --- Part D: `reserved_at` guarantees >24h-old failed Yellow job released today counts against
+    //     today's rolling 24h velocity cap! ---
+    sqlx::query(
+        "UPDATE sweep_jobs SET status = 'failed', last_error = 's07_velocity_reset_2' WHERE id = $1",
+    )
+    .bind(vel_job_id)
+    .execute(&pool)
+    .await
+    .unwrap();
+
+    let (old_yel_inv, old_yel_addr, old_yel_exp, _) = create_hd_invoice(
+        &state,
+        Chain::Polygon,
+        Asset::Usdc,
+        8_000,
+        "s07-old-yel-rel",
+    )
+    .await;
+    let old_yel_tx = make_transfer(
+        Chain::Polygon,
+        Asset::Usdc,
+        CLEAN_SENDER,
+        &old_yel_addr,
+        old_yel_exp,
+    );
+    repo::settle_transfer_with_risk_tx(
+        &pool,
+        &state.keys,
+        &old_yel_inv,
+        &old_yel_tx,
+        &green_verdict,
+        &[],
+        None,
+    )
+    .await
+    .unwrap();
+    let EnqueueSweepOutcome::Queued {
+        job_id: old_yel_job,
+        ..
+    } = enqueue_clean_sweep_job(
+        &pool,
+        &old_yel_inv,
+        COLD_VAULT_EVM,
+        0,
+        100_000,
+        80_000_000,
+        &tight_cap_cfg,
+    )
+    .await
+    .unwrap()
+    else {
+        panic!("expected $80 job queued");
+    };
+    // Backdate created_at to 48 hours ago, clear reserved_at, and place in yellow_manual_review_hold!
+    sqlx::query(
+        "UPDATE invoices SET risk_score = 45, airlock_status = 'pending_screening' WHERE id = $1",
+    )
+    .bind(&old_yel_inv)
+    .execute(&pool)
+    .await
+    .unwrap();
+    sqlx::query(
+        "UPDATE sweep_jobs \
+         SET status = 'failed', \
+             last_error = 'yellow_manual_review_hold:score=45', \
+             created_at = NOW() - INTERVAL '48 hours', \
+             reserved_at = NULL \
+         WHERE id = $1",
+    )
+    .bind(old_yel_job)
+    .execute(&pool)
+    .await
+    .unwrap();
+    release_manual_review_sweep_job(
+        &pool,
+        old_yel_job,
+        "compliance_carol",
+        "released 48h-old yellow job today",
+        &tight_cap_cfg,
+    )
+    .await
+    .expect("releasing 48h-old $80 yellow job under $100 cap must succeed");
+
+    // Next $30 enqueue on Polygon MUST be deferred because the $80 released job has `reserved_at = NOW()`!
+    let (next_inv, next_addr, next_exp, _) = create_hd_invoice(
+        &state,
+        Chain::Polygon,
+        Asset::Usdc,
+        3_000,
+        "s07-after-rel-cap",
+    )
+    .await;
+    let next_tx = make_transfer(
+        Chain::Polygon,
+        Asset::Usdc,
+        CLEAN_SENDER,
+        &next_addr,
+        next_exp,
+    );
+    repo::settle_transfer_with_risk_tx(
+        &pool,
+        &state.keys,
+        &next_inv,
+        &next_tx,
+        &green_verdict,
+        &[],
+        None,
+    )
+    .await
+    .unwrap();
+    let old_yel_quoted_cents: i64 =
+        sqlx::query_scalar("SELECT quoted_usd_cents FROM invoices WHERE id = $1")
+            .bind(&old_yel_inv)
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+    let next_outcome = enqueue_clean_sweep_job(
+        &pool,
+        &next_inv,
+        COLD_VAULT_EVM,
+        0,
+        50_000,
+        30_000_000,
+        &tight_cap_cfg,
+    )
+    .await
+    .expect("enqueue check after release must not error");
+    assert_eq!(
+        next_outcome,
+        EnqueueSweepOutcome::DeferredVelocityCap {
+            rolling_24h_usd_cents: old_yel_quoted_cents,
+            cap_usd_cents: 10_000,
+        },
+        "48h-old Yellow job released today MUST count against today's rolling 24h velocity cap via reserved_at"
+    );
+
+    // Strictly scoped cleanup of this test's fixtures.
+    let cleanup_jobs = vec![
+        pre_job_id,
+        poison_job_id,
+        healthy_job_id,
+        vel_job_id,
+        old_yel_job,
+    ];
+    sqlx::query(
+        "UPDATE sweep_jobs SET status = 'failed', last_error = 'stress_07_cleanup' WHERE id = ANY($1)",
     )
     .bind(&cleanup_jobs)
     .execute(&pool)
