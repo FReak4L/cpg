@@ -118,6 +118,7 @@ pub async fn run_threat_feed_sync_once(state: &AppState) -> Result<usize, Server
 
 type AddressWatchGroup = Vec<(Chain, Asset, InvoiceRow)>;
 
+#[allow(clippy::too_many_lines)]
 pub async fn run_demand_poller_once(state: &AppState) -> Result<usize, ServerError> {
     let tick_started_at = OffsetDateTime::now_utc();
     let mut active = repo::list_active_watch_invoices(&state.pool).await?;
@@ -512,11 +513,12 @@ async fn discover_address_candidates(
             last_ton_lt: max_native_lt,
             last_tron_ts_ms: cursor.map_or(0, |c| c.last_tron_ts_ms),
         });
-        let next_jetton = (jetton_ok && max_jetton_lt > prev_jetton_lt).then(|| ChainScanCursor {
-            last_block: 0,
-            last_ton_lt: max_jetton_lt,
-            last_tron_ts_ms: 0,
-        });
+        let next_jetton =
+            (jetton_ok && max_jetton_lt > prev_jetton_lt).then_some(ChainScanCursor {
+                last_block: 0,
+                last_ton_lt: max_jetton_lt,
+                last_tron_ts_ms: 0,
+            });
         return (cands, next_native, next_jetton);
     }
 

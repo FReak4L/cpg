@@ -132,6 +132,19 @@ async fn fetch_tron_solidity_block_hash(
     Ok(Some(normalize_block_hash(block_id)?))
 }
 
+/// Normalizes a 32-byte block hash (with or without `0x`) to 64-char lowercase hex.
+pub fn normalize_block_hash(raw: &str) -> Result<String, ChainError> {
+    let trimmed = raw.trim();
+    let body = trimmed
+        .strip_prefix("0x")
+        .or_else(|| trimmed.strip_prefix("0X"))
+        .unwrap_or(trimmed);
+    if body.len() != 64 || !body.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return Err(ChainError::InvalidTxHash("block hash must be 64 hex chars"));
+    }
+    Ok(body.to_ascii_lowercase())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -173,17 +186,4 @@ mod tests {
             "HTTP 200 TRON error must NOT be treated as a confirmed reorg (Ok(false)), got {res:?}"
         );
     }
-}
-
-/// Normalizes a 32-byte block hash (with or without `0x`) to 64-char lowercase hex.
-pub fn normalize_block_hash(raw: &str) -> Result<String, ChainError> {
-    let trimmed = raw.trim();
-    let body = trimmed
-        .strip_prefix("0x")
-        .or_else(|| trimmed.strip_prefix("0X"))
-        .unwrap_or(trimmed);
-    if body.len() != 64 || !body.bytes().all(|b| b.is_ascii_hexdigit()) {
-        return Err(ChainError::InvalidTxHash("block hash must be 64 hex chars"));
-    }
-    Ok(body.to_ascii_lowercase())
 }

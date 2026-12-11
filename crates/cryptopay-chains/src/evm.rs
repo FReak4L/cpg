@@ -732,25 +732,22 @@ mod tests {
                 },
             ],
         };
-        let head = EvmHeadContext {
-            chain_id: 8453,
+        let head = EvmBlockHead {
             latest_block: 0x120,
             safe_block: Some(0x110),
             finalized_block: Some(0x105),
             tx_block_timestamp_unix: 1_770_000_100,
         };
-        let verified = verify_evm_receipt_and_tx(
-            Chain::Base,
-            Asset::Usdc,
-            &receipt,
-            None,
-            &head,
+        let target = EvmInvoiceTarget {
+            chain: Chain::Base,
+            asset: Asset::Usdc,
             recipient,
-            1_000,
-            1_770_000_000,
-        )
-        .expect("ERC-721 log on unrelated contract must not abort valid USDC settlement");
+            invoice_created_unix: 1_770_000_000,
+            invoice_usd_cents: 1_000,
+        };
+        let verified = verify_evm_receipt(target, &receipt, None, head)
+            .expect("ERC-721 log on unrelated contract must not abort valid USDC settlement");
         assert_eq!(verified.len(), 1);
-        assert_eq!(verified[0].amount_atomic, AtomicAmount(10_000_000));
+        assert_eq!(verified[0].amount, AtomicAmount(10_000_000));
     }
 }

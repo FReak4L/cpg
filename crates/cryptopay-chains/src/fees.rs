@@ -434,7 +434,7 @@ pub fn estimate_rail_fee(
 
 /// Variant of `estimate_rail_fee` that accounts for higher TRON TRC-20 energy (`130,000`)
 /// when transferring to a fresh unactivated HD recipient address vs `65,000` for an activated pool.
-#[allow(clippy::too_many_arguments)]
+#[allow(clippy::too_many_arguments, clippy::too_many_lines)]
 pub fn estimate_rail_fee_for_recipient(
     spec: &RailSpec,
     fee_snap: &FeeSnapshot,
