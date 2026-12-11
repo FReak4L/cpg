@@ -10,7 +10,7 @@ Zero-I/O domain primitives for `cryptopay-gateway`. No network sockets, no DB dr
 | :--- | :--- | :--- |
 | `address` | `CanonicalAddress`, `EvmAddress`, `TronAddress`, `TonAddress` | Canonical byte parsing with strict checksum enforcement and cross-chain paste rejection |
 | `asset` | `Chain`, `Asset`, `PaymentRail`, `RailSpec`, `FinalityPolicy`, `TokenContract`, `ALLOWED_RAILS`, `is_official_token_contract` | 7 chains, 15 allowlisted rails, hardcoded mainnet token contracts, tiered finality |
-| `money` | `UsdCents`, `AtomicAmount`, `PaymentMatch`, `AtomicPaymentMatch`, `allocate_unique_slot`, `allocate_unique_micro_slot_with_bands`, `usd_cents_to_atomic`, `quantize_atomic_ceil` | Checked `u128` atomic math, ceiling rounding, collision-free `$0.05` / micro slots (`999` per address) |
+| `money` | `UsdCents`, `AtomicAmount`, `PaymentMatch`, `AtomicPaymentMatch`, `allocate_unique_slot`, `allocate_unique_micro_slot_with_bands`, `usd_cents_to_atomic`, `quantize_atomic_ceil` | Checked `u128` atomic math, ceiling rounding, collision-free `$0.05` cent slots (up to `20` attempts) and micro-slots (up to `999` per address) |
 | `fsm` | `InvoiceState`, `AirlockStatus`, `AccsellGatewayOutcome`, `MAX_RAIL_SWITCHES`, `MAX_INVOICE_RENEWS`, `rials_to_usd_cents_ceil` | 11-state monotonic invoice FSM, Airlock sweep gate, frozen v1 Accsell outcome mapping |
 | `error` | `TypesError`, `ProblemCode` | Typed errors + 24 stable `ProblemCode` variants with safe Persian `message_fa()` copy |
 
@@ -24,7 +24,7 @@ Zero-I/O domain primitives for `cryptopay-gateway`. No network sockets, no DB dr
 - **Strict parsers:**
   - `EvmAddress::parse`: requires `0x` + 40 hex chars; enforces EIP-55 checksum on any mixed-case input; flags burn addresses (`0x000...0000`, `0x000...dEaD`).
   - `TronAddress::parse`: accepts `T...` Base58Check (34 chars, `0x41` mainnet tag) or `41<40-hex>`, and rejects bare `0x` EVM strings so nobody pastes an ETH address into TRON config.
-  - `TonAddress::parse`: normalizes mainnet `EQ...` (bounceable), `UQ...` (non-bounceable), and raw `0:`/`-1:` `<64-hex>` with CRC16-CCITT checks, while blocking testnet tags (`0x91`/`0xD1`).
+  - `TonAddress::parse`: normalizes mainnet `EQ...` (bounceable) and `UQ...` (non-bounceable) addresses with CRC16-CCITT checksums, plus raw `0:`/`-1:` `<64-hex>` addresses (no CRC), while blocking testnet tags (`0x91`/`0xD1`).
 - **Checked integer math:** `UsdCents` bounds invoices to `$1.00..=$1,000,000.00` (`100..=100_000_000`). All conversions (`usd_cents_to_atomic`, `quantize_atomic_ceil`, `rials_to_usd_cents_ceil`) round UP via checked `u128` math so rounding dust never eats merchant margin.
 
 ## 11-state `InvoiceState` FSM

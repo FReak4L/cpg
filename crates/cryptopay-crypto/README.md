@@ -2,7 +2,7 @@
 
 # `cryptopay-crypto`
 
-Zero-overhead, 3-domain split cryptography for `cryptopay-gateway`. Strictly `#![forbid(unsafe_code)]`, zero hardcoded secrets in source, `Zeroizing` buffers on secret material, and watch-only HD derivation that actively blocks anyone from pasting a private key onto the server.
+Zero-overhead, 3-domain split cryptography for `cryptopay-gateway`. Strictly `#![forbid(unsafe_code)]`, zero hardcoded secrets in source, `Zeroizing` buffers on secret material, and watch-only HD derivation paired with `reject_secret_material` (which blocks labeled `xprv`/WIF/PEM/mnemonic patterns; bare 64-hex scalars cannot be distinguished from raw 32-byte public keys such as `metadata_x25519_pubkey_hex`, so operators must still verify key material before placing manifests on the server).
 
 ## Module map
 

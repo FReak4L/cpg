@@ -73,7 +73,7 @@ Notable admin endpoint behavior:
 
 ## Bootstrap Admin (`seed-admin`) & Run
 
-Create or rotate an Admin Console account before opening `/admin`. Password (`12..=128` chars) is read from `CRYPTOPAY_ADMIN_PASSWORD` or stdin, never CLI args:
+Create or rotate an Admin Console account before opening `/admin`. Password length (`12..=128` UTF-8 bytes, so multi-byte characters count by byte length) is read from `CRYPTOPAY_ADMIN_PASSWORD` or stdin, never CLI args:
 
 ```bash
 DATABASE_URL="postgres://postgres:postgres@127.0.0.1:5432/cryptopay" \

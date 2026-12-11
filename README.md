@@ -6,11 +6,11 @@
 [![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
 
 Self-hosted, non-custodial, zero-CEX multi-chain crypto payment gateway in Rust (`edition = "2024"`, `#![forbid(unsafe_code)]`, `#![deny(clippy::float_arithmetic)]`).
-Built for a low-RAM VPS beside any merchant backend over a signed HTTP/JSON bridge, with **zero private spending keys ever touching the online server**.
+Built for a low-RAM VPS beside any merchant backend over a signed HTTP/JSON bridge, with **zero private spending keys ever loaded into `cryptopay-server`** (and zero spending keys on the host in default Mode A).
 
 ## Why `cpg`
 
-- **Zero spending keys on the online box:** `cryptopay-server` only loads an offline-signed watch-only `wallets.toml` + `wallets.toml.sig` verified against your offline Merchant Root Ed25519 pubkey. CI enforces that neither `cryptopay-offline-keygen` nor `cryptopay-signer` ships inside the runtime container.
+- **Zero spending keys in `cryptopay-server`:** The server process only loads an offline-signed watch-only `wallets.toml` + `wallets.toml.sig` verified against your offline Merchant Root Ed25519 pubkey. CI enforces that neither `cryptopay-offline-keygen` nor `cryptopay-signer` ships inside the runtime container. (In Mode A default, zero spending keys exist on the host; in opt-in Mode B, only the separate isolated `cryptopay-signer` daemon holds Airlock/gas-tank keys on loopback or a dedicated signer host.)
 - **Airlock isolation by design:** Untrusted customer deposits land on `[airlock]` child addresses (`hd_per_invoice` via watch-only `xpub` for EVM/TRON or pure-Rust TON Wallet v4R2 subwallets, or dedicated `[airlock]` pools). Heads-up: if `[active]` has addresses for a chain without `[airlock]` configured, `deposit_pool_for_chain` (`crates/cryptopay-server/src/config.rs`) falls back to `[active]` (`static_pool`), so always configure `[airlock]` per chain to guarantee isolation.
 - **7 mainnets, 15 allowlisted rails, 2-of-N RPC quorum:** Supports TRON, TON, BSC, Arbitrum, Base, Polygon, and Ethereum. Every deposit requires bit-for-bit agreement across `>= 2` independent RPC providers with fail-closed circuit breakers, tiered finality, and hash-agreement reorg monitoring across EVM + TRON (TON is excluded because TON masterchain finality is BFT-final, so `verify_block_still_canonical` returns `Ok(true)` immediately).
 - **Zero-CEX pricing and live fee sync:** Chainlink on-chain feeds + TON Dual-DEX (`STON.fi` + `DeDust`) TWAP with depeg eviction and live per-rail RPC fee ranking (`$0/month` API-key cost).

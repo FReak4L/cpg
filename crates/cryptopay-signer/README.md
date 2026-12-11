@@ -8,12 +8,17 @@ Isolated, loopback-only Mode B Airlock auto-sweep signer. Built strictly as a se
 
 ```mermaid
 flowchart LR
-    GW["cryptopay-server (Watch-Only, 0 Hot Keys)"] -->|"Loopback Only (127.0.0.1 / ::1, 16 KiB cap)"| SIG["cryptopay-signer"]
+    GW["cryptopay-server (Watch-Only, 0 Hot Keys)"] -->|"Queues sweep_jobs (signing)"| PG[("PostgreSQL 16")]
+    PG -->|"Polls signing jobs"| DISP["External Dispatcher (operator-supplied; not wired in server yet)"]
+    DISP -->|"Loopback Only (127.0.0.1 / ::1, 16 KiB cap)"| SIG["cryptopay-signer"]
     ROOT["Offline wallets.toml + wallets.toml.sig"] -->|"Verify vs CRYPTOPAY_ROOT_PUBKEY_HEX"| SIG
     LEDGER["Persistent 24h Gas Ledger (tmp + sync_all + rename)"] <-->|"CWE-799 / CWE-863"| SIG
     SIG -->|"ColdVaultSweep (Airlock Key Only)"| COLD["Pinned [active] Cold Vault"]
     SIG -->|"GasTopUp (Gas Tank Key Only, Capped)"| AIR["Verified [airlock] Child"]
 ```
+
+> [!NOTE]
+> `cryptopay-server` transitions eligible `sweep_jobs` to `signing` in PostgreSQL, while the HTTP client calling `cryptopay-signer` (`External Dispatcher`) is supplied separately by the operator and is not wired into `cryptopay-server` yet.
 
 ## Hard Security Invariants
 

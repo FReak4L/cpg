@@ -20,7 +20,7 @@ Zero-CEX decentralized price oracles, pre/post-DNS SSRF protection, 2-of-N indep
 
 ## 2-of-N independent RPC quorum
 
-`ChainRpcPool::new` requires `>= 2` distinct hostnames so a config slip can never collapse quorum onto one operator. `run_quorum_2_of_n` fans out via `JoinSet`, early-exits the moment 2 providers return bit-for-bit `Eq` values, and cancels slow tail RPCs.
+`ChainRpcPool::new` requires `>= 2` distinct hostnames in the pool overall, while `run_quorum_2_of_n` fans out via `JoinSet` and counts matching responses by **provider name** (not hostname), early-exiting the moment 2 providers return bit-for-bit `Eq` values. Operators must ensure every configured provider entry points to an independent host/operator (never register two differently named entries pointing at the same host alongside a third host).
 
 ```mermaid
 flowchart LR
