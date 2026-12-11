@@ -20,6 +20,8 @@
 //!    integer RBF replacement intents (only marking prior broadcasts `replaced_rbf` upon confirmed
 //!    replacement broadcast), and atomic reorg cancellation.
 
+use std::sync::atomic::{AtomicI64, Ordering};
+
 use cryptopay_chains::{MAX_FEE_SAMPLE_AGE_SECS, estimate_rail_fee, verify_block_still_canonical};
 use cryptopay_types::{Asset, Chain, PaymentRail};
 use serde::{Deserialize, Serialize};
@@ -394,20 +396,49 @@ pub async fn enqueue_clean_sweep_job(
 /// Reclaims both:
 /// - `queued` jobs whose `soak_until <= NOW()` and `next_retry_at <= NOW()`
 /// - abandoned `prescreening` jobs whose prior worker crashed and whose lease (`next_retry_at <= NOW()`) expired
+static CLAIM_SCAN_CURSORS: [AtomicI64; 7] = [
+    AtomicI64::new(0),
+    AtomicI64::new(0),
+    AtomicI64::new(0),
+    AtomicI64::new(0),
+    AtomicI64::new(0),
+    AtomicI64::new(0),
+    AtomicI64::new(0),
+];
+
+fn chain_cursor_slot(chain: Chain) -> usize {
+    match chain {
+        Chain::Tron => 0,
+        Chain::Ton => 1,
+        Chain::Bsc => 2,
+        Chain::Arbitrum => 3,
+        Chain::Base => 4,
+        Chain::Polygon => 5,
+        Chain::Ethereum => 6,
+    }
+}
+
 #[allow(clippy::too_many_lines)]
 pub async fn claim_next_runnable_sweep_job(
     pool: &PgPool,
     chain: Chain,
 ) -> Result<Option<SweepJobRow>, ServerError> {
-    const MAX_RETIRE_BATCHES: usize = 16;
+    const MAX_SCAN_PAGES: usize = 16;
+    const PAGE_SIZE: usize = 64;
 
-    for _batch in 0..MAX_RETIRE_BATCHES {
+    let slot = chain_cursor_slot(chain);
+    let initial_cursor = CLAIM_SCAN_CURSORS[slot].load(Ordering::Relaxed).max(0);
+    let mut after_id = initial_cursor;
+    let mut wrapped = false;
+
+    for _batch in 0..MAX_SCAN_PAGES {
         // Snapshot candidate (job_id, invoice_id) pairs without taking row locks yet so we can
         // strictly acquire `invoices` BEFORE `sweep_jobs` in the claiming transaction.
         let candidates: Vec<(i64, String)> = sqlx::query_as(
             "SELECT id, invoice_id \
              FROM sweep_jobs \
              WHERE chain = $1 \
+               AND id > $2 \
                AND ( \
                    (status = 'queued' AND soak_until <= NOW() AND next_retry_at <= NOW()) \
                    OR (status = 'prescreening' AND next_retry_at <= NOW()) \
@@ -416,17 +447,31 @@ pub async fn claim_next_runnable_sweep_job(
              LIMIT 64",
         )
         .bind(chain.as_str())
+        .bind(after_id)
         .fetch_all(pool)
         .await?;
 
         if candidates.is_empty() {
+            CLAIM_SCAN_CURSORS[slot].store(0, Ordering::Relaxed);
+            if after_id > 0 && !wrapped {
+                after_id = 0;
+                wrapped = true;
+                continue;
+            }
             return Ok(None);
         }
 
-        let mut retired_any = false;
+        let page_full = candidates.len() >= PAGE_SIZE;
+        let last_scanned_id = candidates.last().map_or(after_id, |(id, _)| *id);
 
         for (cand_job_id, cand_invoice_id) in candidates {
             let mut tx = pool.begin().await?;
+            // Keep invoice-group lock acquisition non-blocking all the way through the
+            // `forbid_quarantined_sweep_job()` trigger so newly committed pool peers can never
+            // stall or deadlock a claim transaction.
+            sqlx::query("SET LOCAL cryptopay.sweep_claim_nowait = 'on'")
+                .execute(&mut *tx)
+                .await?;
             // 1. Try to lock invoice + family + shared canonical (chain, deposit_address) peers
             //    FIRST in deterministic ascending `id` order (`FOR SHARE NOWAIT`) BEFORE locking
             //    `sweep_jobs`. If any row in the group is held by an active settlement/quarantine,
@@ -437,14 +482,22 @@ pub async fn claim_next_runnable_sweep_job(
                 tx.rollback().await?;
                 continue;
             }
-            let locked_inv = sqlx::query(
+            let locked_inv = match sqlx::query(
                 "SELECT status, airlock_mode, airlock_status, risk_score, \
                         parent_invoice_id, chain, deposit_address \
-                 FROM invoices WHERE id = $1 FOR SHARE",
+                 FROM invoices WHERE id = $1 FOR SHARE NOWAIT",
             )
             .bind(&cand_invoice_id)
             .fetch_optional(&mut *tx)
-            .await?;
+            .await
+            {
+                Ok(row) => row,
+                Err(sqlx::Error::Database(db_err)) if db_err.code().as_deref() == Some("55P03") => {
+                    tx.rollback().await?;
+                    continue;
+                }
+                Err(err) => return Err(err.into()),
+            };
             let Some(inv_row) = locked_inv else {
                 tx.rollback().await?;
                 continue;
@@ -502,7 +555,6 @@ pub async fn claim_next_runnable_sweep_job(
                 .execute(&mut *tx)
                 .await?;
                 tx.commit().await?;
-                retired_any = true;
                 continue;
             }
             if inv_status == "reorged_hold" {
@@ -517,7 +569,6 @@ pub async fn claim_next_runnable_sweep_job(
                 .execute(&mut *tx)
                 .await?;
                 tx.commit().await?;
-                retired_any = true;
                 continue;
             }
             if inv_airlock == "swept_to_cold" {
@@ -532,7 +583,6 @@ pub async fn claim_next_runnable_sweep_job(
                 .execute(&mut *tx)
                 .await?;
                 tx.commit().await?;
-                retired_any = true;
                 continue;
             }
             if inv_airlock_mode == "static_pool"
@@ -552,7 +602,6 @@ pub async fn claim_next_runnable_sweep_job(
                 .execute(&mut *tx)
                 .await?;
                 tx.commit().await?;
-                retired_any = true;
                 continue;
             }
             if let Some(high_score) = inv_risk_score.filter(|&s| s >= 60) {
@@ -570,7 +619,6 @@ pub async fn claim_next_runnable_sweep_job(
                 .execute(&mut *tx)
                 .await?;
                 tx.commit().await?;
-                retired_any = true;
                 continue;
             }
 
@@ -597,7 +645,6 @@ pub async fn claim_next_runnable_sweep_job(
                     .execute(&mut *tx)
                     .await?;
                     tx.commit().await?;
-                    retired_any = true;
                     continue;
                 }
                 if inv_airlock != "clean_ready_to_sweep" {
@@ -613,7 +660,6 @@ pub async fn claim_next_runnable_sweep_job(
                     .execute(&mut *tx)
                     .await?;
                     tx.commit().await?;
-                    retired_any = true;
                     continue;
                 }
             }
@@ -633,7 +679,6 @@ pub async fn claim_next_runnable_sweep_job(
                 .execute(&mut *tx)
                 .await?;
                 tx.commit().await?;
-                retired_any = true;
                 continue;
             }
             let (has_tainted_quarantine, has_tainted_reorg) =
@@ -657,7 +702,6 @@ pub async fn claim_next_runnable_sweep_job(
                 .execute(&mut *tx)
                 .await?;
                 tx.commit().await?;
-                retired_any = true;
                 continue;
             }
             if has_tainted_reorg {
@@ -672,7 +716,6 @@ pub async fn claim_next_runnable_sweep_job(
                 .execute(&mut *tx)
                 .await?;
                 tx.commit().await?;
-                retired_any = true;
                 continue;
             }
 
@@ -695,6 +738,10 @@ pub async fn claim_next_runnable_sweep_job(
                         .execute(&mut *tx)
                         .await?;
                     token
+                }
+                Err(sqlx::Error::Database(db_err)) if db_err.code().as_deref() == Some("55P03") => {
+                    tx.rollback().await?;
+                    continue;
                 }
                 Err(sqlx::Error::Database(db_err))
                     if db_err.message().contains("sweep_jobs zero-taint violation")
@@ -722,12 +769,12 @@ pub async fn claim_next_runnable_sweep_job(
                     .execute(&mut *tx)
                     .await?;
                     tx.commit().await?;
-                    retired_any = true;
                     continue;
                 }
                 Err(err) => return Err(err.into()),
             };
             tx.commit().await?;
+            CLAIM_SCAN_CURSORS[slot].store(0, Ordering::Relaxed);
 
             return Ok(Some(SweepJobRow {
                 id: job_id,
@@ -749,11 +796,20 @@ pub async fn claim_next_runnable_sweep_job(
             }));
         }
 
-        if !retired_any {
-            break;
+        if page_full {
+            after_id = last_scanned_id;
+        } else if initial_cursor > 0 && !wrapped {
+            after_id = 0;
+            wrapped = true;
+        } else {
+            CLAIM_SCAN_CURSORS[slot].store(0, Ordering::Relaxed);
+            return Ok(None);
         }
     }
 
+    // Scan budget exhausted on busy/retired pages: carry cursor into the next tick so a busy
+    // prefix can never starve higher-ID unlocked jobs.
+    CLAIM_SCAN_CURSORS[slot].store(after_id, Ordering::Relaxed);
     Ok(None)
 }
 

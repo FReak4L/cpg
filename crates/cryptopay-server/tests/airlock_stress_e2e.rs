@@ -2387,6 +2387,80 @@ async fn stress_08_shared_address_quarantine_race_delta_reorg_and_airlock_pool_p
             .execute(&pool)
             .await
             .unwrap();
+        } else if iter == 1 {
+            // Deterministic lock-order overlap proof: hold `inv_b` with `FOR UPDATE`, spawn the
+            // presweep gate for `claimed_a`, wait until the gate backend is visibly blocked on a
+            // Lock in `pg_stat_activity`, and prove `job_a` is STILL unlocked (`FOR UPDATE NOWAIT`
+            // succeeds) — confirming strict `invoices -> sweep_jobs` lock ordering!
+            let mut holder_tx = pool.begin().await.unwrap();
+            let _ = sqlx::query("SELECT id FROM invoices WHERE id = $1 FOR UPDATE")
+                .bind(&inv_b)
+                .fetch_one(&mut *holder_tx)
+                .await
+                .unwrap();
+
+            let st1 = state.clone();
+            let cfg1 = cfg.clone();
+            let t_gate = tokio::spawn(async move {
+                run_secondary_kyt_presweep_gate_with_config(&st1, &claimed_a, &cfg1).await
+            });
+
+            let mut observed_lock_wait = false;
+            for _ in 0..200 {
+                let waiting: i64 = sqlx::query_scalar(
+                    "SELECT COUNT(*) \
+                     FROM pg_stat_activity \
+                     WHERE datname = current_database() \
+                       AND pid <> pg_backend_pid() \
+                       AND wait_event_type = 'Lock'",
+                )
+                .fetch_one(&pool)
+                .await
+                .unwrap();
+                if waiting > 0 {
+                    observed_lock_wait = true;
+                    break;
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(15)).await;
+            }
+            assert!(
+                observed_lock_wait,
+                "deterministic lock-order control expected gate backend to wait on peer invoice lock"
+            );
+
+            // Prove `job_a` has NOT been locked before the invoice-family lock!
+            let mut probe_tx = pool.begin().await.unwrap();
+            let unlocked_job_id: i64 =
+                sqlx::query_scalar("SELECT id FROM sweep_jobs WHERE id = $1 FOR UPDATE NOWAIT")
+                    .bind(job_a)
+                    .fetch_one(&mut *probe_tx)
+                    .await
+                    .expect("job_a must remain unlocked while gate waits on invoice-family lock!");
+            assert_eq!(unlocked_job_id, job_a);
+            probe_tx.rollback().await.unwrap();
+
+            // Commit holder, join gate, then quarantine peer `inv_b` and verify `aborted_quarantine`.
+            holder_tx.commit().await.unwrap();
+            let dec = t_gate
+                .await
+                .expect("deterministic lock-order gate task panicked")
+                .expect("deterministic lock-order gate should succeed");
+            assert!(
+                matches!(dec, PreSweepGateDecision::ApprovedForSigning { job_id } if job_id == job_a),
+                "expected ApprovedForSigning after holder commit, got {dec:?}"
+            );
+            sqlx::query(
+                "UPDATE invoices \
+                 SET status = 'quarantined_aml_hold', \
+                     airlock_status = 'quarantined_burned', \
+                     risk_score = 100, \
+                     updated_at = NOW() \
+                 WHERE id = $1",
+            )
+            .bind(&inv_b)
+            .execute(&pool)
+            .await
+            .unwrap();
         } else {
             let barrier = Arc::new(Barrier::new(2));
             let st1 = state.clone();
