@@ -389,9 +389,20 @@ async fn settle_discovered_candidate(
             .copied()
             .filter(|&idx| {
                 let inv = &items[idx].2;
-                if inv.parsed_state().is_ok_and(|s| {
-                    s.is_settled() || s == cryptopay_types::InvoiceState::QuarantinedAmlHold
-                }) {
+                let Ok(s) = inv.parsed_state() else {
+                    return false;
+                };
+                if s == cryptopay_types::InvoiceState::QuarantinedAmlHold
+                    || s == cryptopay_types::InvoiceState::ReorgedHold
+                    || inv.airlock_status == "quarantined_burned"
+                {
+                    return false;
+                }
+                let allow_settled_unswept_airlock = s.is_settled()
+                    && inv.airlock_mode == "hd_per_invoice"
+                    && inv.airlock_status == "clean_ready_to_sweep"
+                    && inv.sweep_tx_hash.is_none();
+                if s.is_settled() && !allow_settled_unswept_airlock {
                     return false;
                 }
                 if t.block_timestamp.unix_timestamp()

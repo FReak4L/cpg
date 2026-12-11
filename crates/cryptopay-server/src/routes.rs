@@ -753,6 +753,7 @@ struct SubmitTxidRequest {
     tx_hash: String,
 }
 
+#[allow(clippy::too_many_lines)]
 async fn submit_checkout_txid(
     State(state): State<Arc<AppState>>,
     ClientIp(ip): ClientIp,
@@ -764,6 +765,13 @@ async fn submit_checkout_txid(
     let inv = repo::get_invoice_by_id(&state.pool, &invoice_id)
         .await?
         .ok_or(ServerError::NotFound)?;
+    if matches!(inv.status.as_str(), "quarantined_aml_hold" | "reorged_hold")
+        || inv.airlock_status == "quarantined_burned"
+    {
+        return Err(ServerError::Conflict(
+            "invoice is held for AML quarantine or reorg review",
+        ));
+    }
     let (chain, asset, deposit_addr) = extract_invoice_rail(&inv)?;
 
     let canonical_hash = canonicalize_tx_hash(chain, &payload.tx_hash)?;
@@ -844,6 +852,11 @@ async fn submit_checkout_txid(
     for transfer in &eligible {
         let outcome = screen_and_settle_transfer(&state, &final_row, transfer, Some(ip)).await?;
         final_row = outcome.invoice;
+        if final_row.status == "quarantined_aml_hold"
+            || final_row.airlock_status == "quarantined_burned"
+        {
+            break;
+        }
     }
     permit.release().await;
 
