@@ -299,7 +299,11 @@ async fn settle_discovered_candidate(
         .filter(|(_, (_, a, inv))| {
             *a == asset
                 && inv.parsed_state().is_ok_and(|s| {
-                    !s.is_settled() && s != cryptopay_types::InvoiceState::QuarantinedAmlHold
+                    (!s.is_settled() && s != cryptopay_types::InvoiceState::QuarantinedAmlHold)
+                        || (s.is_settled()
+                            && inv.airlock_mode == "hd_per_invoice"
+                            && inv.airlock_status == "clean_ready_to_sweep"
+                            && inv.sweep_tx_hash.is_none())
                 })
         })
         .map(|(idx, _)| idx)

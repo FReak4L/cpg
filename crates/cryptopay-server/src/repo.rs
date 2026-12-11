@@ -872,8 +872,21 @@ pub async fn settle_transfer_with_risk_tx(
         .execute(&mut *tx)
         .await?;
 
+        // Reclassify any prior clean `merchant_cold_treasury` balance on this invoice (e.g., post-settlement
+        // late taint injection on an unswept Airlock address) into `aml_quarantine_escrow` so tainted
+        // funds NEVER remain credited in clean treasury!
+        reclassify_treasury_to_quarantine_tx(
+            &mut tx,
+            invoice_id,
+            chain_tx_id,
+            transfer.asset.as_str(),
+            "post-settlement taint reclassification",
+        )
+        .await?;
+
         // Zero-Contamination Taint Propagation: if this quarantined deposit arrived on a Delta Top-Up
-        // child sharing its parent's Airlock address, atomically burn & quarantine the parent too!
+        // child sharing its parent's Airlock address, atomically burn & quarantine the parent too,
+        // moving the parent's prior clean treasury balance into `aml_quarantine_escrow`!
         if let Some(ref parent) = parent_opt {
             sqlx::query(
                 "UPDATE invoices SET status = 'quarantined_aml_hold', airlock_status = 'quarantined_burned', \
@@ -882,6 +895,14 @@ pub async fn settle_transfer_with_risk_tx(
             .bind(&parent.id)
             .bind(i16::from(verdict.score))
             .execute(&mut *tx)
+            .await?;
+            reclassify_treasury_to_quarantine_tx(
+                &mut tx,
+                &parent.id,
+                chain_tx_id,
+                transfer.asset.as_str(),
+                "delta child taint propagation to parent",
+            )
             .await?;
             insert_risk_assessment_tx(
                 &mut tx,
@@ -2238,6 +2259,72 @@ fn parse_canonical_addr_for_chain(
             cryptopay_types::TonAddress::parse(raw)?,
         ))
     }
+}
+
+/// Computes exact net positive credit balance (`SUM(credit) - SUM(debit)`) for `(invoice_id, account, asset)`.
+pub(crate) async fn net_account_credit_balance_tx(
+    tx: &mut Transaction<'_, Postgres>,
+    invoice_id: &str,
+    account: &str,
+    asset: &str,
+) -> Result<u128, ServerError> {
+    let raw: Option<String> = sqlx::query_scalar(
+        "SELECT GREATEST(SUM(CASE WHEN direction = 'credit' THEN amount_atomic ELSE -amount_atomic END), 0)::text \
+         FROM ledger_entries \
+         WHERE invoice_id = $1 AND account = $2 AND asset = $3",
+    )
+    .bind(invoice_id)
+    .bind(account)
+    .bind(asset)
+    .fetch_one(&mut **tx)
+    .await?;
+    Ok(raw
+        .as_deref()
+        .and_then(|s| s.parse::<u128>().ok())
+        .unwrap_or(0))
+}
+
+/// Atomically moves any net positive `merchant_cold_treasury` balance for `invoice_id` into
+/// `aml_quarantine_escrow` (used on post-settlement taint injection and delta-child taint propagation).
+async fn reclassify_treasury_to_quarantine_tx(
+    tx: &mut Transaction<'_, Postgres>,
+    invoice_id: &str,
+    chain_tx_id: i64,
+    asset: &str,
+    memo: &str,
+) -> Result<u128, ServerError> {
+    let net_clean =
+        net_account_credit_balance_tx(tx, invoice_id, "merchant_cold_treasury", asset).await?;
+    if net_clean == 0 {
+        return Ok(0);
+    }
+    let grp = Uuid::new_v4();
+    let amt_s = net_clean.to_string();
+    insert_ledger_row(
+        tx,
+        grp,
+        invoice_id,
+        chain_tx_id,
+        "merchant_cold_treasury",
+        "debit",
+        asset,
+        &amt_s,
+        memo,
+    )
+    .await?;
+    insert_ledger_row(
+        tx,
+        grp,
+        invoice_id,
+        chain_tx_id,
+        "aml_quarantine_escrow",
+        "credit",
+        asset,
+        &amt_s,
+        memo,
+    )
+    .await?;
+    Ok(net_clean)
 }
 
 /// Returns `true` if `received_atomic` matches another active/grace invoice's expected slot

@@ -107,7 +107,10 @@ impl InvoiceState {
                     Self::LatePaymentDetected,
                     Self::Confirmed | Self::Overpaid | Self::Underpaid | Self::QuarantinedAmlHold,
                 )
-                | (Self::Confirmed | Self::Overpaid, Self::ReorgedHold)
+                | (
+                    Self::Confirmed | Self::Overpaid,
+                    Self::ReorgedHold | Self::QuarantinedAmlHold,
+                )
                 | (
                     Self::ReorgedHold,
                     Self::Confirmed | Self::Overpaid | Self::Expired
@@ -263,6 +266,19 @@ mod tests {
             AccsellGatewayOutcome::Unresolved
         );
         assert!(q.transition_to(InvoiceState::AwaitingPayment).is_err());
+        // Post-settlement late tainted deposit MUST be able to quarantine an unswept invoice (C1)!
+        assert_eq!(
+            InvoiceState::Confirmed
+                .transition_to(InvoiceState::QuarantinedAmlHold)
+                .unwrap(),
+            InvoiceState::QuarantinedAmlHold
+        );
+        assert_eq!(
+            InvoiceState::Overpaid
+                .transition_to(InvoiceState::QuarantinedAmlHold)
+                .unwrap(),
+            InvoiceState::QuarantinedAmlHold
+        );
         assert_eq!(
             q.transition_to(InvoiceState::Confirmed).unwrap(),
             InvoiceState::Confirmed
