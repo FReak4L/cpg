@@ -417,9 +417,10 @@ pub async fn decide_quarantined_invoice_tx(
 
     match decision {
         "approve_clean" => {
-            // Hard-veto AML hits (OFAC sanctions / stablecoin freeze) MUST NEVER be cleared into Clean Cold Vault!
+            // Deposit-backed hard-veto AML hits (OFAC sanctions / stablecoin freeze) MUST NEVER
+            // be cleared into Clean Cold Vault! Exclude advisory unauthenticated `pre_screen` rows.
             let has_hard_veto: bool = sqlx::query_scalar(
-                "SELECT EXISTS (SELECT 1 FROM risk_assessments WHERE invoice_id = $1 AND hard_veto = TRUE)",
+                "SELECT EXISTS (SELECT 1 FROM risk_assessments WHERE invoice_id = $1 AND phase <> 'pre_screen' AND hard_veto = TRUE)",
             )
             .bind(invoice_id)
             .fetch_one(&mut *tx)
@@ -627,7 +628,7 @@ pub async fn decide_quarantined_invoice_tx(
                 // reconcile the parent's escrow balance and settle/clear it so the parent is never stranded!
                 if is_settled && let Some(ref parent_id) = inv.parent_invoice_id {
                     let parent_hard_veto: bool = sqlx::query_scalar(
-                        "SELECT EXISTS (SELECT 1 FROM risk_assessments WHERE invoice_id = $1 AND hard_veto = TRUE)",
+                        "SELECT EXISTS (SELECT 1 FROM risk_assessments WHERE invoice_id = $1 AND phase <> 'pre_screen' AND hard_veto = TRUE)",
                     )
                     .bind(parent_id)
                     .fetch_one(&mut *tx)
@@ -756,9 +757,10 @@ pub struct CleanSweepItem {
     pub risk_score: Option<i16>,
 }
 
-/// STRICT SQL-ENFORCED Clean-Sweep exporter: returns **ONLY** `airlock_status = 'clean_ready_to_sweep'`
-/// and `status IN ('confirmed', 'overpaid')`. A `quarantined_burned` or `quarantined_aml_hold` address
-/// can NEVER appear in this output!
+/// STRICT SQL-ENFORCED Clean-Sweep exporter: returns **ONLY** `airlock_status = 'clean_ready_to_sweep'`,
+/// `status IN ('confirmed', 'overpaid')`, and strictly Green `COALESCE(risk_score, 0) < 30`.
+/// A `quarantined_burned`, `quarantined_aml_hold`, or Mode B Yellow manual-override (`risk_score >= 30`)
+/// address can NEVER appear in the Mode A offline manifest!
 pub async fn list_clean_sweep_candidates(
     pool: &PgPool,
 ) -> Result<Vec<CleanSweepItem>, ServerError> {
@@ -768,6 +770,7 @@ pub async fn list_clean_sweep_candidates(
          FROM invoices \
          WHERE airlock_status = 'clean_ready_to_sweep' \
            AND status IN ('confirmed', 'overpaid') \
+           AND COALESCE(risk_score, 0) < 30 \
            AND parent_invoice_id IS NULL \
            AND deposit_address IS NOT NULL \
            AND chain IS NOT NULL \

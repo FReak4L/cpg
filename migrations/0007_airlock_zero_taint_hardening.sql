@@ -7,12 +7,14 @@
 
 BEGIN;
 
--- 0. Add audited manual override columns to `sweep_jobs` so explicitly approved Yellow (30..=59,
---    non-hard-veto) invoices can be released into active sweep states without lowering `risk_score`.
+-- 0. Add audited manual override columns and rolling velocity reservation timestamp to `sweep_jobs`
+--    so explicitly approved Yellow (30..=59, non-hard-veto) invoices can be released into active
+--    sweep states without lowering `risk_score`, and released jobs count against today's 24h cap.
 ALTER TABLE sweep_jobs
     ADD COLUMN IF NOT EXISTS manual_override_approved BOOLEAN NOT NULL DEFAULT FALSE,
     ADD COLUMN IF NOT EXISTS manual_override_by TEXT,
-    ADD COLUMN IF NOT EXISTS manual_override_note TEXT;
+    ADD COLUMN IF NOT EXISTS manual_override_note TEXT,
+    ADD COLUMN IF NOT EXISTS reserved_at TIMESTAMPTZ;
 
 -- 1. Upgrade `forbid_quarantined_sweep_job()` to lock `invoices` with `FOR SHARE` and enforce
 --    full Airlock Zero-Taint invariants on every active `sweep_jobs` INSERT/UPDATE.
@@ -97,8 +99,10 @@ BEGIN
             END IF;
         END IF;
 
-        -- Reject if the invoice (or its parent / Delta Top-Up children) has any hard_veto assessment,
-        -- even when manual_override_approved = TRUE.
+        -- Reject if the invoice (or its parent / Delta Top-Up children) has any deposit-backed
+        -- hard_veto assessment, even when manual_override_approved = TRUE.
+        -- Advisory unauthenticated `pre_screen` rows are preserved for audit but excluded so a
+        -- public prescreen call cannot DoS sweeping of a cleanly funded invoice (CWE-345).
         SELECT EXISTS (
             SELECT 1
               FROM risk_assessments ra
@@ -109,6 +113,7 @@ BEGIN
                        UNION ALL
                        SELECT child.id FROM invoices child WHERE child.parent_invoice_id = NEW.invoice_id
                    )
+               AND ra.phase <> 'pre_screen'
                AND ra.hard_veto = TRUE
         ) INTO has_hard_veto;
 
