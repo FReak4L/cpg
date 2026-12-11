@@ -4,6 +4,7 @@
 //! Generates Merchant Root Ed25519 + Metadata X25519 keypairs, validates & signs
 //! `wallets.toml` -> `wallets.toml.sig`, and verifies watch-only `xpub` derivations.
 
+use std::collections::HashSet;
 use std::fs;
 use std::path::{Path, PathBuf};
 
@@ -13,13 +14,14 @@ use cryptopay_crypto::{
     sign_wallet_manifest, verify_wallet_manifest,
 };
 use cryptopay_types::{EvmAddress, TonAddress, TronAddress, is_official_token_contract};
-use ed25519_dalek::{Signature, SigningKey, Verifier, VerifyingKey};
+use ed25519_dalek::{Signature, SigningKey, VerifyingKey};
 use serde::Deserialize;
 use sha2::{Digest, Sha256};
 use x25519_dalek::{PublicKey as X25519PublicKey, StaticSecret as X25519StaticSecret};
 use zeroize::Zeroizing;
 
 const SWEEP_MANIFEST_DOMAIN: &[u8] = b"cryptopay:sweep_manifest:v1";
+const XPUB_CROSS_CHECK_DEPTH: u32 = 64;
 
 #[derive(Debug, Parser)]
 #[command(
@@ -37,6 +39,9 @@ enum Command {
     InitRoot {
         #[arg(long)]
         out_dir: PathBuf,
+        /// Overwrite existing offline key files in `--out-dir` (DANGEROUS: destroys previous keys!).
+        #[arg(long, default_value_t = false)]
+        force: bool,
     },
     /// Validates wallets.toml (zero private keys + valid checksums) and writes wallets.toml.sig.
     SignWallets {
@@ -143,7 +148,7 @@ struct WalletSet {
 fn main() -> Result<(), String> {
     let cli = Cli::parse();
     match cli.cmd {
-        Command::InitRoot { out_dir } => run_init_root(&out_dir),
+        Command::InitRoot { out_dir, force } => run_init_root(&out_dir, force),
         Command::SignWallets {
             root_key,
             input,
@@ -174,26 +179,33 @@ fn main() -> Result<(), String> {
     }
 }
 
-fn write_secret_file(path: &Path, contents: &str) -> Result<(), String> {
+fn write_secret_file(path: &Path, contents: &str, force: bool) -> Result<(), String> {
+    use std::io::Write;
+    let mut opts = fs::OpenOptions::new();
+    opts.write(true);
+    if force {
+        opts.create(true).truncate(true);
+    } else {
+        opts.create_new(true);
+    }
     #[cfg(unix)]
     {
-        use std::io::Write;
         use std::os::unix::fs::OpenOptionsExt;
-        let mut f = fs::OpenOptions::new()
-            .create(true)
-            .truncate(true)
-            .write(true)
-            .mode(0o600)
-            .open(path)
-            .map_err(|e| format!("failed to open {}: {e}", path.display()))?;
-        f.write_all(contents.as_bytes())
-            .map_err(|e| format!("failed to write {}: {e}", path.display()))?;
-        Ok(())
+        opts.mode(0o600);
     }
-    #[cfg(not(unix))]
-    {
-        fs::write(path, contents).map_err(|e| format!("failed to write {}: {e}", path.display()))
-    }
+    let mut f = opts.open(path).map_err(|e| {
+        if !force && e.kind() == std::io::ErrorKind::AlreadyExists {
+            format!(
+                "refusing to overwrite existing secret key {} (pass --force to overwrite)",
+                path.display()
+            )
+        } else {
+            format!("failed to open {}: {e}", path.display())
+        }
+    })?;
+    f.write_all(contents.as_bytes())
+        .map_err(|e| format!("failed to write {}: {e}", path.display()))?;
+    Ok(())
 }
 
 #[allow(clippy::too_many_lines)]
@@ -314,26 +326,118 @@ fn validate_manifest_text(text: &str) -> Result<WalletManifest, String> {
             ));
         }
     }
-    if manifest.airlock.evm_xpub.is_some() && manifest.airlock.evm_xpub == manifest.active.evm_xpub
+    if let (Some(air_xpub), Some(act_xpub)) =
+        (&manifest.airlock.evm_xpub, &manifest.active.evm_xpub)
+        && air_xpub.trim() == act_xpub.trim()
     {
         return Err(
             "CONTAMINATION REJECTION: airlock evm_xpub overlaps active Cold Vault evm_xpub"
                 .to_owned(),
         );
     }
-    if manifest.airlock.tron_xpub.is_some()
-        && manifest.airlock.tron_xpub == manifest.active.tron_xpub
+    if let (Some(air_xpub), Some(act_xpub)) =
+        (&manifest.airlock.tron_xpub, &manifest.active.tron_xpub)
+        && air_xpub.trim() == act_xpub.trim()
     {
         return Err(
             "CONTAMINATION REJECTION: airlock tron_xpub overlaps active Cold Vault tron_xpub"
                 .to_owned(),
         );
     }
+
+    // Bidirectional HD-to-static cross-derivation check (0..64) so an xpub can NEVER derive
+    // any static address in the opposing vault!
+    let active_evm_set: HashSet<EvmAddress> = manifest
+        .active
+        .evm_addresses
+        .iter()
+        .filter_map(|a| EvmAddress::parse(a).ok())
+        .collect();
+    let airlock_evm_set: HashSet<EvmAddress> = manifest
+        .airlock
+        .evm_addresses
+        .iter()
+        .filter_map(|a| EvmAddress::parse(a).ok())
+        .collect();
+    let active_tron_set: HashSet<TronAddress> = manifest
+        .active
+        .tron_addresses
+        .iter()
+        .filter_map(|a| TronAddress::parse_base58(a).ok())
+        .collect();
+    let airlock_tron_set: HashSet<TronAddress> = manifest
+        .airlock
+        .tron_addresses
+        .iter()
+        .filter_map(|a| TronAddress::parse_base58(a).ok())
+        .collect();
+
+    if let Some(xpub) = &manifest.active.evm_xpub {
+        for idx in 0..XPUB_CROSS_CHECK_DEPTH {
+            let child = derive_evm_child(xpub, idx)
+                .map_err(|e| format!("invalid active evm_xpub/{idx}: {e}"))?;
+            if airlock_evm_set.contains(&child) {
+                return Err(format!(
+                    "CONTAMINATION REJECTION: active evm_xpub/{idx} ({}) overlaps airlock EVM address",
+                    child.to_eip55()
+                ));
+            }
+        }
+    }
+    if let Some(xpub) = &manifest.airlock.evm_xpub {
+        for idx in 0..XPUB_CROSS_CHECK_DEPTH {
+            let child = derive_evm_child(xpub, idx)
+                .map_err(|e| format!("invalid airlock evm_xpub/{idx}: {e}"))?;
+            if active_evm_set.contains(&child) {
+                return Err(format!(
+                    "CONTAMINATION REJECTION: airlock evm_xpub/{idx} ({}) overlaps active Cold Vault EVM address",
+                    child.to_eip55()
+                ));
+            }
+        }
+    }
+    if let Some(xpub) = &manifest.active.tron_xpub {
+        for idx in 0..XPUB_CROSS_CHECK_DEPTH {
+            let child = derive_tron_child(xpub, idx)
+                .map_err(|e| format!("invalid active tron_xpub/{idx}: {e}"))?;
+            if airlock_tron_set.contains(&child) {
+                return Err(format!(
+                    "CONTAMINATION REJECTION: active tron_xpub/{idx} ({}) overlaps airlock TRON address",
+                    child.to_base58()
+                ));
+            }
+        }
+    }
+    if let Some(xpub) = &manifest.airlock.tron_xpub {
+        for idx in 0..XPUB_CROSS_CHECK_DEPTH {
+            let child = derive_tron_child(xpub, idx)
+                .map_err(|e| format!("invalid airlock tron_xpub/{idx}: {e}"))?;
+            if active_tron_set.contains(&child) {
+                return Err(format!(
+                    "CONTAMINATION REJECTION: airlock tron_xpub/{idx} ({}) overlaps active Cold Vault TRON address",
+                    child.to_base58()
+                ));
+            }
+        }
+    }
     Ok(manifest)
 }
 
-fn run_init_root(out_dir: &Path) -> Result<(), String> {
+fn run_init_root(out_dir: &Path, force: bool) -> Result<(), String> {
     fs::create_dir_all(out_dir).map_err(|e| format!("mkdir failed: {e}"))?;
+
+    let ed_key_path = out_dir.join("root.ed25519.key");
+    let x_key_path = out_dir.join("metadata.x25519.key");
+    if !force {
+        for p in [&ed_key_path, &x_key_path] {
+            if p.exists() {
+                return Err(format!(
+                    "refusing to overwrite existing secret key {} (pass --force to overwrite)",
+                    p.display()
+                ));
+            }
+        }
+    }
 
     let mut ed_seed = Zeroizing::new([0_u8; 32]);
     getrandom::fill(&mut *ed_seed).map_err(|_| "OS CSPRNG failed".to_owned())?;
@@ -344,10 +448,8 @@ fn run_init_root(out_dir: &Path) -> Result<(), String> {
     getrandom::fill(&mut *x_seed).map_err(|_| "OS CSPRNG failed".to_owned())?;
     let meta_pubkey = *X25519PublicKey::from(&X25519StaticSecret::from(*x_seed)).as_bytes();
 
-    let ed_key_path = out_dir.join("root.ed25519.key");
-    let x_key_path = out_dir.join("metadata.x25519.key");
-    write_secret_file(&ed_key_path, &format!("{}\n", hex::encode(*ed_seed)))?;
-    write_secret_file(&x_key_path, &format!("{}\n", hex::encode(*x_seed)))?;
+    write_secret_file(&ed_key_path, &format!("{}\n", hex::encode(*ed_seed)), force)?;
+    write_secret_file(&x_key_path, &format!("{}\n", hex::encode(*x_seed)), force)?;
 
     println!(
         "OFFLINE_ROOT_ED25519_PUBKEY_HEX={}",
@@ -503,7 +605,7 @@ fn verify_sweep_manifest_json(
     h.update(len_u64.to_be_bytes());
     h.update(envelope.payload_json.as_bytes());
     let digest: [u8; 32] = h.finalize().into();
-    vk.verify(&digest, &sig).map_err(|_| {
+    vk.verify_strict(&digest, &sig).map_err(|_| {
         "SIGNATURE VERIFICATION FAILED: sweep manifest tampered or wrong key".to_owned()
     })?;
 
@@ -539,16 +641,26 @@ fn verify_sweep_manifest_json(
                 item.invoice_id, item.airlock_status
             ));
         }
-        if item.risk_score.is_some_and(|s| s >= 30) {
+        if !matches!(item.risk_score, Some(0..=29)) {
             return Err(format!(
-                "AML REJECTION: invoice {} has non-green risk_score {:?} (>= 30)",
+                "AML REJECTION: invoice {} has missing or non-green risk_score {:?} (required 0..=29)",
                 item.invoice_id, item.risk_score
             ));
         }
+        let is_tron = match item.chain.as_str() {
+            "tron" => true,
+            "ethereum" | "bsc" | "arbitrum" | "base" | "polygon" => false,
+            other => {
+                return Err(format!(
+                    "UNSUPPORTED CHAIN REJECTION: invoice {} has unsupported chain '{other}'",
+                    item.invoice_id
+                ));
+            }
+        };
         let path_str = if let Some(idx) = item.hd_derivation_index {
             let idx_u32 =
                 u32::try_from(idx).map_err(|_| "negative hd_derivation_index".to_owned())?;
-            if item.chain == "tron" {
+            if is_tron {
                 let xpub = airlock_tron_xpub.ok_or_else(|| {
                     format!(
                         "SECURITY REJECTION: --airlock-tron-xpub is REQUIRED to verify HD item {}",
@@ -608,7 +720,7 @@ mod tests {
     fn offline_sign_and_verify_roundtrip_and_rejects_secret_manifest() {
         let dir = std::env::temp_dir().join(format!("cp_keygen_test_{}", std::process::id()));
         let _ = fs::remove_dir_all(&dir);
-        run_init_root(&dir).unwrap();
+        run_init_root(&dir, false).unwrap();
 
         let key_hex = fs::read_to_string(dir.join("root.ed25519.key")).unwrap();
         let mut seed = [0_u8; 32];
@@ -802,5 +914,213 @@ ton_addresses = ["{non_zero_ton}"]
             )
             .is_err()
         );
+    }
+
+    #[test]
+    fn init_root_refuses_overwrite_without_force_and_allows_with_force() {
+        let dir = std::env::temp_dir().join(format!("cp_keygen_force_test_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+
+        run_init_root(&dir, false).unwrap();
+        let orig_ed = fs::read_to_string(dir.join("root.ed25519.key")).unwrap();
+        let orig_x = fs::read_to_string(dir.join("metadata.x25519.key")).unwrap();
+
+        // Rerunning without --force MUST refuse and leave existing keys untouched!
+        let err = run_init_root(&dir, false).unwrap_err();
+        assert!(
+            err.contains("refusing to overwrite"),
+            "unexpected err: {err}"
+        );
+        assert_eq!(
+            fs::read_to_string(dir.join("root.ed25519.key")).unwrap(),
+            orig_ed
+        );
+        assert_eq!(
+            fs::read_to_string(dir.join("metadata.x25519.key")).unwrap(),
+            orig_x
+        );
+
+        // Direct write_secret_file with force=false MUST also fail with O_EXCL (AlreadyExists).
+        assert!(write_secret_file(&dir.join("root.ed25519.key"), "bad\n", false).is_err());
+        assert_eq!(
+            fs::read_to_string(dir.join("root.ed25519.key")).unwrap(),
+            orig_ed
+        );
+
+        // Rerunning with --force succeeds and overwrites cleanly.
+        run_init_root(&dir, true).unwrap();
+        let new_ed = fs::read_to_string(dir.join("root.ed25519.key")).unwrap();
+        assert_ne!(new_ed, orig_ed);
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn validate_manifest_rejects_bidirectional_xpub_static_contamination() {
+        // Official public BIP-32/44 non-secret test vectors
+        let evm_xpub = "xpub6EF8jXqFeFEW5bwMU7RpQtHkzE4KJxcqJtvkCjJumzW8CPpacXkb92ek4WzLQXjL93HycJwTPUAcuNxCqFPKKU5m5Z2Vq4nCyh5CyPeBFFr";
+        let tron_xpub = "xpub6EuK4CZWW5urEHdwAVDdDw327danAtccFcrXYvgf1DHrPXRwErt36xStQ2PNhn4hpwzPbzJ8pJVpewgChRnSs59q5Ay61GCfQZKUe71gbLq";
+        let evm_child_63 = derive_evm_child(evm_xpub, 63).unwrap().to_eip55();
+        let evm_child_12 = derive_evm_child(evm_xpub, 12).unwrap().to_eip55();
+        let tron_child_63 = derive_tron_child(tron_xpub, 63).unwrap().to_base58();
+        let tron_child_7 = derive_tron_child(tron_xpub, 7).unwrap().to_base58();
+
+        let base_hdr = r#"
+version = 1
+merchant_id = "accsell-test"
+metadata_x25519_pubkey_hex = "8520f0098930a754748b7ddcb43ef75a0dbf3a0d26381af4eba4a98eaa9b4e6a"
+"#;
+
+        // 1. active.evm_xpub derives an address present in airlock.evm_addresses (index 63) -> REJECT!
+        let m1 = format!(
+            "{base_hdr}\n[active]\nevm_xpub = \"{evm_xpub}\"\n[airlock]\nevm_addresses = [\"{evm_child_63}\"]\n"
+        );
+        assert!(
+            validate_manifest_text(&m1)
+                .unwrap_err()
+                .contains("CONTAMINATION REJECTION")
+        );
+
+        // 2. airlock.evm_xpub derives an address present in active.evm_addresses (index 12) -> REJECT!
+        let m2 = format!(
+            "{base_hdr}\n[active]\nevm_addresses = [\"{evm_child_12}\"]\n[airlock]\nevm_xpub = \"{evm_xpub}\"\n"
+        );
+        assert!(
+            validate_manifest_text(&m2)
+                .unwrap_err()
+                .contains("CONTAMINATION REJECTION")
+        );
+
+        // 3. active.tron_xpub derives an address present in airlock.tron_addresses (index 63) -> REJECT!
+        let m3 = format!(
+            "{base_hdr}\n[active]\ntron_xpub = \"{tron_xpub}\"\n[airlock]\ntron_addresses = [\"{tron_child_63}\"]\n"
+        );
+        assert!(
+            validate_manifest_text(&m3)
+                .unwrap_err()
+                .contains("CONTAMINATION REJECTION")
+        );
+
+        // 4. airlock.tron_xpub derives an address present in active.tron_addresses (index 7) -> REJECT!
+        let m4 = format!(
+            "{base_hdr}\n[active]\ntron_addresses = [\"{tron_child_7}\"]\n[airlock]\ntron_xpub = \"{tron_xpub}\"\n"
+        );
+        assert!(
+            validate_manifest_text(&m4)
+                .unwrap_err()
+                .contains("CONTAMINATION REJECTION")
+        );
+
+        // 5. Completely disjoint active xpub + airlock static address -> PASS!
+        let m_ok = format!(
+            "{base_hdr}\n[active]\nevm_xpub = \"{evm_xpub}\"\n[airlock]\nevm_addresses = [\"0x71C7656EC7ab88b098defB751B7401B5f6d8976F\"]\n"
+        );
+        validate_manifest_text(&m_ok).unwrap();
+    }
+
+    #[test]
+    fn sweep_manifest_enforces_risk_score_bounds_and_explicit_chain_allowlist() {
+        use ed25519_dalek::Signer as _;
+
+        let evm_xpub = "xpub6BosfCnifzxcFwrSzQiqu2DBVTshkCXacvNsWGYJVVhhawA7d4R5WSWGFNbi8Aw6ZRc1brxMyWMzG3DSSSSoekkudhUd9yLb6qx39T9nMdj";
+        let tron_xpub = "xpub6EuK4CZWW5urEHdwAVDdDw327danAtccFcrXYvgf1DHrPXRwErt36xStQ2PNhn4hpwzPbzJ8pJVpewgChRnSs59q5Ay61GCfQZKUe71gbLq";
+        let evm_child = derive_evm_child(evm_xpub, 2).unwrap().to_eip55();
+        let tron_child = derive_tron_child(tron_xpub, 3).unwrap().to_base58();
+
+        let sk = SigningKey::from_bytes(&[0x44_u8; 32]);
+        let pk_hex = hex::encode(sk.verifying_key().to_bytes());
+        let now_ts = 1_770_000_500_i64;
+
+        let make_signed = |chain: &str, addr: &str, hd_idx: Option<i32>, risk: Option<i16>| {
+            let body = serde_json::json!({
+                "version": 1,
+                "merchant_id": "accsell",
+                "generated_at_unix": now_ts,
+                "items": [{
+                    "invoice_id": "inv_1",
+                    "chain": chain,
+                    "asset": "USDT",
+                    "deposit_address": addr,
+                    "airlock_status": "clean_ready_to_sweep",
+                    "hd_derivation_index": hd_idx,
+                    "received_atomic": "1000000",
+                    "risk_score": risk
+                }]
+            })
+            .to_string();
+            let mut h = Sha256::new();
+            h.update(SWEEP_MANIFEST_DOMAIN);
+            h.update(u64::try_from(body.len()).unwrap().to_be_bytes());
+            h.update(body.as_bytes());
+            let d: [u8; 32] = h.finalize().into();
+            let sig_hex = hex::encode(sk.sign(&d).to_bytes());
+            serde_json::json!({
+                "payload_json": body,
+                "server_pubkey_hex": pk_hex,
+                "signature_hex": sig_hex,
+                "item_count": 1
+            })
+            .to_string()
+        };
+
+        // Risk score boundary: 0 and 29 pass; None, -1, and 30 MUST fail!
+        verify_sweep_manifest_json(
+            &pk_hex,
+            &make_signed("ethereum", &evm_child, Some(2), Some(29)),
+            Some(evm_xpub),
+            Some(tron_xpub),
+            Some("accsell"),
+            3_600,
+            now_ts + 10,
+        )
+        .unwrap();
+        for bad_risk in [None, Some(-1), Some(30)] {
+            let err = verify_sweep_manifest_json(
+                &pk_hex,
+                &make_signed("ethereum", &evm_child, Some(2), bad_risk),
+                Some(evm_xpub),
+                Some(tron_xpub),
+                Some("accsell"),
+                3_600,
+                now_ts + 10,
+            )
+            .unwrap_err();
+            assert!(
+                err.contains("AML REJECTION"),
+                "unexpected err for {bad_risk:?}: {err}"
+            );
+        }
+
+        // Valid allowlisted TRON chain passes
+        verify_sweep_manifest_json(
+            &pk_hex,
+            &make_signed("tron", &tron_child, Some(3), Some(0)),
+            Some(evm_xpub),
+            Some(tron_xpub),
+            Some("accsell"),
+            3_600,
+            now_ts + 10,
+        )
+        .unwrap();
+
+        // Unsupported chains (both HD and pool) MUST fail instead of falling through to EVM!
+        for bad_chain in ["solana", "ton", "bitcoin", "Ethereum"] {
+            for hd_idx in [Some(2), None] {
+                let err = verify_sweep_manifest_json(
+                    &pk_hex,
+                    &make_signed(bad_chain, &evm_child, hd_idx, Some(0)),
+                    Some(evm_xpub),
+                    Some(tron_xpub),
+                    Some("accsell"),
+                    3_600,
+                    now_ts + 10,
+                )
+                .unwrap_err();
+                assert!(
+                    err.contains("UNSUPPORTED CHAIN REJECTION"),
+                    "unexpected err for {bad_chain}/{hd_idx:?}: {err}"
+                );
+            }
+        }
     }
 }
