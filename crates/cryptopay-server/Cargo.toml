@@ -42,5 +42,6 @@ serde_json.workspace = true
 
 [dev-dependencies]
 getrandom.workspace = true
+proptest.workspace = true
 totp-rs.workspace = true
 x25519-dalek.workspace = true
