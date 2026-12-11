@@ -2355,19 +2355,26 @@ async fn stress_08_shared_address_quarantine_race_delta_reorg_and_airlock_pool_p
             .expect("expected job_a claimed");
         assert_eq!(claimed_a.id, job_a);
 
-        let barrier = Arc::new(Barrier::new(2));
-        let st1 = state.clone();
-        let cfg1 = cfg.clone();
-        let bar1 = barrier.clone();
-        let t_gate = tokio::spawn(async move {
-            bar1.wait().await;
-            run_secondary_kyt_presweep_gate_with_config(&st1, &claimed_a, &cfg1).await
-        });
-        let pool2 = pool.clone();
-        let inv_b_q = inv_b.clone();
-        let bar2 = barrier.clone();
-        let t_quar = tokio::spawn(async move {
-            bar2.wait().await;
+        // Explicit gate-first control on iter 0: prove that even when the presweep gate commits
+        // `ApprovedForSigning` (`signing`) strictly BEFORE the peer quarantine commits, the
+        // upgraded `abort_sweep_jobs_on_invoice_hold()` trigger atomically revokes `job_a` to
+        // `aborted_quarantine`. Subsequent iterations exercise the concurrent Barrier(2) race.
+        if iter == 0 {
+            let dec = run_secondary_kyt_presweep_gate_with_config(&state, &claimed_a, &cfg)
+                .await
+                .expect("gate-first control should succeed");
+            assert!(
+                matches!(dec, PreSweepGateDecision::ApprovedForSigning { job_id } if job_id == job_a),
+                "gate-first control must reach ApprovedForSigning before peer quarantine, got {dec:?}"
+            );
+            let pre_q_status: String =
+                sqlx::query_scalar("SELECT status FROM sweep_jobs WHERE id = $1")
+                    .bind(job_a)
+                    .fetch_one(&pool)
+                    .await
+                    .unwrap();
+            assert_eq!(pre_q_status, "signing");
+
             sqlx::query(
                 "UPDATE invoices \
                  SET status = 'quarantined_aml_hold', \
@@ -2376,27 +2383,54 @@ async fn stress_08_shared_address_quarantine_race_delta_reorg_and_airlock_pool_p
                      updated_at = NOW() \
                  WHERE id = $1",
             )
-            .bind(&inv_b_q)
-            .execute(&pool2)
+            .bind(&inv_b)
+            .execute(&pool)
             .await
-        });
+            .unwrap();
+        } else {
+            let barrier = Arc::new(Barrier::new(2));
+            let st1 = state.clone();
+            let cfg1 = cfg.clone();
+            let bar1 = barrier.clone();
+            let t_gate = tokio::spawn(async move {
+                bar1.wait().await;
+                run_secondary_kyt_presweep_gate_with_config(&st1, &claimed_a, &cfg1).await
+            });
+            let pool2 = pool.clone();
+            let inv_b_q = inv_b.clone();
+            let bar2 = barrier.clone();
+            let t_quar = tokio::spawn(async move {
+                bar2.wait().await;
+                sqlx::query(
+                    "UPDATE invoices \
+                     SET status = 'quarantined_aml_hold', \
+                         airlock_status = 'quarantined_burned', \
+                         risk_score = 100, \
+                         updated_at = NOW() \
+                     WHERE id = $1",
+                )
+                .bind(&inv_b_q)
+                .execute(&pool2)
+                .await
+            });
 
-        let gate_res = t_gate.await.expect("gate task panicked");
-        let quar_res = t_quar.await.expect("quarantine task panicked");
+            let gate_res = t_gate.await.expect("gate task panicked");
+            let quar_res = t_quar.await.expect("quarantine task panicked");
 
-        if let Err(ref err) = quar_res {
-            assert!(
-                !is_pg_deadlock(err),
-                "DEADLOCK detected on peer quarantine iter={iter}: {err:?}"
-            );
-            panic!("peer quarantine failed iter={iter}: {err:?}");
-        }
-        if let Err(ref err) = gate_res {
-            assert!(
-                !err.to_string().contains("40P01") && !err.to_string().contains("deadlock"),
-                "DEADLOCK detected on presweep gate iter={iter}: {err:?}"
-            );
-            panic!("presweep gate returned unexpected error iter={iter}: {err:?}");
+            if let Err(ref err) = quar_res {
+                assert!(
+                    !is_pg_deadlock(err),
+                    "DEADLOCK detected on peer quarantine iter={iter}: {err:?}"
+                );
+                panic!("peer quarantine failed iter={iter}: {err:?}");
+            }
+            if let Err(ref err) = gate_res {
+                assert!(
+                    !err.to_string().contains("40P01") && !err.to_string().contains("deadlock"),
+                    "DEADLOCK detected on presweep gate iter={iter}: {err:?}"
+                );
+                panic!("presweep gate returned unexpected error iter={iter}: {err:?}");
+            }
         }
 
         // Regardless of commit ordering, once peer `inv_b` is quarantined, `job_a` MUST NEVER be `signing`!

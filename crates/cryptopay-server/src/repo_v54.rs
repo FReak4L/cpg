@@ -406,6 +406,24 @@ pub async fn decide_quarantined_invoice_tx(
     actor: &str,
 ) -> Result<InvoiceRow, ServerError> {
     let mut tx = pool.begin().await?;
+    // Acquire invoice locks for `{invoice_id, parent_invoice_id}` in deterministic ascending `id`
+    // order BEFORE updating either invoice so concurrent presweep gates (which also lock invoice
+    // families in ascending `id` order) can never deadlock with child-invoice approval.
+    let parent_hint: Option<String> =
+        sqlx::query_scalar("SELECT parent_invoice_id FROM invoices WHERE id = $1")
+            .bind(invoice_id)
+            .fetch_optional(&mut *tx)
+            .await?
+            .flatten();
+    if let Some(ref pid) = parent_hint {
+        let _ = sqlx::query(
+            "SELECT id FROM invoices WHERE id = $1 OR id = $2 ORDER BY id ASC FOR UPDATE",
+        )
+        .bind(invoice_id)
+        .bind(pid)
+        .fetch_all(&mut *tx)
+        .await?;
+    }
     let inv = fetch_invoice_for_update(&mut tx, invoice_id)
         .await?
         .ok_or(ServerError::NotFound)?;
