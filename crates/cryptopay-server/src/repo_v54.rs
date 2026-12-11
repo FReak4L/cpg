@@ -633,7 +633,8 @@ pub async fn decide_quarantined_invoice_tx(
                     .fetch_one(&mut *tx)
                     .await?;
                     if !parent_hard_veto
-                        && let Some(parent_row) = fetch_invoice_for_update(&mut tx, parent_id).await?
+                        && let Some(parent_row) =
+                            fetch_invoice_for_update(&mut tx, parent_id).await?
                         && parent_row.status == "quarantined_aml_hold"
                     {
                         let parent_escrow = crate::repo::net_account_credit_balance_tx(

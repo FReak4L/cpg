@@ -23,6 +23,7 @@ pub const TRON_USDT_CONTRACT: &str = "TR7NHqjeKQxGTCi8q8ZY4pL8otSzgjLj6t";
 pub const TON_USDT_MASTER: &str = "EQCxE6mUtQJKFnGfaROTKOt1lZbDiiX1kCixRv7Nw2Id_sDs";
 
 /// Aggregated result of zero-API-key live on-chain sanctions, stablecoin freeze, and fresh-wallet probes.
+#[allow(clippy::struct_excessive_bools)]
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct OnChainScreenResult {
     pub is_sanctioned: bool,
@@ -68,6 +69,7 @@ pub async fn screen_sender_onchain<S: BuildHasher>(
     screen_ton_sender(client, pools, sender_addr).await
 }
 
+#[allow(clippy::too_many_lines)]
 async fn screen_evm_sender<S: BuildHasher>(
     client: &reqwest::Client,
     pools: &HashMap<Chain, ChainRpcPool, S>,
@@ -287,6 +289,7 @@ async fn tron_blacklist_once(
     decode_abi_bool(hex_word)
 }
 
+#[allow(clippy::too_many_lines)]
 async fn screen_ton_sender<S: BuildHasher>(
     client: &reqwest::Client,
     pools: &HashMap<Chain, ChainRpcPool, S>,

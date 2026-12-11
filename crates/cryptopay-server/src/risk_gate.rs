@@ -292,7 +292,10 @@ pub async fn evaluate_deposit_risk(
                     onchain.commercial_kyt_score = Some(rep.risk_score_0_100);
                 }
                 Err(_) if state.risk_config.fail_closed_on_screening_outage => {
-                    sources.push(format!("commercial_kyt_unavailable:{}", creds.kind.as_str()));
+                    sources.push(format!(
+                        "commercial_kyt_unavailable:{}",
+                        creds.kind.as_str()
+                    ));
                     onchain.onchain_screening_degraded = true;
                 }
                 Err(_) => {}
