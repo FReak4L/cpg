@@ -7,6 +7,13 @@
 
 BEGIN;
 
+-- 0. Add audited manual override columns to `sweep_jobs` so explicitly approved Yellow (30..=59,
+--    non-hard-veto) invoices can be released into active sweep states without lowering `risk_score`.
+ALTER TABLE sweep_jobs
+    ADD COLUMN IF NOT EXISTS manual_override_approved BOOLEAN NOT NULL DEFAULT FALSE,
+    ADD COLUMN IF NOT EXISTS manual_override_by TEXT,
+    ADD COLUMN IF NOT EXISTS manual_override_note TEXT;
+
 -- 1. Upgrade `forbid_quarantined_sweep_job()` to lock `invoices` with `FOR SHARE` and enforce
 --    full Airlock Zero-Taint invariants on every active `sweep_jobs` INSERT/UPDATE.
 CREATE OR REPLACE FUNCTION forbid_quarantined_sweep_job()
@@ -23,6 +30,7 @@ DECLARE
     inv_asset           TEXT;
     inv_deposit_address TEXT;
     inv_hd_index        INTEGER;
+    has_hard_veto       BOOLEAN;
     has_tainted_rel     BOOLEAN;
     has_tainted_addr    BOOLEAN;
 BEGIN
@@ -73,9 +81,40 @@ BEGIN
                 NEW.invoice_id, NEW.status;
         END IF;
 
-        IF COALESCE(inv_risk_score, 0) >= 30 THEN
-            RAISE EXCEPTION 'sweep_jobs zero-taint violation: invoice % risk_score=% (>=30) cannot enter active sweep status %',
+        IF COALESCE(inv_risk_score, 0) >= 60 THEN
+            RAISE EXCEPTION 'sweep_jobs zero-taint violation: invoice % risk_score=% (>=60) cannot enter active sweep status %',
                 NEW.invoice_id, inv_risk_score, NEW.status;
+        ELSIF COALESCE(inv_risk_score, 0) >= 30 THEN
+            IF NOT (
+                NEW.manual_override_approved = TRUE
+                AND NEW.manual_override_by IS NOT NULL
+                AND btrim(NEW.manual_override_by) <> ''
+                AND NEW.manual_override_note IS NOT NULL
+                AND btrim(NEW.manual_override_note) <> ''
+            ) THEN
+                RAISE EXCEPTION 'sweep_jobs zero-taint violation: invoice % risk_score=% (>=30) cannot enter active sweep status % without audited manual override',
+                    NEW.invoice_id, inv_risk_score, NEW.status;
+            END IF;
+        END IF;
+
+        -- Reject if the invoice (or its parent / Delta Top-Up children) has any hard_veto assessment,
+        -- even when manual_override_approved = TRUE.
+        SELECT EXISTS (
+            SELECT 1
+              FROM risk_assessments ra
+             WHERE ra.invoice_id IN (
+                       SELECT NEW.invoice_id
+                       UNION ALL
+                       SELECT inv_parent_id WHERE inv_parent_id IS NOT NULL
+                       UNION ALL
+                       SELECT child.id FROM invoices child WHERE child.parent_invoice_id = NEW.invoice_id
+                   )
+               AND ra.hard_veto = TRUE
+        ) INTO has_hard_veto;
+
+        IF has_hard_veto THEN
+            RAISE EXCEPTION 'sweep_jobs zero-taint violation: invoice % has hard_veto risk assessment and cannot enter active sweep status %',
+                NEW.invoice_id, NEW.status;
         END IF;
 
         -- Reject if parent invoice or any Delta Top-Up child invoice is quarantined, burned, or reorged.
@@ -142,6 +181,14 @@ BEGIN
     RETURN NEW;
 END;
 $$;
+
+DROP TRIGGER IF EXISTS trg_forbid_quarantined_sweep_job ON sweep_jobs;
+CREATE TRIGGER trg_forbid_quarantined_sweep_job
+    BEFORE INSERT OR UPDATE OF invoice_id, chain, asset, source_address, destination_address, derivation_index, status,
+        manual_override_approved, manual_override_by, manual_override_note
+    ON sweep_jobs
+    FOR EACH ROW
+    EXECUTE FUNCTION forbid_quarantined_sweep_job();
 
 -- 2. Add 5 missing Foreign Key indexes + partial tainted-address index for O(log N) trigger checks.
 CREATE INDEX IF NOT EXISTS idx_invoices_payment_link_id

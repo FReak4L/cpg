@@ -794,6 +794,15 @@ async fn submit_checkout_txid(
             let reloaded = repo::get_invoice_by_id(&state.pool, &invoice_id)
                 .await?
                 .ok_or(ServerError::NotFound)?;
+            if matches!(
+                reloaded.status.as_str(),
+                "quarantined_aml_hold" | "reorged_hold"
+            ) || reloaded.airlock_status == "quarantined_burned"
+            {
+                return Err(ServerError::Conflict(
+                    "invoice is held for AML quarantine or reorg review",
+                ));
+            }
             if reloaded.parsed_state()?.is_settled() || reloaded.status == "underpaid" {
                 return Ok(Json(build_checkout_snapshot(&state, reloaded).await?));
             }

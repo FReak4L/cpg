@@ -1232,13 +1232,16 @@ pub async fn settle_transfer_with_risk_tx(
         && let Some(parent) = parent_opt
         && parent.parsed_state()? == InvoiceState::Underpaid
     {
+        let effective_child_score = inv.risk_score.unwrap_or(0).max(i16::from(verdict.score));
+        let effective_child_clean = verdict.band.is_clean_for_sweep() && effective_child_score < 30;
         auto_settle_delta_parent_tx(
             &mut tx,
             keys,
             &parent,
             chain_tx_id,
             transfer,
-            verdict,
+            effective_child_score,
+            effective_child_clean,
             new_total,
             incremental_overpaid,
             eff_price,
@@ -1281,7 +1284,8 @@ async fn auto_settle_delta_parent_tx(
     parent: &InvoiceRow,
     child_chain_tx_id: i64,
     child_transfer: &IncomingSettlement,
-    verdict: &RiskVerdict,
+    effective_child_score: i16,
+    effective_child_clean: bool,
     child_received: u128,
     child_overpaid_already_booked: u128,
     eff_price: u128,
@@ -1320,7 +1324,7 @@ async fn auto_settle_delta_parent_tx(
         maybe_issue_receipt(keys, parent, &parent.id, child_transfer, p_state, combined)?;
     let p_airlock = if parent.airlock_status == "quarantined_burned" {
         "quarantined_burned"
-    } else if verdict.band.is_clean_for_sweep() && parent.risk_score.unwrap_or(0) < 30 {
+    } else if effective_child_clean && parent.risk_score.unwrap_or(0) < 30 {
         "clean_ready_to_sweep"
     } else {
         "pending_screening"
@@ -1337,7 +1341,7 @@ async fn auto_settle_delta_parent_tx(
     .bind(combined.to_string())
     .bind(p_airlock)
     .bind(&p_receipt)
-    .bind(i16::from(verdict.score))
+    .bind(effective_child_score)
     .execute(&mut **tx)
     .await?;
 

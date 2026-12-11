@@ -16,7 +16,9 @@ use cryptopay_crypto::{
 };
 use cryptopay_risk::{RiskBand, RiskVerdict, ThreatBloom};
 use cryptopay_server::auto_sweep::{
-    AutoSweepConfig, claim_next_runnable_sweep_job, enqueue_eligible_clean_invoices_once,
+    AutoSweepConfig, EnqueueSweepOutcome, PreSweepGateDecision, claim_next_runnable_sweep_job,
+    enqueue_clean_sweep_job, enqueue_eligible_clean_invoices_once, release_manual_review_sweep_job,
+    run_secondary_kyt_presweep_gate,
 };
 use cryptopay_server::guards::{
     GcraRateLimiter, NegativeTxidCache, SseConnectionTracker, TxidSingleflight,
@@ -147,6 +149,7 @@ ton_addresses = ["{ton_air}"]
     let dummy_phc = argon2_gate.hash_password(&dummy_secret).await.unwrap();
     let mut risk_config =
         RiskRuntimeConfig::production_default(vec![], Zeroizing::new(rand_32()), dummy_phc);
+    risk_config.enable_live_onchain_screening = false;
     risk_config.goplus_base_url = None;
 
     let (sse_tx, _) = broadcast::channel(64);
@@ -399,6 +402,98 @@ async fn stress_01_for_share_blocks_concurrent_quarantine_vs_sweep_insert() {
     assert_eq!(
         active_tainted_jobs, 0,
         "ZERO quarantined/burned invoices may EVER have an active sweep_jobs row!"
+    );
+
+    // Deterministic PG16 lock-wait proof (`FOR SHARE` blocks on `FOR NO KEY UPDATE`):
+    // TX1 opens a transaction, executes `UPDATE invoices SET status = 'quarantined_aml_hold',
+    // airlock_status = 'quarantined_burned'`, and signals TX2 via a channel; TX2 starts
+    // `INSERT INTO sweep_jobs(..., status='queued')` and MUST remain blocked for >150ms until
+    // TX1 commits, then IMMEDIATELY fail with the DB trigger error!
+    let (det_inv_id, det_addr, det_exp, det_hd_idx) =
+        create_hd_invoice(&state, Chain::Base, Asset::Usdc, 5_000, "s01-det-lock").await;
+    let det_t = make_transfer(Chain::Base, Asset::Usdc, CLEAN_SENDER, &det_addr, det_exp);
+    let det_out = repo::settle_transfer_with_risk_tx(
+        &pool,
+        &state.keys,
+        &det_inv_id,
+        &det_t,
+        &clean_verdict,
+        &[],
+        None,
+    )
+    .await
+    .expect("deterministic lock fixture settlement failed");
+    assert_eq!(det_out.invoice.status, "confirmed");
+    assert_eq!(det_out.invoice.airlock_status, "clean_ready_to_sweep");
+
+    let (locked_tx, locked_rx) = tokio::sync::oneshot::channel::<()>();
+    let (commit_tx, commit_rx) = tokio::sync::oneshot::channel::<()>();
+
+    let pool_tx1 = pool.clone();
+    let inv_tx1 = det_inv_id.clone();
+    let tx1_handle = tokio::spawn(async move {
+        let mut tx1 = pool_tx1.begin().await.expect("TX1 begin failed");
+        sqlx::query(
+            "UPDATE invoices \
+             SET status = 'quarantined_aml_hold', \
+                 airlock_status = 'quarantined_burned', \
+                 risk_score = 95, \
+                 updated_at = NOW() \
+             WHERE id = $1",
+        )
+        .bind(&inv_tx1)
+        .execute(&mut *tx1)
+        .await
+        .expect("TX1 quarantine UPDATE failed");
+        locked_tx.send(()).expect("TX1 failed to signal TX2");
+        commit_rx.await.expect("TX1 commit signal dropped");
+        tx1.commit().await.expect("TX1 commit failed");
+    });
+
+    locked_rx.await.expect("failed waiting for TX1 lock");
+
+    let pool_tx2 = pool.clone();
+    let inv_tx2 = det_inv_id.clone();
+    let addr_tx2 = det_addr.clone();
+    let exp_tx2 = det_exp.to_string();
+    let mut tx2_handle = tokio::spawn(async move {
+        sqlx::query(
+            "INSERT INTO sweep_jobs \
+                (invoice_id, chain, asset, source_address, destination_address, \
+                 derivation_index, amount_atomic, gas_bps, status) \
+             VALUES ($1, 'base', 'USDC', $2, $3, $4, $5::numeric, 50, 'queued')",
+        )
+        .bind(&inv_tx2)
+        .bind(&addr_tx2)
+        .bind(COLD_VAULT_EVM)
+        .bind(det_hd_idx)
+        .bind(&exp_tx2)
+        .execute(&pool_tx2)
+        .await
+    });
+
+    let early = tokio::time::timeout(Duration::from_millis(150), &mut tx2_handle).await;
+    assert!(
+        early.is_err(),
+        "TX2 sweep_jobs INSERT MUST block on TX1 FOR NO KEY UPDATE (proving FOR SHARE lock wait), completed early: {early:?}"
+    );
+
+    commit_tx.send(()).expect("failed to signal TX1 commit");
+    tx1_handle.await.expect("TX1 panicked");
+
+    let tx2_res = tokio::time::timeout(Duration::from_secs(3), tx2_handle)
+        .await
+        .expect("TX2 did not complete promptly after TX1 commit")
+        .expect("TX2 panicked");
+    let tx2_err = tx2_res
+        .expect_err("TX2 sweep_jobs INSERT MUST fail with DB trigger error after TX1 commit");
+    assert!(
+        !is_pg_deadlock(&tx2_err),
+        "TX2 must fail with zero-taint trigger error, not deadlock: {tx2_err}"
+    );
+    assert!(
+        tx2_err.to_string().contains("zero-taint violation"),
+        "expected zero-taint trigger rejection for TX2, got: {tx2_err}"
     );
 }
 
@@ -766,15 +861,6 @@ async fn stress_05_32_concurrent_workers_skip_locked_zero_double_claim() {
     };
     let state = build_stress_state(pool.clone()).await;
 
-    // Retire any stale prior-run Arbitrum fixtures so assertions are strictly scoped to this run.
-    sqlx::query(
-        "UPDATE sweep_jobs SET status = 'failed', last_error = 'prior_stress_cleanup' \
-         WHERE chain = 'arbitrum' AND status IN ('queued', 'prescreening')",
-    )
-    .execute(&pool)
-    .await
-    .unwrap();
-
     let clean_verdict = RiskVerdict {
         score: 0,
         band: RiskBand::Green,
@@ -888,7 +974,7 @@ async fn stress_05_32_concurrent_workers_skip_locked_zero_double_claim() {
         h.await.expect("claim worker panicked");
     }
 
-    // Verify ZERO double-claims and exact 1-to-1 coverage of all 24 jobs!
+    // Verify ZERO double-claims globally and exact 1-to-1 coverage of all 24 jobs created by this test!
     let claimed_vec = claimed_all.lock().await.clone();
     let expected_set: HashSet<i64> = job_ids.iter().copied().collect();
     let mut seen_set = HashSet::with_capacity(claimed_vec.len());
@@ -898,8 +984,13 @@ async fn stress_05_32_concurrent_workers_skip_locked_zero_double_claim() {
             "DOUBLE CLAIM DETECTED on sweep_job_id={id}!"
         );
     }
+    let claimed_for_test: HashSet<i64> = seen_set
+        .iter()
+        .copied()
+        .filter(|id| expected_set.contains(id))
+        .collect();
     assert_eq!(
-        seen_set, expected_set,
+        claimed_for_test, expected_set,
         "all 24 jobs must be claimed exactly once across 32 concurrent workers"
     );
 
@@ -925,6 +1016,524 @@ async fn stress_05_32_concurrent_workers_skip_locked_zero_double_claim() {
         "UPDATE sweep_jobs SET status = 'failed', last_error = 'stress_05_cleanup' WHERE id = ANY($1)",
     )
     .bind(&job_ids)
+    .execute(&pool)
+    .await
+    .unwrap();
+}
+
+#[tokio::test]
+async fn stress_06_manual_override_queue_recovery_delta_taint_and_amount_reconcile() {
+    let _guard = suite_lock().lock().await;
+    let Some(pool) = connect_db_or_skip().await else {
+        return;
+    };
+    let state = build_stress_state(pool.clone()).await;
+    let cfg = AutoSweepConfig {
+        enabled: true,
+        daily_velocity_cap_usd_cents: 100_000_000,
+        ..AutoSweepConfig::default()
+    };
+    let green_verdict = RiskVerdict {
+        score: 0,
+        band: RiskBand::Green,
+        hard_veto: false,
+        reasons: vec![],
+    };
+
+    // --- Part A: Yellow (30..=59, non-hard-veto) manual override + Orange/hard_veto denial ---
+    let (yel_inv_id, yel_addr, yel_exp, _yel_hd) =
+        create_hd_invoice(&state, Chain::Bsc, Asset::Usdc, 5_000, "s06-yellow-ovr").await;
+    let yel_tx = make_transfer(Chain::Bsc, Asset::Usdc, CLEAN_SENDER, &yel_addr, yel_exp);
+    repo::settle_transfer_with_risk_tx(
+        &pool,
+        &state.keys,
+        &yel_inv_id,
+        &yel_tx,
+        &green_verdict,
+        &[],
+        None,
+    )
+    .await
+    .expect("green settle for yellow override fixture failed");
+    let EnqueueSweepOutcome::Queued {
+        job_id: yel_job_id, ..
+    } = enqueue_clean_sweep_job(
+        &pool,
+        &yel_inv_id,
+        COLD_VAULT_EVM,
+        0,
+        100_000,
+        50_000_000,
+        &cfg,
+    )
+    .await
+    .expect("enqueue yellow override fixture failed")
+    else {
+        panic!("expected Queued");
+    };
+
+    // Elevate invoice to Yellow (45) + pending_screening and hold sweep_job via claim_next_runnable_sweep_job!
+    sqlx::query(
+        "UPDATE invoices SET risk_score = 45, airlock_status = 'pending_screening' WHERE id = $1",
+    )
+    .bind(&yel_inv_id)
+    .execute(&pool)
+    .await
+    .unwrap();
+    sqlx::query("UPDATE sweep_jobs SET soak_until = NOW() - INTERVAL '1 second' WHERE id = $1")
+        .bind(yel_job_id)
+        .execute(&pool)
+        .await
+        .unwrap();
+
+    // Claiming MUST cleanly transition the Yellow/pending_screening job to failed (`yellow_manual_review_hold:persisted_score`)!
+    let claimed_none = claim_next_runnable_sweep_job(&pool, Chain::Bsc)
+        .await
+        .expect("claim on yellow held job must not error");
+    assert!(
+        claimed_none.is_none() || claimed_none.as_ref().is_some_and(|j| j.id != yel_job_id),
+        "unapproved Yellow job must not be claimed"
+    );
+    let (held_status, held_err): (String, Option<String>) =
+        sqlx::query_as("SELECT status, last_error FROM sweep_jobs WHERE id = $1")
+            .bind(yel_job_id)
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+    assert_eq!(held_status, "failed");
+    assert_eq!(
+        held_err.as_deref(),
+        Some("yellow_manual_review_hold:persisted_score")
+    );
+
+    // Operator releases the Yellow hold via `release_manual_review_sweep_job`!
+    release_manual_review_sweep_job(
+        &pool,
+        yel_job_id,
+        "compliance_alice",
+        "verified source of funds with buyer KYC",
+        &cfg,
+    )
+    .await
+    .expect("release_manual_review_sweep_job must succeed for non-hard-veto Yellow invoice");
+
+    // Invoice keeps risk_score=45 (never lowered!) while airlock_status becomes clean_ready_to_sweep.
+    let yel_inv_after = repo::get_invoice_by_id(&pool, &yel_inv_id)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(yel_inv_after.risk_score, Some(45));
+    assert_eq!(yel_inv_after.airlock_status, "clean_ready_to_sweep");
+
+    // Claiming & presweep gate MUST honor the audited Yellow override and advance to `signing`!
+    let claimed_yel = claim_next_runnable_sweep_job(&pool, Chain::Bsc)
+        .await
+        .unwrap()
+        .expect("released Yellow override job must be claimable");
+    assert_eq!(claimed_yel.id, yel_job_id);
+    assert!(claimed_yel.manual_override_approved);
+    let gate_yel = run_secondary_kyt_presweep_gate(&state, &claimed_yel)
+        .await
+        .expect("presweep gate failed for overridden Yellow job");
+    assert_eq!(
+        gate_yel,
+        PreSweepGateDecision::ApprovedForSigning { job_id: yel_job_id }
+    );
+
+    // Negative control: Even with `manual_override_approved = TRUE`, a newly-elevated late OFAC hit
+    // (`>= 60` / hard_veto) during secondary KYT screening MUST STILL quarantine & abort!
+    let late_sanctioned_sender = format!("0x{}", hex::encode(&rand_32()[..20]));
+    let (ovr_late_inv, ovr_late_addr, ovr_late_exp, _) =
+        create_hd_invoice(&state, Chain::Bsc, Asset::Usdc, 5_000, "s06-ovr-late-ofac").await;
+    let ovr_late_tx = make_transfer(
+        Chain::Bsc,
+        Asset::Usdc,
+        &late_sanctioned_sender,
+        &ovr_late_addr,
+        ovr_late_exp,
+    );
+    repo::settle_transfer_with_risk_tx(
+        &pool,
+        &state.keys,
+        &ovr_late_inv,
+        &ovr_late_tx,
+        &green_verdict,
+        &[],
+        None,
+    )
+    .await
+    .unwrap();
+    let EnqueueSweepOutcome::Queued {
+        job_id: ovr_late_job,
+        ..
+    } = enqueue_clean_sweep_job(
+        &pool,
+        &ovr_late_inv,
+        COLD_VAULT_EVM,
+        0,
+        100_000,
+        50_000_000,
+        &cfg,
+    )
+    .await
+    .unwrap()
+    else {
+        panic!("expected ovr_late_job queued");
+    };
+    sqlx::query(
+        "UPDATE invoices SET risk_score = 45, airlock_status = 'pending_screening' WHERE id = $1",
+    )
+    .bind(&ovr_late_inv)
+    .execute(&pool)
+    .await
+    .unwrap();
+    sqlx::query("UPDATE sweep_jobs SET status = 'failed', last_error = 'yellow_manual_review_hold:score=45', soak_until = NOW() - INTERVAL '1 second' WHERE id = $1")
+        .bind(ovr_late_job)
+        .execute(&pool)
+        .await
+        .unwrap();
+    release_manual_review_sweep_job(
+        &pool,
+        ovr_late_job,
+        "compliance_alice",
+        "approved before late sanctions hit",
+        &cfg,
+    )
+    .await
+    .unwrap();
+    sqlx::query(
+        "INSERT INTO threat_addresses (chain_family, address_norm, category, source) \
+         VALUES ('evm', $1, 'ofac', 'stress_06_late_hit')",
+    )
+    .bind(late_sanctioned_sender.to_ascii_lowercase())
+    .execute(&pool)
+    .await
+    .unwrap();
+    let claimed_ovr_late = claim_next_runnable_sweep_job(&pool, Chain::Bsc)
+        .await
+        .unwrap()
+        .expect("should claim released job before late screening");
+    assert_eq!(claimed_ovr_late.id, ovr_late_job);
+    let gate_ovr_late = run_secondary_kyt_presweep_gate(&state, &claimed_ovr_late)
+        .await
+        .unwrap();
+    assert!(
+        matches!(
+            gate_ovr_late,
+            PreSweepGateDecision::AbortedQuarantine { job_id, score, .. }
+                if job_id == ovr_late_job && score >= 80
+        ),
+        "late >=60/OFAC hit MUST still abort even when manual_override_approved = TRUE, got: {gate_ovr_late:?}"
+    );
+
+    // Negative control: Orange (`score = 65`) CANNOT pass DB trigger even with `manual_override_approved = TRUE`!
+    let (ora_inv_id, ora_addr, ora_exp, ora_hd) =
+        create_hd_invoice(&state, Chain::Bsc, Asset::Usdc, 5_000, "s06-orange-deny").await;
+    let ora_tx = make_transfer(Chain::Bsc, Asset::Usdc, CLEAN_SENDER, &ora_addr, ora_exp);
+    repo::settle_transfer_with_risk_tx(
+        &pool,
+        &state.keys,
+        &ora_inv_id,
+        &ora_tx,
+        &green_verdict,
+        &[],
+        None,
+    )
+    .await
+    .unwrap();
+    sqlx::query("UPDATE invoices SET risk_score = 65 WHERE id = $1")
+        .bind(&ora_inv_id)
+        .execute(&pool)
+        .await
+        .unwrap();
+    let ora_err = sqlx::query(
+        "INSERT INTO sweep_jobs \
+            (invoice_id, chain, asset, source_address, destination_address, derivation_index, \
+             amount_atomic, gas_bps, status, manual_override_approved, manual_override_by, manual_override_note) \
+         VALUES ($1, 'bsc', 'USDC', $2, $3, $4, $5::numeric, 50, 'queued', TRUE, 'admin', 'force attempt')",
+    )
+    .bind(&ora_inv_id)
+    .bind(&ora_addr)
+    .bind(COLD_VAULT_EVM)
+    .bind(ora_hd)
+    .bind(ora_exp.to_string())
+    .execute(&pool)
+    .await
+    .expect_err("risk_score >= 60 MUST be rejected even with manual_override_approved = TRUE");
+    assert!(ora_err.to_string().contains("zero-taint violation"));
+
+    // Negative control: Yellow (`score = 45`) with a `hard_veto = TRUE` risk assessment CANNOT pass even with override!
+    let (hv_inv_id, hv_addr, hv_exp, hv_hd) =
+        create_hd_invoice(&state, Chain::Bsc, Asset::Usdc, 5_000, "s06-hardveto-deny").await;
+    let hv_tx = make_transfer(Chain::Bsc, Asset::Usdc, CLEAN_SENDER, &hv_addr, hv_exp);
+    repo::settle_transfer_with_risk_tx(
+        &pool,
+        &state.keys,
+        &hv_inv_id,
+        &hv_tx,
+        &green_verdict,
+        &[],
+        None,
+    )
+    .await
+    .unwrap();
+    sqlx::query("UPDATE invoices SET risk_score = 45 WHERE id = $1")
+        .bind(&hv_inv_id)
+        .execute(&pool)
+        .await
+        .unwrap();
+    sqlx::query(
+        "INSERT INTO risk_assessments (invoice_id, phase, chain, sender_address, score, band, hard_veto, reasons_json, sources_json) \
+         VALUES ($1, 'post_deposit', 'bsc', $2, 45, 'yellow', TRUE, '[\"sanctioned_veto\"]'::jsonb, '[\"test\"]'::jsonb)",
+    )
+    .bind(&hv_inv_id)
+    .bind(CLEAN_SENDER)
+    .execute(&pool)
+    .await
+    .unwrap();
+    let hv_err = sqlx::query(
+        "INSERT INTO sweep_jobs \
+            (invoice_id, chain, asset, source_address, destination_address, derivation_index, \
+             amount_atomic, gas_bps, status, manual_override_approved, manual_override_by, manual_override_note) \
+         VALUES ($1, 'bsc', 'USDC', $2, $3, $4, $5::numeric, 50, 'queued', TRUE, 'admin', 'force veto')",
+    )
+    .bind(&hv_inv_id)
+    .bind(&hv_addr)
+    .bind(COLD_VAULT_EVM)
+    .bind(hv_hd)
+    .bind(hv_exp.to_string())
+    .execute(&pool)
+    .await
+    .expect_err("hard_veto invoice MUST be rejected even with manual_override_approved = TRUE");
+    assert!(hv_err.to_string().contains("zero-taint violation"));
+
+    // --- Part B: Invalidated row (`swept_to_cold`) retires cleanly and NEVER blocks next runnable job ---
+    let (stale_inv, stale_addr, stale_exp, _) =
+        create_hd_invoice(&state, Chain::Bsc, Asset::Usdc, 5_000, "s06-stale-a").await;
+    let (live_inv, live_addr, live_exp, _) =
+        create_hd_invoice(&state, Chain::Bsc, Asset::Usdc, 5_000, "s06-live-b").await;
+    for (id, addr, exp) in [
+        (&stale_inv, &stale_addr, stale_exp),
+        (&live_inv, &live_addr, live_exp),
+    ] {
+        let tx = make_transfer(Chain::Bsc, Asset::Usdc, CLEAN_SENDER, addr, exp);
+        repo::settle_transfer_with_risk_tx(&pool, &state.keys, id, &tx, &green_verdict, &[], None)
+            .await
+            .unwrap();
+    }
+    let EnqueueSweepOutcome::Queued {
+        job_id: stale_job_id,
+        ..
+    } = enqueue_clean_sweep_job(
+        &pool,
+        &stale_inv,
+        COLD_VAULT_EVM,
+        0,
+        100_000,
+        50_000_000,
+        &cfg,
+    )
+    .await
+    .unwrap()
+    else {
+        panic!("expected stale job queued");
+    };
+    let EnqueueSweepOutcome::Queued {
+        job_id: live_job_id,
+        ..
+    } = enqueue_clean_sweep_job(
+        &pool,
+        &live_inv,
+        COLD_VAULT_EVM,
+        0,
+        100_000,
+        50_000_000,
+        &cfg,
+    )
+    .await
+    .unwrap()
+    else {
+        panic!("expected live job queued");
+    };
+    sqlx::query(
+        "UPDATE sweep_jobs SET soak_until = NOW() - INTERVAL '1 second' WHERE id IN ($1, $2)",
+    )
+    .bind(stale_job_id)
+    .bind(live_job_id)
+    .execute(&pool)
+    .await
+    .unwrap();
+    // Simulate Mode A offline sweep completing invoice A before worker claims!
+    sqlx::query(
+        "UPDATE invoices SET airlock_status = 'swept_to_cold', sweep_tx_hash = $2 WHERE id = $1",
+    )
+    .bind(&stale_inv)
+    .bind(rand_tx_hash())
+    .execute(&pool)
+    .await
+    .unwrap();
+
+    // --- Part D (combined with live_inv): Late Green deposit increases `received_atomic` before presweep ---
+    let late_extra = live_exp / 2;
+    let late_green_tx = make_transfer(
+        Chain::Bsc,
+        Asset::Usdc,
+        CLEAN_SENDER,
+        &live_addr,
+        late_extra,
+    );
+    repo::settle_transfer_with_risk_tx(
+        &pool,
+        &state.keys,
+        &live_inv,
+        &late_green_tx,
+        &green_verdict,
+        &[],
+        None,
+    )
+    .await
+    .expect("late green overpayment failed");
+
+    // Single claim call MUST retire `stale_job_id` as `already_swept_mode_a` AND claim `live_job_id`!
+    let claimed_live = claim_next_runnable_sweep_job(&pool, Chain::Bsc)
+        .await
+        .expect("claim must skip/retire Mode-A swept job cleanly without error")
+        .expect("claim must immediately return live_job_id");
+    assert_eq!(claimed_live.id, live_job_id);
+    let (stale_st, stale_err): (String, Option<String>) =
+        sqlx::query_as("SELECT status, last_error FROM sweep_jobs WHERE id = $1")
+            .bind(stale_job_id)
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+    assert_eq!(stale_st, "failed");
+    assert_eq!(stale_err.as_deref(), Some("already_swept_mode_a"));
+
+    // Presweep gate MUST reconcile `sweep_jobs.amount_atomic` with updated `invoices.received_atomic`!
+    let gate_live = run_secondary_kyt_presweep_gate(&state, &claimed_live)
+        .await
+        .expect("presweep gate failed for late-overpaid green job");
+    assert_eq!(
+        gate_live,
+        PreSweepGateDecision::ApprovedForSigning {
+            job_id: live_job_id
+        }
+    );
+    let reconciled_amt: String =
+        sqlx::query_scalar("SELECT amount_atomic::text FROM sweep_jobs WHERE id = $1")
+            .bind(live_job_id)
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+    assert_eq!(
+        reconciled_amt,
+        (live_exp + late_extra).to_string(),
+        "presweep gate MUST reconcile sweep_jobs.amount_atomic to full received_atomic"
+    );
+
+    // --- Part C: Yellow partial + Green completion on Delta Top-Up child NEVER promotes parent to clean ---
+    let (p_id, p_addr, p_exp, _) =
+        create_hd_invoice(&state, Chain::Ethereum, Asset::Usdc, 10_000, "s06-delta-yg").await;
+    let p_partial = make_transfer(
+        Chain::Ethereum,
+        Asset::Usdc,
+        CLEAN_SENDER,
+        &p_addr,
+        (p_exp * 50) / 100,
+    );
+    let p_under = repo::settle_transfer_with_risk_tx(
+        &pool,
+        &state.keys,
+        &p_id,
+        &p_partial,
+        &green_verdict,
+        &[],
+        None,
+    )
+    .await
+    .unwrap();
+    let c_id = p_under
+        .delta_topup_invoice_id
+        .expect("must spawn delta child");
+    let c_row = repo::get_invoice_by_id(&pool, &c_id)
+        .await
+        .unwrap()
+        .unwrap();
+    let c_addr = c_row.deposit_address.unwrap();
+    let c_exp: u128 = c_row.expected_atomic.unwrap().parse().unwrap();
+
+    // Child receives 50% Yellow partial (stays underpaid, risk_score = 45)
+    let yellow_verdict = RiskVerdict {
+        score: 45,
+        band: RiskBand::Yellow,
+        hard_veto: false,
+        reasons: vec!["yellow_partial_on_delta_child".to_owned()],
+    };
+    let c_part1 = make_transfer(
+        Chain::Ethereum,
+        Asset::Usdc,
+        CLEAN_SENDER,
+        &c_addr,
+        c_exp / 2,
+    );
+    let c_out1 = repo::settle_transfer_with_risk_tx(
+        &pool,
+        &state.keys,
+        &c_id,
+        &c_part1,
+        &yellow_verdict,
+        &[],
+        None,
+    )
+    .await
+    .unwrap();
+    assert_eq!(c_out1.invoice.status, "underpaid");
+    assert_eq!(c_out1.invoice.risk_score, Some(45));
+
+    // Child receives remaining 50% Green completion (score = 0)
+    let c_part2 = make_transfer(
+        Chain::Ethereum,
+        Asset::Usdc,
+        CLEAN_SENDER,
+        &c_addr,
+        c_exp - (c_exp / 2),
+    );
+    let c_out2 = repo::settle_transfer_with_risk_tx(
+        &pool,
+        &state.keys,
+        &c_id,
+        &c_part2,
+        &green_verdict,
+        &[],
+        None,
+    )
+    .await
+    .unwrap();
+    assert_eq!(c_out2.invoice.status, "confirmed");
+    assert_eq!(c_out2.invoice.risk_score, Some(45));
+
+    // Parent MUST auto-settle while preserving worst-case risk_score = 45 and `pending_screening`!
+    let p_final = repo::get_invoice_by_id(&pool, &p_id)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(p_final.status, "confirmed");
+    assert_eq!(
+        p_final.airlock_status, "pending_screening",
+        "Yellow partial + Green completion on delta child MUST NEVER promote parent to clean_ready_to_sweep"
+    );
+    assert_eq!(
+        p_final.risk_score,
+        Some(45),
+        "parent MUST inherit child's persisted worst-case risk_score=45"
+    );
+
+    // Strictly scoped cleanup of this test's fixtures.
+    let cleanup_jobs = vec![yel_job_id, stale_job_id, live_job_id];
+    sqlx::query(
+        "UPDATE sweep_jobs SET status = 'failed', last_error = 'stress_06_cleanup' WHERE id = ANY($1)",
+    )
+    .bind(&cleanup_jobs)
     .execute(&pool)
     .await
     .unwrap();
