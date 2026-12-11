@@ -1057,9 +1057,14 @@ pub async fn settle_transfer_with_risk_tx(
         .and_then(|v| v.as_str().map(str::to_owned))
         .unwrap_or_else(|| "confirmed".to_owned());
 
-    // Scores below 60 clear AML screening and are eligible for sweep.
+    // ONLY Green (`0..=29`) scores clear automatically into `clean_ready_to_sweep`.
+    // Yellow (`30..=59`) step-up deposits stay in `pending_screening` and NEVER sweep silently!
     let next_airlock_status = if next_state.is_settled() {
-        "clean_ready_to_sweep"
+        if verdict.band.is_clean_for_sweep() {
+            "clean_ready_to_sweep"
+        } else {
+            "pending_screening"
+        }
     } else {
         inv.airlock_status.as_str()
     };

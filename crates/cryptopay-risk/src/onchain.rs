@@ -30,13 +30,17 @@ pub struct OnChainScreenResult {
     pub is_ton_scam: bool,
     pub sender_tx_count: Option<u64>,
     pub checked_sources: Vec<String>,
+    /// True when any required sanctions or stablecoin issuer-freeze probe failed (partial RPC outage).
+    #[serde(default)]
+    pub required_checks_degraded: bool,
 }
 
 impl OnChainScreenResult {
-    /// Returns `true` when ZERO on-chain screening sources responded (network/RPC outage or invalid address),
-    /// feeding `OnChainRiskSignals::onchain_screening_degraded` so the risk engine fails SAFE instead of `Green/0`!
+    /// Returns `true` when ZERO on-chain screening sources responded OR any required sanctions /
+    /// issuer-freeze probe failed, feeding `OnChainRiskSignals::onchain_screening_degraded` so the
+    /// risk engine fails CLOSED instead of silently clearing into Cold Vault!
     pub fn all_critical_checks_failed(&self) -> bool {
-        self.checked_sources.is_empty()
+        self.checked_sources.is_empty() || self.required_checks_degraded
     }
 }
 
@@ -158,18 +162,25 @@ async fn screen_evm_sender<S: BuildHasher>(
         if hit {
             out.is_sanctioned = true;
         }
+    } else {
+        out.required_checks_degraded = true;
     }
+    let has_eth_pool = pools.contains_key(&Chain::Ethereum);
     if let Some(hit) = tether_l1_res {
         out.checked_sources.push("eth_usdt_blacklist".to_owned());
         if hit {
             out.is_token_frozen = true;
         }
+    } else if has_eth_pool {
+        out.required_checks_degraded = true;
     }
     if let Some(hit) = circle_l1_res {
         out.checked_sources.push("eth_usdc_blacklist".to_owned());
         if hit {
             out.is_token_frozen = true;
         }
+    } else if has_eth_pool {
+        out.required_checks_degraded = true;
     }
     if let Some(hit) = native_circle_res {
         out.checked_sources
@@ -177,6 +188,8 @@ async fn screen_evm_sender<S: BuildHasher>(
         if hit {
             out.is_token_frozen = true;
         }
+    } else if !matches!(chain, Chain::Ethereum | Chain::Bsc) && pools.contains_key(&chain) {
+        out.required_checks_degraded = true;
     }
     out.sender_tx_count = nonce_res;
     out
@@ -246,6 +259,8 @@ async fn screen_tron_sender<S: BuildHasher>(
     }
     if any_ok && any_true {
         out.is_token_frozen = true;
+    } else if !any_ok {
+        out.required_checks_degraded = true;
     }
     out
 }
@@ -365,12 +380,16 @@ async fn screen_ton_sender<S: BuildHasher>(
     };
 
     let (tonapi_res, toncenter_res) = tokio::join!(tonapi_fut, toncenter_fut);
+    let has_tonapi = pool.providers.iter().any(|p| p.name.contains("tonapi"));
+    let has_toncenter = pool.providers.iter().any(|p| p.name.contains("toncenter"));
     if let Some(is_scam) = tonapi_res {
         out.checked_sources
             .push("tonapi_account_reputation".to_owned());
         if is_scam {
             out.is_ton_scam = true;
         }
+    } else if has_tonapi {
+        out.required_checks_degraded = true;
     }
     if let Some(is_frozen) = toncenter_res {
         out.checked_sources
@@ -378,6 +397,8 @@ async fn screen_ton_sender<S: BuildHasher>(
         if is_frozen {
             out.is_token_frozen = true;
         }
+    } else if has_toncenter {
+        out.required_checks_degraded = true;
     }
     out
 }

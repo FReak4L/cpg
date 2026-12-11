@@ -278,17 +278,25 @@ pub async fn evaluate_deposit_risk(
             onchain.goplus_medium_flags = gp.medium_count;
         }
 
-        // 5. Optional Commercial KYT Plugin (ONLY when enabled + above floor + not allowlisted CEX)
+        // 5. Optional Commercial KYT Plugin (ONLY when enabled + above floor + not allowlisted CEX).
+        //    Fails CLOSED into degraded quarantine if enabled KYT errors/times out!
         if should_invoke_commercial_kyt(
             &state.risk_config.kyt_policy,
             usd_cents,
             onchain.verified_cex_sender,
         ) && let Some(ref creds) = *state.kyt_credentials.read().await
-            && let Ok(rep) =
-                query_commercial_kyt(&state.http_client, creds, chain, sender, tx_hash).await
         {
-            sources.push(format!("commercial_kyt:{}", rep.provider));
-            onchain.commercial_kyt_score = Some(rep.risk_score_0_100);
+            match query_commercial_kyt(&state.http_client, creds, chain, sender, tx_hash).await {
+                Ok(rep) => {
+                    sources.push(format!("commercial_kyt:{}", rep.provider));
+                    onchain.commercial_kyt_score = Some(rep.risk_score_0_100);
+                }
+                Err(_) if state.risk_config.fail_closed_on_screening_outage => {
+                    sources.push(format!("commercial_kyt_unavailable:{}", creds.kind.as_str()));
+                    onchain.onchain_screening_degraded = true;
+                }
+                Err(_) => {}
+            }
         }
     }
 
