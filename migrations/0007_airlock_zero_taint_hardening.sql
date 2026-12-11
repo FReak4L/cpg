@@ -42,9 +42,39 @@ BEGIN
         RETURN NEW;
     END IF;
 
-    -- Lock referenced `invoices` row with `FOR SHARE` (strictly conflicts with `FOR NO KEY UPDATE`
-    -- acquired by concurrent `UPDATE invoices SET status = 'quarantined_aml_hold' | 'reorged_hold'`,
-    -- guaranteeing serializable zero-taint arbitration with `trg_abort_sweep_jobs_on_invoice_hold`!).
+    -- Read lightweight routing hint first, then lock the invoice together with its parent,
+    -- Delta Top-Up children, and any peer invoices sharing the same canonical (chain, deposit_address)
+    -- in deterministic ascending `id` order with `FOR SHARE`. Because `FOR SHARE` strictly conflicts
+    -- with `FOR NO KEY UPDATE` acquired by concurrent `UPDATE invoices SET status = 'quarantined_aml_hold'
+    -- | 'reorged_hold'`, this serializes cleanly with `trg_abort_sweep_jobs_on_invoice_hold` without
+    -- deadlocks or shared-address quarantine races.
+    SELECT parent_invoice_id, chain, deposit_address
+      INTO inv_parent_id, inv_chain, inv_deposit_address
+      FROM invoices
+     WHERE id = NEW.invoice_id;
+
+    IF NOT FOUND THEN
+        RAISE EXCEPTION 'sweep_jobs zero-taint violation: invoice % not found', NEW.invoice_id;
+    END IF;
+
+    IF NEW.status <> 'confirmed' THEN
+        PERFORM i.id
+          FROM invoices i
+         WHERE i.id = NEW.invoice_id
+            OR (inv_parent_id IS NOT NULL AND i.id = inv_parent_id)
+            OR i.parent_invoice_id = NEW.invoice_id
+            OR (
+                   inv_chain IS NOT NULL
+                   AND inv_deposit_address IS NOT NULL
+                   AND i.chain = inv_chain
+                   AND i.deposit_address IS NOT NULL
+                   AND canonical_sweep_address(i.chain, i.deposit_address)
+                       = canonical_sweep_address(inv_chain, inv_deposit_address)
+               )
+         ORDER BY i.id ASC
+           FOR SHARE;
+    END IF;
+
     SELECT status, airlock_mode, airlock_status, risk_score, parent_invoice_id,
            chain, asset, deposit_address, hd_derivation_index
       INTO inv_status, inv_airlock_mode, inv_airlock_status, inv_risk_score, inv_parent_id,
@@ -195,7 +225,68 @@ CREATE TRIGGER trg_forbid_quarantined_sweep_job
     FOR EACH ROW
     EXECUTE FUNCTION forbid_quarantined_sweep_job();
 
--- 2. Add 5 missing Foreign Key indexes + partial tainted-address index for O(log N) trigger checks.
+-- 1b. Upgrade `abort_sweep_jobs_on_invoice_hold()` so quarantining, burning, or reorg-holding
+--     an invoice atomically disarms pre-broadcast `sweep_jobs` not only for `NEW.id`, but also
+--     for its parent/Delta Top-Up children AND any peer `sweep_jobs` sharing canonical
+--     `(NEW.chain, canonical_sweep_address(NEW.chain, NEW.deposit_address))`.
+--     Target `sweep_jobs` rows are locked in deterministic ascending `id` order (`FOR UPDATE OF s`)
+--     to guarantee zero deadlocks under simultaneous peer quarantines.
+CREATE OR REPLACE FUNCTION abort_sweep_jobs_on_invoice_hold()
+RETURNS TRIGGER
+LANGUAGE plpgsql
+AS $$
+DECLARE
+    target_status TEXT;
+    target_error  TEXT;
+    job_rec       RECORD;
+BEGIN
+    IF NEW.status = 'quarantined_aml_hold' OR NEW.airlock_status = 'quarantined_burned' THEN
+        target_status := 'aborted_quarantine';
+        target_error := 'invoice quarantined/burned';
+    ELSIF NEW.status = 'reorged_hold' THEN
+        target_status := 'cancelled_reorg';
+        target_error := 'invoice reorged_hold';
+    ELSE
+        RETURN NEW;
+    END IF;
+
+    FOR job_rec IN
+        SELECT s.id
+          FROM sweep_jobs s
+         WHERE s.status IN ('queued', 'prescreening', 'gas_funding', 'signing')
+           AND (
+               s.invoice_id = NEW.id
+               OR (NEW.parent_invoice_id IS NOT NULL AND s.invoice_id = NEW.parent_invoice_id)
+               OR EXISTS (
+                   SELECT 1
+                     FROM invoices child
+                    WHERE child.parent_invoice_id = NEW.id
+                      AND child.id = s.invoice_id
+               )
+               OR (
+                   NEW.chain IS NOT NULL
+                   AND NEW.deposit_address IS NOT NULL
+                   AND s.chain = NEW.chain
+                   AND canonical_sweep_address(s.chain, s.source_address)
+                       = canonical_sweep_address(NEW.chain, NEW.deposit_address)
+               )
+           )
+         ORDER BY s.id ASC
+           FOR UPDATE OF s
+    LOOP
+        UPDATE sweep_jobs
+           SET status = target_status,
+               last_error = COALESCE(last_error, target_error),
+               updated_at = NOW()
+         WHERE id = job_rec.id
+           AND status IN ('queued', 'prescreening', 'gas_funding', 'signing');
+    END LOOP;
+
+    RETURN NEW;
+END;
+$$;
+
+-- 2. Add 5 missing Foreign Key indexes + canonical-address indexes for O(log N) trigger checks.
 CREATE INDEX IF NOT EXISTS idx_invoices_payment_link_id
     ON invoices (payment_link_id);
 
@@ -211,10 +302,18 @@ CREATE INDEX IF NOT EXISTS idx_webhook_outbox_invoice_id
 CREATE INDEX IF NOT EXISTS idx_sweep_jobs_batch_id
     ON sweep_jobs (batch_id);
 
+CREATE INDEX IF NOT EXISTS idx_invoices_canonical_addr
+    ON invoices (chain, canonical_sweep_address(chain, deposit_address))
+    WHERE deposit_address IS NOT NULL;
+
 CREATE INDEX IF NOT EXISTS idx_invoices_tainted_canonical_addr
     ON invoices (chain, canonical_sweep_address(chain, deposit_address))
     WHERE deposit_address IS NOT NULL
       AND (status IN ('quarantined_aml_hold', 'reorged_hold') OR airlock_status = 'quarantined_burned');
+
+CREATE INDEX IF NOT EXISTS idx_sweep_jobs_active_canonical_source
+    ON sweep_jobs (chain, canonical_sweep_address(chain, source_address))
+    WHERE status IN ('queued', 'prescreening', 'gas_funding', 'signing');
 
 INSERT INTO schema_migrations (version)
 VALUES ('0007_airlock_zero_taint_hardening')

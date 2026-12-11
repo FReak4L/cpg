@@ -10,7 +10,10 @@ use std::sync::{Arc, OnceLock};
 use std::time::Duration;
 
 use arc_swap::ArcSwap;
-use cryptopay_chains::{FeeStore, OracleQuote, OracleSnapshot, OracleStore};
+use axum::{Json, Router, routing::post};
+use cryptopay_chains::{
+    ChainRpcPool, FeeStore, OracleQuote, OracleSnapshot, OracleStore, ProviderEndpoint,
+};
 use cryptopay_crypto::{
     Argon2Gate, NonceReplayCache, SplitMasterKek, generate_random_secret_hex, sign_wallet_manifest,
 };
@@ -234,23 +237,36 @@ fn make_transfer(
     to: &str,
     amount_atomic: u128,
 ) -> IncomingSettlement {
+    let (ton_lt, ton_msg_hash) = if chain == Chain::Ton {
+        (Some(55_000_000_000_001_i64), Some(rand_tx_hash()))
+    } else {
+        (None, None)
+    };
+    let contract_address = if asset.is_stablecoin() {
+        Some(
+            cryptopay_types::asset::ALLOWED_RAILS
+                .iter()
+                .find(|r| r.rail.chain == chain && r.rail.asset == asset)
+                .and_then(|r| r.contract)
+                .map_or(BASE_USDC_CONTRACT, |c| c.address)
+                .to_owned(),
+        )
+    } else {
+        None
+    };
     IncomingSettlement {
         chain,
         asset,
         tx_hash: rand_tx_hash(),
         log_index: 0,
-        ton_lt: None,
-        ton_msg_hash: None,
+        ton_lt,
+        ton_msg_hash,
         block_number: 42_000_000,
         block_hash: CANONICAL_BLOCK_HASH.to_owned(),
         block_timestamp: OffsetDateTime::now_utc(),
         from_address: Some(from.to_owned()),
         to_address: to.to_owned(),
-        contract_address: if asset.is_stablecoin() {
-            Some(BASE_USDC_CONTRACT.to_owned())
-        } else {
-            None
-        },
+        contract_address,
         amount_atomic: AtomicAmount(amount_atomic),
         quorum_providers: vec!["stress_rpc_1".to_owned(), "stress_rpc_2".to_owned()],
     }
@@ -2184,7 +2200,7 @@ async fn stress_07_prescreen_dos_green_queue_recovery_and_velocity_hardening() {
         "48h-old Yellow job released today MUST count against today's rolling 24h velocity cap via reserved_at"
     );
 
-    // Strictly scoped cleanup of this test's fixtures.
+    // Strictly scoped cleanup of this test's fixtures (including deferred `next_inv` which has no sweep_job).
     let cleanup_jobs = vec![
         pre_job_id,
         poison_job_id,
@@ -2199,4 +2215,500 @@ async fn stress_07_prescreen_dos_green_queue_recovery_and_velocity_hardening() {
     .execute(&pool)
     .await
     .unwrap();
+    sqlx::query(
+        "UPDATE invoices SET airlock_status = 'swept_to_cold', sweep_tx_hash = $2 WHERE id = $1",
+    )
+    .bind(&next_inv)
+    .bind(rand_tx_hash())
+    .execute(&pool)
+    .await
+    .unwrap();
+}
+
+#[tokio::test]
+async fn stress_08_shared_address_quarantine_race_delta_reorg_and_airlock_pool_producer() {
+    let _guard = suite_lock().lock().await;
+    let Some(pool) = connect_db_or_skip().await else {
+        return;
+    };
+    let state = build_stress_state(pool.clone()).await;
+    let cfg = AutoSweepConfig {
+        enabled: true,
+        daily_velocity_cap_usd_cents: 100_000_000,
+        ..AutoSweepConfig::default()
+    };
+    let green_verdict = RiskVerdict {
+        score: 0,
+        band: RiskBand::Green,
+        hard_veto: false,
+        reasons: vec![],
+    };
+
+    // --- Part A (Finding 1): 12 concurrent races between presweep gate approval on `inv_a` and
+    //     peer quarantine on `inv_b` sharing the same canonical `airlock_pool` deposit address.
+    //     Must NEVER deadlock and NEVER leave `job_a` in `signing` once peer quarantine commits! ---
+    let mut part_a_cleanup_jobs: Vec<i64> = Vec::new();
+    for iter in 0..12_usize {
+        let shared_addr = format!("0x{}", hex::encode(&rand_32()[..20]));
+        let (raw1, _, exp1, _) = create_hd_invoice(
+            &state,
+            Chain::Arbitrum,
+            Asset::Usdc,
+            4_000,
+            &format!("s08-race-a-{iter}"),
+        )
+        .await;
+        let (raw2, _, exp2, _) = create_hd_invoice(
+            &state,
+            Chain::Arbitrum,
+            Asset::Usdc,
+            4_100,
+            &format!("s08-race-b-{iter}"),
+        )
+        .await;
+        // Alternate `inv_a < inv_b` and `inv_a > inv_b` to exercise both ID orderings!
+        let ((inv_a, exp_a), (inv_b, exp_b)) = if (iter % 2 == 0) == (raw1 < raw2) {
+            ((raw1, exp1), (raw2, exp2))
+        } else {
+            ((raw2, exp2), (raw1, exp1))
+        };
+        // Place both invoices in `airlock_pool` sharing the same canonical deposit_address (mixed case on peer).
+        let peer_addr = if iter % 2 == 0 {
+            shared_addr.to_ascii_uppercase().replacen("0X", "0x", 1)
+        } else {
+            shared_addr.clone()
+        };
+        sqlx::query(
+            "UPDATE invoices \
+             SET airlock_mode = 'airlock_pool', deposit_address = $2, hd_derivation_index = NULL \
+             WHERE id = $1",
+        )
+        .bind(&inv_a)
+        .bind(&shared_addr)
+        .execute(&pool)
+        .await
+        .unwrap();
+        sqlx::query(
+            "UPDATE invoices \
+             SET airlock_mode = 'airlock_pool', deposit_address = $2, hd_derivation_index = NULL \
+             WHERE id = $1",
+        )
+        .bind(&inv_b)
+        .bind(&peer_addr)
+        .execute(&pool)
+        .await
+        .unwrap();
+
+        let tx_a = make_transfer(
+            Chain::Arbitrum,
+            Asset::Usdc,
+            CLEAN_SENDER,
+            &shared_addr,
+            exp_a,
+        );
+        let tx_b = make_transfer(
+            Chain::Arbitrum,
+            Asset::Usdc,
+            CLEAN_SENDER,
+            &peer_addr,
+            exp_b,
+        );
+        repo::settle_transfer_with_risk_tx(
+            &pool,
+            &state.keys,
+            &inv_a,
+            &tx_a,
+            &green_verdict,
+            &[],
+            None,
+        )
+        .await
+        .unwrap();
+        repo::settle_transfer_with_risk_tx(
+            &pool,
+            &state.keys,
+            &inv_b,
+            &tx_b,
+            &green_verdict,
+            &[],
+            None,
+        )
+        .await
+        .unwrap();
+
+        let EnqueueSweepOutcome::Queued { job_id: job_a, .. } =
+            enqueue_clean_sweep_job(&pool, &inv_a, COLD_VAULT_EVM, 0, 100_000, 40_000_000, &cfg)
+                .await
+                .unwrap()
+        else {
+            panic!("expected job_a queued in shared-address race iter={iter}");
+        };
+        part_a_cleanup_jobs.push(job_a);
+        sqlx::query("UPDATE sweep_jobs SET soak_until = NOW() - INTERVAL '1 second' WHERE id = $1")
+            .bind(job_a)
+            .execute(&pool)
+            .await
+            .unwrap();
+        let claimed_a = claim_next_runnable_sweep_job(&pool, Chain::Arbitrum)
+            .await
+            .unwrap()
+            .expect("expected job_a claimed");
+        assert_eq!(claimed_a.id, job_a);
+
+        let barrier = Arc::new(Barrier::new(2));
+        let st1 = state.clone();
+        let cfg1 = cfg.clone();
+        let bar1 = barrier.clone();
+        let t_gate = tokio::spawn(async move {
+            bar1.wait().await;
+            run_secondary_kyt_presweep_gate_with_config(&st1, &claimed_a, &cfg1).await
+        });
+        let pool2 = pool.clone();
+        let inv_b_q = inv_b.clone();
+        let bar2 = barrier.clone();
+        let t_quar = tokio::spawn(async move {
+            bar2.wait().await;
+            sqlx::query(
+                "UPDATE invoices \
+                 SET status = 'quarantined_aml_hold', \
+                     airlock_status = 'quarantined_burned', \
+                     risk_score = 100, \
+                     updated_at = NOW() \
+                 WHERE id = $1",
+            )
+            .bind(&inv_b_q)
+            .execute(&pool2)
+            .await
+        });
+
+        let gate_res = t_gate.await.expect("gate task panicked");
+        let quar_res = t_quar.await.expect("quarantine task panicked");
+
+        if let Err(ref err) = quar_res {
+            assert!(
+                !is_pg_deadlock(err),
+                "DEADLOCK detected on peer quarantine iter={iter}: {err:?}"
+            );
+            panic!("peer quarantine failed iter={iter}: {err:?}");
+        }
+        if let Err(ref err) = gate_res {
+            assert!(
+                !err.to_string().contains("40P01") && !err.to_string().contains("deadlock"),
+                "DEADLOCK detected on presweep gate iter={iter}: {err:?}"
+            );
+            panic!("presweep gate returned unexpected error iter={iter}: {err:?}");
+        }
+
+        // Regardless of commit ordering, once peer `inv_b` is quarantined, `job_a` MUST NEVER be `signing`!
+        let final_status: String =
+            sqlx::query_scalar("SELECT status FROM sweep_jobs WHERE id = $1")
+                .bind(job_a)
+                .fetch_one(&pool)
+                .await
+                .unwrap();
+        assert_eq!(
+            final_status, "aborted_quarantine",
+            "iter={iter}: peer shared-address quarantine MUST leave job_a in aborted_quarantine, never signing!"
+        );
+    }
+
+    // --- Part B (Finding 3): Mode B producer MUST discover & enqueue clean TON `airlock_pool` invoices ---
+    let wallets = state.wallets.load();
+    let (ton_inv, _ton_quote) = repo::create_invoice_tx(
+        &pool,
+        &wallets,
+        CreateInvoiceParams {
+            merchant_id: "accsell_airlock_stress".to_owned(),
+            external_order_id: Some(format!("s08-ton-pool-{}", hex::encode(&rand_32()[..8]))),
+            payment_link_id: None,
+            base_usd_cents: UsdCents::new(5_000).unwrap(),
+            initial_rail: Some((
+                PaymentRail {
+                    chain: Chain::Ton,
+                    asset: Asset::Usdt,
+                },
+                1_000_000,
+            )),
+            network_fee: QuotedNetworkFee::default(),
+            return_url: None,
+            order_context_title: None,
+            order_context_image_url: None,
+            masked_buyer_hint: None,
+            creator_ip_hash: None,
+        },
+    )
+    .await
+    .expect("create TON airlock_pool invoice failed");
+    assert_eq!(ton_inv.airlock_mode, "airlock_pool");
+    let ton_addr = ton_inv.deposit_address.clone().expect("missing TON addr");
+    let ton_exp: u128 = ton_inv.expected_atomic.as_deref().unwrap().parse().unwrap();
+    let ton_tx = make_transfer(
+        Chain::Ton,
+        Asset::Usdt,
+        &TonAddress::new(0, [0x77_u8; 32]).to_non_bounceable_uq(),
+        &ton_addr,
+        ton_exp,
+    );
+    repo::settle_transfer_with_risk_tx(
+        &pool,
+        &state.keys,
+        &ton_inv.id,
+        &ton_tx,
+        &green_verdict,
+        &[],
+        None,
+    )
+    .await
+    .expect("settle TON airlock_pool invoice failed");
+    let produced = enqueue_eligible_clean_invoices_once(&state, &cfg)
+        .await
+        .expect("producer pass for TON airlock_pool failed");
+    assert!(
+        produced >= 1,
+        "Mode B producer must discover and enqueue clean TON airlock_pool invoices"
+    );
+    let ton_job_id: i64 = sqlx::query_scalar("SELECT id FROM sweep_jobs WHERE invoice_id = $1")
+        .bind(&ton_inv.id)
+        .fetch_one(&pool)
+        .await
+        .expect("TON airlock_pool invoice must have a queued sweep_job");
+    // Retire TON fixture cleanly so it never lingers.
+    sqlx::query(
+        "UPDATE sweep_jobs SET status = 'failed', last_error = 'stress_08_ton_cleanup' WHERE id = $1",
+    )
+    .bind(ton_job_id)
+    .execute(&pool)
+    .await
+    .unwrap();
+    sqlx::query(
+        "UPDATE invoices SET airlock_status = 'swept_to_cold', sweep_tx_hash = $2 WHERE id = $1",
+    )
+    .bind(&ton_inv.id)
+    .bind(rand_tx_hash())
+    .execute(&pool)
+    .await
+    .unwrap();
+
+    // --- Part C (Finding 2): Post-soak Delta Top-Up child reorg MUST pass child `ct.invoice_id` to
+    //     `mark_invoice_reorged_tx` so child tx is marked reorged and parent enters `reorged_hold`! ---
+    let child_block_num: u64 = 42_000_001;
+    let orphaned_hash = "0x9999999999999999999999999999999999999999999999999999999999999999";
+    let child_block_hex = format!("0x{child_block_num:x}");
+
+    let spawn_mock_rpc = |child_hex: String| async move {
+        let app = Router::new().route(
+            "/",
+            post(move |Json(req): Json<serde_json::Value>| {
+                let c_hex = child_hex.clone();
+                async move {
+                    let param_blk = req
+                        .get("params")
+                        .and_then(|p| p.as_array())
+                        .and_then(|a| a.first())
+                        .and_then(|v| v.as_str())
+                        .unwrap_or("");
+                    let hash = if param_blk.eq_ignore_ascii_case(&c_hex) {
+                        orphaned_hash
+                    } else {
+                        CANONICAL_BLOCK_HASH
+                    };
+                    Json(serde_json::json!({
+                        "jsonrpc": "2.0",
+                        "id": 1,
+                        "result": { "hash": hash }
+                    }))
+                }
+            }),
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let handle = tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+        (format!("http://{addr}"), handle)
+    };
+
+    let (rpc_url_1, rpc_h1) = spawn_mock_rpc(child_block_hex.clone()).await;
+    let (rpc_url_2, rpc_h2) = spawn_mock_rpc(child_block_hex).await;
+
+    let mut rpc_state_inner = Arc::try_unwrap(build_stress_state(pool.clone()).await)
+        .expect("fresh stress state must have single owner");
+    rpc_state_inner.rpc_pools.insert(
+        Chain::Base,
+        ChainRpcPool {
+            chain: Chain::Base,
+            providers: vec![
+                ProviderEndpoint {
+                    name: "mock_reorg_1".to_owned(),
+                    url: rpc_url_1,
+                },
+                ProviderEndpoint {
+                    name: "mock_reorg_2".to_owned(),
+                    url: rpc_url_2,
+                },
+            ],
+        },
+    );
+    let rpc_state = Arc::new(rpc_state_inner);
+
+    let (parent_inv_id, parent_addr, parent_exp, _) = create_hd_invoice(
+        &rpc_state,
+        Chain::Base,
+        Asset::Usdc,
+        8_000,
+        "s08-delta-reorg",
+    )
+    .await;
+    // Parent receives 50% at canonical block 42_000_000 -> spawns Delta Top-Up child.
+    let dp_tx1 = make_transfer(
+        Chain::Base,
+        Asset::Usdc,
+        CLEAN_SENDER,
+        &parent_addr,
+        parent_exp / 2,
+    );
+    let dp_under = repo::settle_transfer_with_risk_tx(
+        &pool,
+        &rpc_state.keys,
+        &parent_inv_id,
+        &dp_tx1,
+        &green_verdict,
+        &[],
+        None,
+    )
+    .await
+    .unwrap();
+    let child_inv_id = dp_under
+        .delta_topup_invoice_id
+        .expect("must spawn delta top-up child");
+    let child_row = repo::get_invoice_by_id(&pool, &child_inv_id)
+        .await
+        .unwrap()
+        .unwrap();
+    let child_addr = child_row.deposit_address.unwrap();
+    let child_exp: u128 = child_row.expected_atomic.unwrap().parse().unwrap();
+
+    // Child receives remaining 50% at block 42_000_001 (which the 2-of-2 RPC quorum now reports orphaned!).
+    let mut child_tx = make_transfer(
+        Chain::Base,
+        Asset::Usdc,
+        CLEAN_SENDER,
+        &child_addr,
+        child_exp,
+    );
+    child_tx.block_number = child_block_num;
+    repo::settle_transfer_with_risk_tx(
+        &pool,
+        &rpc_state.keys,
+        &child_inv_id,
+        &child_tx,
+        &green_verdict,
+        &[],
+        None,
+    )
+    .await
+    .unwrap();
+
+    // Enqueue parent, elevate to Yellow manual override (also exercises the Yellow override canonicality path!),
+    // release override, claim, and run secondary KYT presweep gate!
+    let EnqueueSweepOutcome::Queued {
+        job_id: dp_job_id, ..
+    } = enqueue_clean_sweep_job(
+        &pool,
+        &parent_inv_id,
+        COLD_VAULT_EVM,
+        0,
+        100_000,
+        80_000_000,
+        &cfg,
+    )
+    .await
+    .unwrap()
+    else {
+        panic!("expected delta parent sweep job queued");
+    };
+    sqlx::query(
+        "UPDATE invoices SET risk_score = 45, airlock_status = 'pending_screening' WHERE id = $1",
+    )
+    .bind(&parent_inv_id)
+    .execute(&pool)
+    .await
+    .unwrap();
+    sqlx::query(
+        "UPDATE sweep_jobs \
+         SET status = 'failed', \
+             last_error = 'yellow_manual_review_hold:score=45', \
+             soak_until = NOW() - INTERVAL '1 second' \
+         WHERE id = $1",
+    )
+    .bind(dp_job_id)
+    .execute(&pool)
+    .await
+    .unwrap();
+    release_manual_review_sweep_job(
+        &pool,
+        dp_job_id,
+        "compliance_reorg",
+        "override before child block reorg check",
+        &cfg,
+    )
+    .await
+    .unwrap();
+
+    let claimed_dp = claim_next_runnable_sweep_job(&pool, Chain::Base)
+        .await
+        .unwrap()
+        .expect("should claim delta parent job");
+    assert_eq!(claimed_dp.id, dp_job_id);
+    assert!(claimed_dp.manual_override_approved);
+
+    let reorg_decision = run_secondary_kyt_presweep_gate_with_config(&rpc_state, &claimed_dp, &cfg)
+        .await
+        .expect("canonicality reorg path must not error");
+    assert_eq!(
+        reorg_decision,
+        PreSweepGateDecision::StaleOrCancelled {
+            job_id: dp_job_id,
+            current_status: "reorged_post_soak".to_owned(),
+        }
+    );
+
+    // Child transfer MUST be marked reorged, BOTH child & parent MUST be `reorged_hold`,
+    // and parent sweep job MUST be `cancelled_reorg`!
+    let child_tx_reorged: bool =
+        sqlx::query_scalar("SELECT reorged FROM chain_txs WHERE invoice_id = $1")
+            .bind(&child_inv_id)
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+    assert!(
+        child_tx_reorged,
+        "orphaned Delta Top-Up child transfer MUST be marked reorged=TRUE"
+    );
+    let child_status: String = sqlx::query_scalar("SELECT status FROM invoices WHERE id = $1")
+        .bind(&child_inv_id)
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+    assert_eq!(child_status, "reorged_hold");
+    let parent_status: String = sqlx::query_scalar("SELECT status FROM invoices WHERE id = $1")
+        .bind(&parent_inv_id)
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+    assert_eq!(
+        parent_status, "reorged_hold",
+        "child reorg MUST propagate reorged_hold to parent invoice"
+    );
+    let parent_job_status: String =
+        sqlx::query_scalar("SELECT status FROM sweep_jobs WHERE id = $1")
+            .bind(dp_job_id)
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+    assert_eq!(parent_job_status, "cancelled_reorg");
+
+    rpc_h1.abort();
+    rpc_h2.abort();
+    let _ = part_a_cleanup_jobs;
 }
