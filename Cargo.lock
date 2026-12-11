@@ -805,6 +805,27 @@ dependencies = [
 ]
 
 [[package]]
+name = "cryptopay-signer"
+version = "0.1.3"
+dependencies = [
+ "axum",
+ "clap",
+ "cryptopay-crypto",
+ "cryptopay-types",
+ "ed25519-dalek",
+ "hex",
+ "k256",
+ "serde",
+ "serde_json",
+ "sha2 0.11.3",
+ "thiserror",
+ "tiny-keccak",
+ "tokio",
+ "toml",
+ "zeroize",
+]
+
+[[package]]
 name = "cryptopay-types"
 version = "0.1.3"
 dependencies = [
