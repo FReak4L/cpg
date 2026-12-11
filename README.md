@@ -1,57 +1,61 @@
-# `cpg` — CryptoPay Standalone Non-Custodial Gateway
+# `cpg`: CryptoPay Standalone Non-Custodial Gateway
 
 [![CI](https://github.com/FReak4L/cpg/actions/workflows/ci.yml/badge.svg)](https://github.com/FReak4L/cpg/actions/workflows/ci.yml)
 [![CodeQL](https://github.com/FReak4L/cpg/actions/workflows/codeql.yml/badge.svg)](https://github.com/FReak4L/cpg/actions/workflows/codeql.yml)
 [![OpenSSF Scorecard](https://api.scorecard.dev/projects/github.com/FReak4L/cpg/badge)](https://scorecard.dev/viewer/?uri=github.com/FReak4L/cpg)
 [![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
 
-Self-hosted, non-custodial, zero-CEX multi-chain cryptocurrency payment gateway written in Rust (`edition = "2024"`, `#![forbid(unsafe_code)]`, `#![deny(clippy::float_arithmetic)]`).
+Self-hosted, non-custodial, zero-CEX multi-chain crypto payment gateway in Rust (`edition = "2024"`, `#![forbid(unsafe_code)]`, `#![deny(clippy::float_arithmetic)]`).
+Built for a low-RAM VPS beside any merchant backend over a signed HTTP/JSON bridge, with **zero private spending keys ever touching the online server**.
 
-Designed to run on a low-RAM VPS beside any merchant backend over a cryptographically signed HTTP/JSON bridge, with **zero private spending keys ever touching the online server**.
+## Why `cpg`
 
----
+- **Zero spending keys on the online box:** `cryptopay-server` only loads an offline-signed watch-only `wallets.toml` + `wallets.toml.sig` verified against your offline Merchant Root Ed25519 pubkey. CI enforces that neither `cryptopay-offline-keygen` nor `cryptopay-signer` ships inside the runtime container.
+- **Airlock isolation by design:** Untrusted customer deposits land on `[airlock]` child addresses (`hd_per_invoice` via watch-only `xpub` for EVM/TRON or pure-Rust TON Wallet v4R2 subwallets, or dedicated `[airlock]` pools). Heads-up: if `[active]` has addresses for a chain without `[airlock]` configured, `deposit_pool_for_chain` (`crates/cryptopay-server/src/config.rs`) falls back to `[active]` (`static_pool`), so always configure `[airlock]` per chain to guarantee isolation.
+- **7 mainnets, 15 allowlisted rails, 2-of-N RPC quorum:** Supports TRON, TON, BSC, Arbitrum, Base, Polygon, and Ethereum. Every deposit requires bit-for-bit agreement across `>= 2` independent RPC providers with fail-closed circuit breakers, tiered finality, and hash-agreement reorg monitoring across EVM + TRON (TON is excluded because TON masterchain finality is BFT-final, so `verify_block_still_canonical` returns `Ok(true)` immediately).
+- **Zero-CEX pricing and live fee sync:** Chainlink on-chain feeds + TON Dual-DEX (`STON.fi` + `DeDust`) TWAP with depeg eviction and live per-rail RPC fee ranking (`$0/month` API-key cost).
+- **Frozen `v1` cryptographic bridge:** Mutual RFC 8032 Ed25519 request signing (`+/-300s` + fail-closed RAM/PG replay cache), `POST /v1/invoices` create attestation (`cryptopay:create_attest:v1`), `PASETO v4.public` receipts (`cryptopay-receipt-v1`), and signed `GET /v1/bridge/info`.
+- **Zero-CDN Swiss Clearinghouse WebUI (`< 64 KiB`, strict SHA-256 CSP):** 13-locale checkout (`/pay/{id}`), compact payment link voucher (`/l/{id}`), and 7-view Argon2id + TOTP 2FA admin console (`/admin`) with zero external asset requests.
 
-## Key Security & Engineering Properties
-
-- **Zero Spending Keys on Server (Dual-Mode Airlock):** `cryptopay-server` only loads an offline-signed watch-only `wallets.toml` + `wallets.toml.sig` verified against the offline Merchant Root Ed25519 public key. Both `cryptopay-offline-keygen` and the optional Mode B `cryptopay-signer` are excluded from the server runtime Docker image (verified in CI).
-- **Dual-Mode Airlock HD Isolation & Clean-Sweep:** Untrusted customer deposits land exclusively on isolated `[airlock]` child addresses (`hd_per_invoice` via watch-only `xpub` for EVM/TRON and pure-Rust TON Wallet v4R2 subwallets, or dedicated `[airlock]` pools). **Mode A (default)** sweeps strictly offline via signed sweep manifests; **Mode B (opt-in)** adds a PG16 pre-sweep queue worker (`auto_sweep.rs`), pure-integer EVM/TRON/TON Gas Station (`gas_station.rs`), and isolated loopback destination-pinned `cryptopay-signer`.
-- **7 Mainnets · 15 Allowlisted Rails · 2-of-N Quorum:** Supports TRON, TON, BSC, Arbitrum, Base, Polygon, and Ethereum. Every deposit is verified bit-for-bit across `>= 2` independent public RPC providers with fail-closed circuit breakers, tiered finality, and hash-agreement reorg monitoring.
-- **Zero-CEX On-Chain Pricing & Live Fee Sync:** Chainlink on-chain feeds + TON Dual-DEX (`STON.fi` + `DeDust`) TWAP with depeg eviction and live per-rail RPC fee & congestion ranker (`$0/month` API-key dependency).
-- **End-to-End Cryptographic Bridge (Frozen `v1` Contract):** Mutual RFC 8032 Ed25519 HTTP request signing (`±300s` + fail-closed replay cache), Ed25519 `POST /v1/invoices` create-response attestation (`cryptopay:create_attest:v1`), `PASETO v4.public` payment receipts (`cryptopay-receipt-v1`), and signed read-only `GET /v1/bridge/info` diagnostics.
-- **Zero-CDN Swiss Clearinghouse WebUI (`< 64 KiB`, Strict SHA-256 CSP):** Non-iOS architectural ledger UI across 13-locale checkout (`/pay/{id}`), compact payment link voucher (`/l/{id}`, `< 2.6 KiB` Brotli), and 7-view Argon2id + TOTP 2FA admin console (`/admin` with Airlock, Gas Station, AML Quarantine, Webhooks/DLQ, and CSV ledger) with manual Light/Dark themes and zero external HTTP(S) asset requests.
-
----
-
-## Architecture
+## System Architecture
 
 ```mermaid
 flowchart LR
-    U["Customer Browser"] -->|"HTTPS /pay/{id} (SHA-256 CSP)"| CP["cryptopay-server (Rust)"]
-    M["Merchant Backend (e.g. Accsell.Api)"] <-->|"Ed25519 Bridge + create_attest:v1\n+ GET /v1/bridge/info"| CP
-    CP <-->|"2-of-N RPC Quorum + On-Chain AML\n+ Chainlink / TON Dual-DEX Oracles"| BC["7 Mainnets\n(TRON / TON / BSC / Arb / Base / Poly / ETH)"]
-    CP -->|"Ed25519 Webhook + PASETO v4.public Receipt"| M
-    CP -.->|"Offline verify-sweep-manifest"| OFFLINE["Air-Gapped cryptopay-offline-keygen\n& Cold Vault"]
+    U["Customer Browser"] -->|"HTTPS /pay/{id}\n(Strict SHA-256 CSP)"| CP["cryptopay-server\n(Watch-Only Rust, 0 Hot Keys)"]
+    M["Merchant Backend\n(e.g. Accsell.Api)"] <-->|"Ed25519 Bridge v1\n+ create_attest:v1"| CP
+    CP <-->|"2-of-N RPC Quorum\n+ On-Chain AML + Oracles"| BC["7 Mainnets\n(TRON / TON / BSC / Arb / Base / Poly / ETH)"]
+    CP -->|"Ed25519 Webhook\n+ PASETO v4 Receipt"| M
+    CP -->|"Migrations 0001..0006\nImmutable Ledger & Saga"| PG[("PostgreSQL 16/18")]
+    CP -.->|"Mode A (Default)\nSigned Sweep Manifest"| OFF["Air-Gapped cryptopay-offline-keygen\n& Cold Vault"]
+    PG -.->|"Mode B (Opt-In)\nsigning jobs via external dispatcher"| SIG["Loopback cryptopay-signer\n(127.0.0.1, Destination-Pinned)"]
 ```
 
----
+## Dual-Mode Airlock
+
+| Dimension | Mode A (Default) | Mode B (Opt-In) |
+| --- | --- | --- |
+| Activation | Default (`CRYPTOPAY_AUTO_SWEEP_ENABLED=false`) | `CRYPTOPAY_AUTO_SWEEP_ENABLED=true` |
+| Hot keys in `cryptopay-server` | Zero | Zero (verified in CI container check) |
+| Sweep flow | Export signed `GET /admin/api/sweep-manifest`, verify offline with `cryptopay-offline-keygen`, sweep from cold/air-gapped wallet | Worker #8 enqueues parent `clean_ready_to_sweep` invoices, runs Secondary KYT + canonicality checks, and advances `Green` jobs to `signing` in PG16; an external dispatcher calls loopback `cryptopay-signer` (server-to-signer HTTP dispatch is not wired yet) |
+| DB zero-taint guard | `invoices_quarantine_never_sweepable_check` | `trg_forbid_quarantined_sweep_job` (`FOR KEY SHARE`) + `trg_abort_sweep_jobs_on_invoice_hold` (disarms pre-broadcast jobs only) |
+| Gas handling | Manual / cold wallet | Pure-integer EVM/TRON/TON Gas Station + persistent 24h `GasTopUp` ledger in `cryptopay-signer` |
 
 ## Workspace Crates
 
-| Crate | Path | Responsibility |
+| Crate | README | Responsibility |
 | --- | --- | --- |
-| `cryptopay-types` | [`crates/cryptopay-types`](crates/cryptopay-types) | 7 chains, 15 allowlisted rails, EIP-55/TRON/TON canonical parsers, checked integer atomic math, 11-state invoice FSM & frozen v1 outcome mapping |
-| `cryptopay-crypto` | [`crates/cryptopay-crypto`](crates/cryptopay-crypto) | Ed25519 manifest & bridge signing, `NonceReplayCache`, `PASETO v4.public` receipts & admin sessions, `SplitMasterKek` (`XChaCha20-Poly1305`), X25519+AES-256-GCM metadata, `Argon2Gate`, RFC 6238 TOTP, BIP-32 watch-only HD + pure-Rust TON Wallet v4R2 derivation, `KeyGuard` |
-| `cryptopay-chains` | [`crates/cryptopay-chains`](crates/cryptopay-chains) | 2-of-N RPC quorum, fail-closed circuit breakers, EVM/TRON/TON verifiers, live fee & congestion ranker, tiered finality, hash-agreement reorg monitor, Chainlink + TON Dual-DEX oracles, pre/post-DNS SSRF blocker |
-| `cryptopay-risk` | [`crates/cryptopay-risk`](crates/cryptopay-risk) | `0..=100` integer risk engine, free on-chain Chainalysis/USDT/USDC/TRON/TON sanction/freeze probers, GoPlus, optional KYT plugin, 11 permissive threat feeds, `256 KiB` `ThreatBloom` (with PG fallback), self-hosted MIT `ALTCHA` PoW, Host-Lock |
-| `cryptopay-server` | [`crates/cryptopay-server`](crates/cryptopay-server) | Axum HTTP/SSE server, embedded zero-CDN Swiss Clearinghouse WebUIs (`/pay/{id}`, `/l/{id}`, `/admin`), PostgreSQL 16/18 migrations (`0001`–`0006`)/repo/outbox, demand-only watcher, opt-in Mode B pre-sweep worker & Gas Station, `seed-admin` CLI |
-| `cryptopay-offline-keygen` | [`crates/cryptopay-offline-keygen`](crates/cryptopay-offline-keygen) | Air-gapped CLI: `init-root`, `gen-ed25519`, `sign-wallets`, `verify-wallets`, `verify-sweep-manifest` (excluded from server container) |
-| `cryptopay-signer` | [`crates/cryptopay-signer`](crates/cryptopay-signer) | Isolated loopback-only Mode B destination-pinned signer for EVM (EIP-1559), TRON raw protobuf, and TON Wallet v4R2 (`@ton/core` verified TL-B hashes) with purpose-isolated keys & persistent 24h `GasTopUp` ledger (excluded from server container) |
-
----
+| `cryptopay-types` | [README](crates/cryptopay-types/README.md) | 7 chains, 15 allowlisted rails, EIP-55/TRON/TON parsers, checked integer math, 11-state invoice FSM & frozen v1 outcomes |
+| `cryptopay-crypto` | [README](crates/cryptopay-crypto/README.md) | Ed25519 manifest & bridge signing, `NonceReplayCache`, `PASETO v4.public`, `SplitMasterKek`, X25519+AES-256-GCM, Argon2id, TOTP, BIP-32 watch-only HD + TON v4R2 |
+| `cryptopay-chains` | [README](crates/cryptopay-chains/README.md) | 2-of-N RPC quorum, fail-closed circuit breakers, EVM/TRON/TON verifiers, live fee ranker, EVM+TRON reorg monitor, Chainlink + TON Dual-DEX oracles, SSRF blocker |
+| `cryptopay-risk` | [README](crates/cryptopay-risk/README.md) | `0..=100` integer risk engine, free on-chain OFAC/USDT/USDC/TRON/TON freeze probers, GoPlus, optional KYT plugin, 11 threat feeds, `256 KiB` `ThreatBloom`, MIT `ALTCHA` PoW, Host-Lock |
+| `cryptopay-server` | [README](crates/cryptopay-server/README.md) | Axum HTTP/SSE server, embedded zero-CDN WebUIs (`/pay/{id}`, `/l/{id}`, `/admin`), PG 16/18 repo/outbox, demand-only watcher, Mode B pre-sweep worker & Gas Station, `seed-admin` |
+| `cryptopay-offline-keygen` | [README](crates/cryptopay-offline-keygen/README.md) | Air-gapped CLI: `init-root`, `gen-ed25519`, `sign-wallets`, `verify-wallets`, `derive-sample`, `verify-sweep-manifest` (excluded from runtime Docker image) |
+| `cryptopay-signer` | [README](crates/cryptopay-signer/README.md) | Isolated loopback-only Mode B destination-pinned signer for EVM (EIP-1559), TRON raw protobuf, and TON v4R2 with purpose-isolated keys & 24h gas ledger (excluded from runtime Docker image) |
 
 ## Quick Start
 
-### 1. Run Unit, Adversarial & Frozen-v1 Contract Tests
+### 1. Run Clippy, Unit, Adversarial & Frozen-v1 Golden Tests
+
 ```bash
 cargo clippy --workspace --all-targets -- -D warnings
 cargo test --workspace --lib --bins
@@ -60,39 +64,50 @@ cargo test -p cryptopay-chains --test adversarial_12_vectors --test phase1_phase
 cargo test -p cryptopay-risk --test adversarial_v54_audit
 ```
 
-### 2. Run Live PostgreSQL E2E Suite
+### 2. Run Live PostgreSQL 16 E2E Suites
+
 ```bash
 DATABASE_URL="postgres://postgres:postgres@127.0.0.1:5432/cryptopay_e2e" \
   cargo test -p cryptopay-server --test server_e2e --test v54_security_e2e -- --ignored --test-threads=1
 ```
 
-### 3. Build Runtime Container
+### 3. Build the Runtime Container
+
 ```bash
 docker build -t cpg:local .
 ```
-See [`.env.example`](.env.example) and the deployment guide for complete production configuration.
 
----
+See [`.env.example`](.env.example), [`wallets.toml.example`](wallets.toml.example), and [`deploy/README.md`](deploy/README.md) for production setup.
+
+## Roadmap
+
+| Phase | Status | Highlights |
+| --- | --- | --- |
+| `v0.1.x` Waves 1-4 | **Shipped** | 7 mainnets / 15 rails, 2-of-N RPC quorum, zero-CEX oracles, Airlock HD isolation, 13-locale zero-CDN WebUI, Cloudflare email receipt relay, Mode B PG16 pre-sweep worker (`0006`), pure-integer Gas Station, isolated loopback `cryptopay-signer` |
+| Next | **Planned** | Wire automatic `cryptopay-server` -> `cryptopay-signer` loopback dispatch, expose HTTP admin endpoint for `release_manual_review_sweep_job`, expand fuzz corpora |
+
+## Complete Directory README Map
+
+| Area | Path | What lives there |
+| --- | --- | --- |
+| Docs Hub | [`docs/README.md`](docs/README.md) | Role-based reading paths and all 7 operational & security guides |
+| Ops & Deploy | [`deploy/README.md`](deploy/README.md) | Docker build/run, Host-Lock proxy checklist, Cloudflare Email Worker |
+| Database | [`migrations/README.md`](migrations/README.md) | PG 16/18 ER diagram, migrations `0001`..`0006`, DB trigger invariants |
+| Fuzzing | [`fuzz/README.md`](fuzz/README.md) | `cargo-fuzz` targets (`accept_encoding`, `chain_and_risk_parsers`, `i18n_locale`) |
+| Embedded WebUI | [`crates/cryptopay-server/webui/README.md`](crates/cryptopay-server/webui/README.md) | Zero-CDN Swiss Clearinghouse SPAs (`checkout.html`, `link.html`, `admin.html`) |
+| Localization (`i18n`) | [`crates/cryptopay-server/i18n/README.md`](crates/cryptopay-server/i18n/README.md) | 13-locale JSON bundles (`en`, `fa`, `ur`, `bal`, ...) precompressed at build time |
+| Types Crate | [`crates/cryptopay-types/README.md`](crates/cryptopay-types/README.md) | Chains, rails, canonical address parsers, atomic math, invoice FSM |
+| Crypto Crate | [`crates/cryptopay-crypto/README.md`](crates/cryptopay-crypto/README.md) | Ed25519, PASETO v4, SplitMasterKek, X25519, Argon2id, TOTP, watch-only HD |
+| Chains Crate | [`crates/cryptopay-chains/README.md`](crates/cryptopay-chains/README.md) | Quorum RPC client, verifiers, oracles, fee ranker, reorg monitor, SSRF guard |
+| Risk Crate | [`crates/cryptopay-risk/README.md`](crates/cryptopay-risk/README.md) | Integer risk engine, on-chain sanction probers, ThreatBloom, ALTCHA PoW |
+| Server Crate | [`crates/cryptopay-server/README.md`](crates/cryptopay-server/README.md) | Axum routes, SSE, PG repo/outbox, watchers, Mode B worker, `seed-admin` |
+| Offline Keygen | [`crates/cryptopay-offline-keygen/README.md`](crates/cryptopay-offline-keygen/README.md) | Air-gapped keygen & offline wallet/sweep manifest signer & verifier |
+| Isolated Signer | [`crates/cryptopay-signer/README.md`](crates/cryptopay-signer/README.md) | Loopback destination-pinned EVM/TRON/TON signer & 24h gas ledger |
 
 ## Frozen `v1` Bridge Contract Guarantee
 
-The HTTP/JSON bridge endpoints (`/v1/invoices`, `/v1/invoices/{id}/status`, `/v1/invoices/recover`, `/v1/bridge/info`), cryptographic domain separators (`cryptopay-bridge-http-v1:\n`, `cryptopay:create_attest:v1`, `cryptopay-receipt-v1`), and `accsell_outcome` settlement values are **frozen for `v1`** and enforced in CI by [`crates/cryptopay-server/tests/bridge_contract_v1_golden.rs`](crates/cryptopay-server/tests/bridge_contract_v1_golden.rs). Breaking wire changes are forbidden in `v1` and require a new `/v2/` namespace.
+The HTTP/JSON bridge endpoints (`/v1/invoices`, `/v1/invoices/{id}/status`, `/v1/invoices/recover`, `/v1/bridge/info`), domain separators (`cryptopay-bridge-http-v1:\n`, `cryptopay:create_attest:v1`, `cryptopay-receipt-v1`), and `accsell_outcome` settlement values are **frozen for `v1`** and gated in CI by [`crates/cryptopay-server/tests/bridge_contract_v1_golden.rs`](crates/cryptopay-server/tests/bridge_contract_v1_golden.rs). Any breaking wire change requires a new `/v2/` namespace.
 
----
+## License & Security
 
-## Documentation
-
-| Guide | Topics |
-| --- | --- |
-| [`docs/01-offline-keygen-and-wallets.md`](docs/01-offline-keygen-and-wallets.md) | Air-gapped key generation, signed `wallets.toml` v2 schema, `[merchant]` metadata & `allowed_return_hosts` |
-| [`docs/02-deploy-and-accsell-wiring.md`](docs/02-deploy-and-accsell-wiring.md) | Docker/PostgreSQL deployment, Host-Lock, environment variables, and merchant backend bridge wiring |
-| [`docs/03-security-and-cryptography.md`](docs/03-security-and-cryptography.md) | Threat model, Ed25519/PASETO v4/X25519 cryptography, SSRF & anti-phishing architecture |
-| [`docs/04-operations-sweep-and-incidents.md`](docs/04-operations-sweep-and-incidents.md) | Day-2 Mode A Clean-Sweep workflow, AML quarantine handling, and incident response |
-| [`docs/05-api-and-verification-proofs.md`](docs/05-api-and-verification-proofs.md) | Full HTTP/SSE API reference, schema invariants, and verification suite catalog |
-| [`docs/06-mode-b-auto-sweep-and-signer.md`](docs/06-mode-b-auto-sweep-and-signer.md) | Opt-in Mode B Airlock pre-sweep worker, isolated loopback `cryptopay-signer`, and pure-integer Gas Station |
-
----
-
-## Security & Non-Custodial Disclaimer
-
-`cpg` is self-hosted, non-custodial payment infrastructure provided under the [MIT License](LICENSE). Operators remain solely responsible for offline root key custody, Airlock sweep verification, regulatory compliance, and RPC/database hardening. To report a security vulnerability privately, please follow [`SECURITY.md`](SECURITY.md).
+Released under the [MIT License](LICENSE). `cpg` is self-hosted, non-custodial software: operators own offline root key custody, Airlock sweep verification, and host/DB hardening. Report vulnerabilities privately via [`SECURITY.md`](SECURITY.md).
