@@ -219,7 +219,7 @@ fn spawn_background_loops(state: Arc<AppState>, fees_primed: bool) {
     });
 
     // 7. Live On-Chain Network Fee & Congestion Poller (every 30s — lock-free ArcSwap updates!)
-    let gas_state = state;
+    let gas_state = state.clone();
     tokio::spawn(async move {
         if fees_primed {
             tokio::time::sleep(Duration::from_secs(30)).await;
@@ -229,6 +229,36 @@ fn spawn_background_loops(state: Arc<AppState>, fees_primed: bool) {
             tokio::time::sleep(Duration::from_secs(30)).await;
         }
     });
+
+    // 8. Opt-in Mode B Airlock Auto-Sweep Worker (disabled by default; Mode A offline manifest stays default)
+    let auto_sweep_cfg = cryptopay_server::auto_sweep::AutoSweepConfig::from_env();
+    if auto_sweep_cfg.enabled {
+        eprintln!(
+            "Airlock Mode B auto-sweep worker enabled (soak_secs={} max_gas_bps={} daily_cap_usd_cents={} signer_configured={})",
+            auto_sweep_cfg.effective_soak_secs(),
+            auto_sweep_cfg.effective_max_gas_bps(),
+            auto_sweep_cfg.daily_velocity_cap_usd_cents,
+            auto_sweep_cfg.signer_base_url.is_some(),
+        );
+        let sweep_state = state;
+        tokio::spawn(async move {
+            loop {
+                if let Err(err) = cryptopay_server::auto_sweep::run_auto_sweep_tick_once(
+                    &sweep_state,
+                    &auto_sweep_cfg,
+                )
+                .await
+                {
+                    eprintln!("auto_sweep tick error: {err:?}");
+                }
+                tokio::time::sleep(Duration::from_secs(30)).await;
+            }
+        });
+    } else {
+        eprintln!(
+            "Airlock sweep mode: Mode A (air-gapped offline manifest; CRYPTOPAY_AUTO_SWEEP_ENABLED=false)"
+        );
+    }
 }
 
 async fn refresh_live_network_fees(state: &AppState) {
