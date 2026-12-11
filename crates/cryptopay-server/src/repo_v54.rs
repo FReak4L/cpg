@@ -524,40 +524,92 @@ pub async fn decide_quarantined_invoice_tx(
             .execute(&mut *tx)
             .await?;
 
+            // Record an immutable forensic `manual_review` clearance row in `risk_assessments`
+            // (original post_deposit risk assessment remains permanently immutable in the table!).
+            if let Some(cs) = inv.chain.as_deref()
+                && let Ok(chain_parsed) = serde_json::from_str::<Chain>(&format!("\"{cs}\""))
+            {
+                let manual_verdict = cryptopay_risk::RiskVerdict {
+                    score: 0,
+                    band: cryptopay_risk::RiskBand::Green,
+                    hard_veto: false,
+                    reasons: vec![format!("admin_manual_clearance:{note}")],
+                };
+                let manual_sources = vec![format!("admin_manual_review:{actor}")];
+                insert_risk_assessment_tx(
+                    &mut tx,
+                    Some(invoice_id),
+                    "manual_review",
+                    chain_parsed,
+                    None,
+                    &manual_verdict,
+                    &manual_sources,
+                )
+                .await?;
+            }
+
             if let Some(tr) = tx_row
                 && received > 0
             {
                 let chain_tx_id: i64 = tr.get("id");
                 let asset_s: String = tr.get("asset");
-                let grp = Uuid::new_v4();
-                let amt_s = received.to_string();
-                insert_ledger_row(
+                // Reclassify ONLY the exact net positive `aml_quarantine_escrow` balance to prevent
+                // double-crediting `merchant_cold_treasury` on delta-parent or post-settlement holds!
+                let net_escrow = crate::repo::net_account_credit_balance_tx(
                     &mut tx,
-                    grp,
                     invoice_id,
-                    chain_tx_id,
                     "aml_quarantine_escrow",
-                    "debit",
                     &asset_s,
-                    &amt_s,
-                    "admin aml clearance",
                 )
                 .await?;
-                insert_ledger_row(
+                if net_escrow > 0 {
+                    let grp = Uuid::new_v4();
+                    let amt_s = net_escrow.to_string();
+                    insert_ledger_row(
+                        &mut tx,
+                        grp,
+                        invoice_id,
+                        chain_tx_id,
+                        "aml_quarantine_escrow",
+                        "debit",
+                        &asset_s,
+                        &amt_s,
+                        "admin aml clearance",
+                    )
+                    .await?;
+                    insert_ledger_row(
+                        &mut tx,
+                        grp,
+                        invoice_id,
+                        chain_tx_id,
+                        "merchant_cold_treasury",
+                        "credit",
+                        &asset_s,
+                        &amt_s,
+                        "cleared to clean treasury",
+                    )
+                    .await?;
+                }
+                let already_overpaid = crate::repo::net_account_credit_balance_tx(
                     &mut tx,
-                    grp,
                     invoice_id,
-                    chain_tx_id,
-                    "merchant_cold_treasury",
-                    "credit",
+                    "overpaid_credit_due",
                     &asset_s,
-                    &amt_s,
-                    "cleared to clean treasury",
+                )
+                .await?;
+                let incremental_overpaid = overpaid_excess.saturating_sub(already_overpaid);
+                let already_fee = crate::repo::net_account_credit_balance_tx(
+                    &mut tx,
+                    invoice_id,
+                    "network_fee_reserve",
+                    &asset_s,
                 )
                 .await?;
                 let fee_alloc = if is_settled {
                     let inv_fee = inv.network_fee_atomic.parse::<u128>().unwrap_or(0);
-                    inv_fee.min(received.saturating_sub(overpaid_excess))
+                    inv_fee
+                        .min(received.saturating_sub(overpaid_excess))
+                        .saturating_sub(already_fee)
                 } else {
                     0_u128
                 };
@@ -566,10 +618,72 @@ pub async fn decide_quarantined_invoice_tx(
                     invoice_id,
                     chain_tx_id,
                     &asset_s,
-                    overpaid_excess,
+                    incremental_overpaid,
                     fee_alloc,
                 )
                 .await?;
+
+                // If approving a delta top-up child whose parent was quarantine-propagated (without hard veto),
+                // reconcile the parent's escrow balance and settle/clear it so the parent is never stranded!
+                if is_settled && let Some(ref parent_id) = inv.parent_invoice_id {
+                    let parent_hard_veto: bool = sqlx::query_scalar(
+                        "SELECT EXISTS (SELECT 1 FROM risk_assessments WHERE invoice_id = $1 AND hard_veto = TRUE)",
+                    )
+                    .bind(parent_id)
+                    .fetch_one(&mut *tx)
+                    .await?;
+                    if !parent_hard_veto
+                        && let Some(parent_row) = fetch_invoice_for_update(&mut tx, parent_id).await?
+                        && parent_row.status == "quarantined_aml_hold"
+                    {
+                        let parent_escrow = crate::repo::net_account_credit_balance_tx(
+                            &mut tx,
+                            parent_id,
+                            "aml_quarantine_escrow",
+                            &asset_s,
+                        )
+                        .await?;
+                        if parent_escrow > 0 {
+                            let pgrp = Uuid::new_v4();
+                            let pamt = parent_escrow.to_string();
+                            insert_ledger_row(
+                                &mut tx,
+                                pgrp,
+                                parent_id,
+                                chain_tx_id,
+                                "aml_quarantine_escrow",
+                                "debit",
+                                &asset_s,
+                                &pamt,
+                                "parent cleared via delta child approval",
+                            )
+                            .await?;
+                            insert_ledger_row(
+                                &mut tx,
+                                pgrp,
+                                parent_id,
+                                chain_tx_id,
+                                "merchant_cold_treasury",
+                                "credit",
+                                &asset_s,
+                                &pamt,
+                                "parent cleared to clean treasury",
+                            )
+                            .await?;
+                        }
+                        let parent_prev: u128 = parent_row.received_atomic.parse().unwrap_or(0);
+                        let parent_combined = parent_prev.saturating_add(received);
+                        sqlx::query(
+                            "UPDATE invoices SET status = 'confirmed', airlock_status = 'clean_ready_to_sweep', \
+                             risk_score = 0, received_atomic = $2::numeric, \
+                             confirmed_at = COALESCE(confirmed_at, NOW()), updated_at = NOW() WHERE id = $1",
+                        )
+                        .bind(parent_id)
+                        .bind(parent_combined.to_string())
+                        .execute(&mut *tx)
+                        .await?;
+                    }
+                }
             }
 
             if is_settled && let Some(link_id) = &inv.payment_link_id {
