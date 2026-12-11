@@ -52,6 +52,7 @@ pub use tron_ton::{
 };
 
 const GAS_WINDOW_DURATION: Duration = Duration::from_hours(24);
+const MAX_GAS_RESERVATIONS_PER_CHAIN: usize = 4_096;
 const MAX_SIGNER_HTTP_BODY_BYTES: usize = 16 * 1024;
 
 /// Purpose-isolated key ring held strictly inside `cryptopay-signer` with automatic zeroization.
@@ -118,13 +119,19 @@ struct GasReservation {
     amount_atomic: u128,
 }
 
+#[derive(Debug, Default)]
+struct ChainGasBudget {
+    entries: VecDeque<GasReservation>,
+    active_spent: u128,
+}
+
 /// Destination-pinned signing engine holding an immutable verified Cold Vault policy,
 /// purpose-isolated keys, and per-chain sliding 24h `GasTopUp` budget guards.
 #[derive(Debug)]
 pub struct DestinationPinnedSigner {
     policy: VerifiedColdVaultPolicy,
     keys: SignerKeyMaterial,
-    gas_budget: Mutex<HashMap<Chain, VecDeque<GasReservation>>>,
+    gas_budget: Mutex<HashMap<Chain, ChainGasBudget>>,
 }
 
 impl DestinationPinnedSigner {
@@ -166,36 +173,39 @@ impl DestinationPinnedSigner {
             .gas_budget
             .lock()
             .map_err(|_| SignerError::Signing("gas budget lock poisoned"))?;
-        let entries = guard.entry(chain).or_default();
-        // True sliding 24-hour window: evict ONLY individual reservations older than 24 hours
-        // so burst spend right before a window edge stays charged across the boundary (CWE-863).
-        while let Some(front) = entries.front() {
+        let budget = guard.entry(chain).or_default();
+        // O(1) amortized sliding 24-hour window: evict ONLY expired reservations and maintain a
+        // checked running total so burst spend stays charged across window edges without rescans.
+        while let Some(front) = budget.entries.front() {
             if now.saturating_duration_since(front.recorded_at) >= GAS_WINDOW_DURATION {
-                entries.pop_front();
+                let expired = budget.entries.pop_front().map_or(0, |e| e.amount_atomic);
+                budget.active_spent = budget.active_spent.saturating_sub(expired);
             } else {
                 break;
             }
         }
-        let mut active_spent: u128 = 0;
-        for entry in entries.iter() {
-            active_spent = active_spent.checked_add(entry.amount_atomic).ok_or(
-                SignerError::PolicyViolation("rolling 24h GasTopUp budget overflow"),
-            )?;
+        if budget.entries.len() >= MAX_GAS_RESERVATIONS_PER_CHAIN {
+            return Err(SignerError::PolicyViolation(
+                "rolling 24h GasTopUp reservation count cap exceeded for chain",
+            ));
         }
-        let next = active_spent
-            .checked_add(amount_atomic)
-            .ok_or(SignerError::PolicyViolation(
-                "rolling 24h GasTopUp budget overflow",
-            ))?;
+        let next =
+            budget
+                .active_spent
+                .checked_add(amount_atomic)
+                .ok_or(SignerError::PolicyViolation(
+                    "rolling 24h GasTopUp budget overflow",
+                ))?;
         if next > cap {
             return Err(SignerError::PolicyViolation(
                 "rolling 24h GasTopUp cumulative budget exceeded for chain",
             ));
         }
-        entries.push_back(GasReservation {
+        budget.entries.push_back(GasReservation {
             recorded_at: now,
             amount_atomic,
         });
+        budget.active_spent = next;
         Ok(())
     }
 
