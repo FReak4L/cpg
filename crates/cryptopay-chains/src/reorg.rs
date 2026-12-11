@@ -31,19 +31,18 @@ pub async fn verify_block_still_canonical(
 
     let quorum = run_quorum_2_of_n(providers, move |ep| {
         let c = client_cloned.clone();
-        let exp = expected_norm.clone();
         async move {
             let actual_opt = if chain.is_evm() {
                 fetch_evm_block_hash(&c, &ep, block_number).await?
             } else {
                 fetch_tron_solidity_block_hash(&c, &ep, block_number).await?
             };
-            Ok(actual_opt.is_some_and(|actual| actual == exp))
+            Ok(actual_opt)
         }
     })
     .await?;
 
-    Ok(quorum.value)
+    Ok(quorum.value.as_deref() == Some(expected_norm.as_str()))
 }
 
 async fn fetch_evm_block_hash(

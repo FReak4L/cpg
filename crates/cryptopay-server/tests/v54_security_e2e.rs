@@ -2543,12 +2543,20 @@ async fn v54_e2e_06_airlock_auto_sweep_saga_kyt_rescreen_and_reorg_cancel() {
             .await
             .unwrap();
     assert!(prod_job_exists);
-    // Clean up producer job so Proof 2 claims deterministically.
+    // Clean up producer job AND retire the fixture invoice so reused local DB runs never accumulate stale rows.
     sqlx::query("DELETE FROM sweep_jobs WHERE invoice_id = $1")
         .bind(&prod_id)
         .execute(&pool)
         .await
         .unwrap();
+    sqlx::query(
+        "UPDATE invoices SET airlock_status = 'swept_to_cold', sweep_tx_hash = $2 WHERE id = $1",
+    )
+    .bind(&prod_id)
+    .bind(format!("0x{}", hex::encode(rand_32())))
+    .execute(&pool)
+    .await
+    .unwrap();
 
     // --- Proof 2: Late sanctions hit DURING soak window (fresh random sender per run + audit_log proof) ---
     let late_taint_sender = format!("0x{}", hex::encode(&rand_32()[..20]));
