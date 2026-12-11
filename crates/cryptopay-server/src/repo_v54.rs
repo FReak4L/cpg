@@ -1165,7 +1165,9 @@ pub async fn rebuild_bloom_from_pg(pool: &PgPool) -> Result<ThreatBloom, ServerE
     Ok(bloom)
 }
 
-/// Lists active unpaid, underpaid, or late-grace invoices with an assigned deposit address.
+/// Lists active unpaid, underpaid, late-grace, AND unswept HD Airlock (`clean_ready_to_sweep`) invoices.
+/// Watching unswept `hd_per_invoice` Airlock addresses until `swept_to_cold` ensures a late tainted
+/// deposit arriving after settlement immediately quarantines and burns the address before sweep!
 /// Queries up to `1001` rows so the watcher can detect truncation and avoid advancing cursors past omitted rows.
 pub async fn list_active_watch_invoices(pool: &PgPool) -> Result<Vec<InvoiceRow>, ServerError> {
     let rows = sqlx::query(concat!(
@@ -1174,7 +1176,9 @@ pub async fn list_active_watch_invoices(pool: &PgPool) -> Result<Vec<InvoiceRow>
         " FROM invoices \
          WHERE deposit_address IS NOT NULL AND chain IS NOT NULL AND asset IS NOT NULL \
            AND (status IN ('awaiting_payment','detected_unconfirmed','confirming','underpaid') \
-                OR (status = 'expired' AND late_grace_until > NOW())) \
+                OR (status = 'expired' AND late_grace_until > NOW()) \
+                OR (airlock_mode = 'hd_per_invoice' AND status IN ('confirmed','overpaid') \
+                    AND airlock_status = 'clean_ready_to_sweep' AND sweep_tx_hash IS NULL)) \
          ORDER BY created_at ASC LIMIT 1001"
     ))
     .fetch_all(pool)
