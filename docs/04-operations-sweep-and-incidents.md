@@ -2,7 +2,9 @@
 
 Actionable operational playbooks for running CryptoPay safely in production.
 
-## 1. Airlock-to-Cold-Vault Clean-Sweep Playbook
+## 1. Airlock-to-Cold-Vault Clean-Sweep Playbook (Mode A Default)
+
+> **Optional Mode B Auto-Sweep:** Mode A offline signed manifests remain the default (`CRYPTOPAY_AUTO_SWEEP_ENABLED=false`). For opt-in Mode B pre-sweep queue workers, isolated loopback `cryptopay-signer`, and pure-integer Gas Station operations, see [`docs/06-mode-b-auto-sweep-and-signer.md`](06-mode-b-auto-sweep-and-signer.md).
 
 Untrusted customer deposits arrive on `[airlock]` addresses. **Never** manually sweep Airlock addresses without verifying the signed Clean-Sweep Manifest offline first — doing so risks merging a quarantined/OFAC address into your clean `[active]` Cold Vault!
 

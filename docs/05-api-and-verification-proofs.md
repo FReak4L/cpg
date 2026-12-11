@@ -52,7 +52,12 @@ Authenticated via `__Host-cp_admin=<PASETO v4.public>` (`HttpOnly; Secure; SameS
 | Method | Path | Purpose |
 | --- | --- | --- |
 | `POST` | `/admin/login` | Body: `{"username":"...","password":"...","totp_code":"123456"}` -> Argon2id (`Semaphore(1)` + dummy constant-time guard) + RFC 6238 monotonic TOTP -> sets `__Host-cp_admin` |
-| `GET` | `/admin/api/overview` | Returns admin username, `merchant_id`, DB overview counts, and live oracle quotes |
+| `POST` | `/admin/logout` | Clears `__Host-cp_admin` cookie immediately (`Max-Age=0`) |
+| `GET` | `/admin/api/overview` | Returns admin username, `merchant_id`, DB overview counts, merchant trust profile, live rail fees, and oracle quotes |
+| `GET` | `/admin/api/invoices` | Paginated, filterable ledger search (`?status=&q=&limit=`) for the Admin Invoices view |
+| `GET` | `/admin/api/gas-station` | Returns Mode A/B status, clamped safety limits (`soak >= 900s`, `max_gas_bps <= 500`), `gas_tank_wallets` balances (zero-float formatted), and live `sweep_jobs` counts |
+| `GET` | `/admin/api/webhooks` | Returns webhook delivery & outbox DLQ counters plus recent outbox rows |
+| `POST` | `/admin/api/webhooks/{id}/replay` | Re-queues a failed or `dead_letter` webhook outbox entry for immediate redelivery |
 | `POST` | `/admin/api/links` | Creates a payment link from the Admin Console |
 | `POST` | `/admin/api/links/{id}/revoke` | Instant payment-link kill-switch (`revoked_at = NOW()`, `active = false`) |
 | `GET` | `/admin/api/quarantine` | Lists all `quarantined_aml_hold` invoices with latest immutable `risk_assessments` |
@@ -85,10 +90,11 @@ Verified in `crates/cryptopay-types/src/fsm.rs` (`InvoiceState::to_accsell_outco
 
 ## 3. PostgreSQL Schema & Immutability Invariants
 
-Applied automatically from `migrations/0001_init.sql` and `migrations/0002_v54_airlock_risk_antiphishing.sql`:
+Applied automatically from `migrations/0001_init.sql` through `migrations/0006_auto_sweep_and_gas_station.sql`:
 
 - **Core Tables:** `payment_links`, `invoices`, `chain_txs`, `ledger_entries`, `webhook_outbox`, `chain_checkpoints`, `audit_log`, `replay_nonces`, `admin_users`, `encrypted_rpc_endpoints`.
 - **v5.4 Tables:** `schema_migrations`, `hd_derivation_counters`, `risk_assessments`, `threat_addresses`, `threat_domains`, `threat_ip_cidrs` (`GIST inet_ops`), `cex_allowlist`, `threat_feed_sync_state`, `kyt_providers`.
+- **Mode B Auto-Sweep & Gas Station Tables (`0006`):** `gas_tank_wallets`, `sweep_batches`, `sweep_jobs`, `sweep_attempts`, `sweep_fee_variance`, plus `canonical_sweep_address()`, `trg_forbid_quarantined_sweep_job` (`FOR KEY SHARE` zero-taint + source/rail/derivation binding), and `trg_abort_sweep_jobs_on_invoice_hold` (auto-disarms active sweeps on quarantine/burn/reorg in any commit order).
 - **Append-Only Triggers (`forbid_immutable_mutation`):** Block `UPDATE` and `DELETE` on `ledger_entries`, `audit_log`, and `risk_assessments`.
 - **Database Concurrency & Safety Constraints:**
   - `idx_active_amount_slot`: Impossible for two active invoices on `(chain, asset, deposit_address)` to share the same `expected_atomic`.
