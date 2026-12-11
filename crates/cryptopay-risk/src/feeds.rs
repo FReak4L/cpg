@@ -129,6 +129,18 @@ pub struct ParsedThreatRecords {
     pub ip_cidrs: Vec<String>,
 }
 
+/// Outcome of an ETag-aware conditional threat-intel feed fetch.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum FeedFetchOutcome {
+    /// Upstream returned `304 Not Modified` matching `If-None-Match`.
+    NotModified,
+    /// Upstream returned a `2xx` body (along with optional `ETag` response header).
+    Updated {
+        bytes: Vec<u8>,
+        etag: Option<String>,
+    },
+}
+
 /// Streams a feed response chunk-by-chunk enforcing `max_bytes` (zero OOM risk!).
 pub async fn fetch_bounded_bytes(
     client: &reqwest::Client,
@@ -140,15 +152,46 @@ pub async fn fetch_bounded_bytes(
     fetch_bounded_bytes_unchecked_url(client, url, max_bytes).await
 }
 
+/// Streams a feed response using `If-None-Match` conditional `ETag` caching while rejecting 3xx redirects.
+pub async fn fetch_bounded_bytes_with_etag(
+    client: &reqwest::Client,
+    url: &str,
+    max_bytes: usize,
+    last_etag: Option<&str>,
+) -> Result<FeedFetchOutcome, RiskError> {
+    let _ = validate_public_url(url)
+        .map_err(|_| RiskError::UnsafeInput("feed URL must be a valid public https:// URL"))?;
+    fetch_bounded_bytes_with_etag_unchecked_url(client, url, max_bytes, last_etag).await
+}
+
 /// Loopback-testable bounded byte fetcher (enforces `FEED_REQUEST_TIMEOUT` + `max_bytes` chunk-by-chunk!).
 pub async fn fetch_bounded_bytes_unchecked_url(
     client: &reqwest::Client,
     url: &str,
     max_bytes: usize,
 ) -> Result<Vec<u8>, RiskError> {
-    let mut resp = client
-        .get(url)
-        .timeout(FEED_REQUEST_TIMEOUT)
+    match fetch_bounded_bytes_with_etag_unchecked_url(client, url, max_bytes, None).await? {
+        FeedFetchOutcome::Updated { bytes, .. } => Ok(bytes),
+        FeedFetchOutcome::NotModified => Err(RiskError::UpstreamUnavailable {
+            provider: "threat_feed".to_owned(),
+            detail: "unexpected_http_304".to_owned(),
+        }),
+    }
+}
+
+/// Loopback-testable ETag-aware bounded byte fetcher that rejects 301/302/3xx redirect responses
+/// instead of silently treating an empty redirect body as `Ok(vec![])`!
+pub async fn fetch_bounded_bytes_with_etag_unchecked_url(
+    client: &reqwest::Client,
+    url: &str,
+    max_bytes: usize,
+    last_etag: Option<&str>,
+) -> Result<FeedFetchOutcome, RiskError> {
+    let mut req = client.get(url).timeout(FEED_REQUEST_TIMEOUT);
+    if let Some(etag) = last_etag.map(str::trim).filter(|s| !s.is_empty()) {
+        req = req.header("If-None-Match", etag);
+    }
+    let mut resp = req
         .send()
         .await
         .map_err(|e| RiskError::UpstreamUnavailable {
@@ -158,12 +201,24 @@ pub async fn fetch_bounded_bytes_unchecked_url(
             } else {
                 "transport_error".to_owned()
             },
-        })?
-        .error_for_status()
-        .map_err(|e| RiskError::UpstreamUnavailable {
-            provider: "threat_feed".to_owned(),
-            detail: format!("http_status_{}", e.status().map_or(0, |s| s.as_u16())),
         })?;
+    let status = resp.status();
+    if status == reqwest::StatusCode::NOT_MODIFIED {
+        return Ok(FeedFetchOutcome::NotModified);
+    }
+    // Explicitly reject 3xx redirects (e.g., 301/302 when RedirectPolicy::none() is set) as well as 4xx/5xx!
+    if !status.is_success() {
+        return Err(RiskError::UpstreamUnavailable {
+            provider: "threat_feed".to_owned(),
+            detail: format!("http_status_{}", status.as_u16()),
+        });
+    }
+    let etag = resp
+        .headers()
+        .get("etag")
+        .and_then(|v| v.to_str().ok())
+        .map(|s| s.trim().chars().take(128).collect::<String>())
+        .filter(|s| !s.is_empty());
     if let Some(cl) = resp.content_length()
         && usize::try_from(cl).map_or(true, |n| n > max_bytes)
     {
@@ -183,7 +238,7 @@ pub async fn fetch_bounded_bytes_unchecked_url(
         }
         buf.extend_from_slice(&chunk);
     }
-    Ok(buf)
+    Ok(FeedFetchOutcome::Updated { bytes: buf, etag })
 }
 
 /// Parses raw bytes according to [`FeedKind`] into strictly validated, canonicalized, **deduplicated**
@@ -451,5 +506,84 @@ mod tests {
             assert!(!low.contains("gpl") && !low.contains("nc") && !low.contains("dbad"));
             assert!(spec.url.starts_with("https://"));
         }
+    }
+
+    #[tokio::test]
+    async fn feed_fetcher_rejects_302_redirect_and_supports_etag_304() {
+        use axum::http::{HeaderMap, StatusCode, header};
+        use axum::routing::get;
+        use axum::{Router, response::IntoResponse};
+        use tokio::net::TcpListener;
+
+        let app = Router::new()
+            .route(
+                "/redir",
+                get(|| async {
+                    (
+                        StatusCode::FOUND,
+                        [(header::LOCATION, "https://evil.example/feed.txt")],
+                        "",
+                    )
+                }),
+            )
+            .route(
+                "/etag",
+                get(|headers: HeaderMap| async move {
+                    if headers
+                        .get(header::IF_NONE_MATCH)
+                        .and_then(|v| v.to_str().ok())
+                        == Some("\"v1\"")
+                    {
+                        return StatusCode::NOT_MODIFIED.into_response();
+                    }
+                    (StatusCode::OK, [(header::ETAG, "\"v1\"")], "feed-body").into_response()
+                }),
+            );
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+
+        let client = reqwest::Client::builder()
+            .redirect(reqwest::redirect::Policy::none())
+            .build()
+            .unwrap();
+
+        let redir_res = fetch_bounded_bytes_with_etag_unchecked_url(
+            &client,
+            &format!("http://{addr}/redir"),
+            1024,
+            None,
+        )
+        .await;
+        assert!(
+            matches!(redir_res, Err(RiskError::UpstreamUnavailable { .. })),
+            "HTTP 302 redirect must fail instead of returning empty Ok: {redir_res:?}"
+        );
+
+        let first = fetch_bounded_bytes_with_etag_unchecked_url(
+            &client,
+            &format!("http://{addr}/etag"),
+            1024,
+            None,
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            first,
+            FeedFetchOutcome::Updated {
+                bytes: b"feed-body".to_vec(),
+                etag: Some("\"v1\"".to_owned()),
+            }
+        );
+
+        let second = fetch_bounded_bytes_with_etag_unchecked_url(
+            &client,
+            &format!("http://{addr}/etag"),
+            1024,
+            Some("\"v1\""),
+        )
+        .await
+        .unwrap();
+        assert_eq!(second, FeedFetchOutcome::NotModified);
     }
 }

@@ -19,7 +19,8 @@ use cryptopay_chains::{
     fetch_and_verify_tron_tx, read_bounded_json, verify_block_still_canonical,
 };
 use cryptopay_risk::{
-    DEFAULT_PERMISSIVE_FEEDS, MAX_FEED_BYTES, fetch_bounded_bytes, parse_feed_bytes,
+    DEFAULT_PERMISSIVE_FEEDS, FeedFetchOutcome, MAX_FEED_BYTES, fetch_bounded_bytes_with_etag,
+    parse_feed_bytes,
 };
 use cryptopay_types::{Asset, Chain, EvmAddress, PaymentRail, TonAddress, TronAddress};
 use serde_json::json;
@@ -97,22 +98,42 @@ pub async fn run_reorg_monitor_with_floor(
     Ok(reorged_count)
 }
 
-/// Streams strictly permissive MIT/Unlicense/Public threat-intel feeds (`<= 5 MiB` cap per feed),
-/// upserts into PG16, and atomically swaps the `256 KiB` `ArcSwap<ThreatBloom>`.
+/// Streams strictly permissive MIT/Unlicense/Public threat-intel feeds (`<= 5 MiB` cap per feed)
+/// using conditional `ETag` (`If-None-Match`), upserts changed feeds into PG16, and atomically
+/// swaps the `256 KiB` `ArcSwap<ThreatBloom>`.
 pub async fn run_threat_feed_sync_once(state: &AppState) -> Result<usize, ServerError> {
     let mut total_records = 0_usize;
+    let mut any_updated = false;
     for spec in DEFAULT_PERMISSIVE_FEEDS {
-        let Ok(raw) = fetch_bounded_bytes(&state.http_client, spec.url, MAX_FEED_BYTES).await
+        let prev_etag = repo::get_threat_feed_etag(&state.pool, spec.name)
+            .await
+            .ok()
+            .flatten();
+        let Ok(outcome) = fetch_bounded_bytes_with_etag(
+            &state.http_client,
+            spec.url,
+            MAX_FEED_BYTES,
+            prev_etag.as_deref(),
+        )
+        .await
         else {
             continue;
         };
-        let parsed = parse_feed_bytes(spec.kind, &raw);
-        if let Ok(n) = repo::upsert_threat_feed_tx(&state.pool, spec, &parsed).await {
-            total_records = total_records.saturating_add(n);
+        if let FeedFetchOutcome::Updated { bytes, etag } = outcome {
+            let parsed = parse_feed_bytes(spec.kind, &bytes);
+            if let Ok(n) =
+                repo::upsert_threat_feed_with_etag_tx(&state.pool, spec, &parsed, etag.as_deref())
+                    .await
+            {
+                total_records = total_records.saturating_add(n);
+                any_updated = true;
+            }
         }
     }
-    let fresh_bloom = repo::rebuild_bloom_from_pg(&state.pool).await?;
-    state.threat_bloom.store(Arc::new(fresh_bloom));
+    if any_updated || state.threat_bloom.load().inserted_count() == 0 {
+        let fresh_bloom = repo::rebuild_bloom_from_pg(&state.pool).await?;
+        state.threat_bloom.store(Arc::new(fresh_bloom));
+    }
     Ok(total_records)
 }
 

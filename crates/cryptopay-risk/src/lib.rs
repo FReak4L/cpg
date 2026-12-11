@@ -23,9 +23,10 @@ pub use altcha::{
 pub use bloom::{BLOOM_BYTES, ThreatBloom, normalize_addr, normalize_ip};
 pub use error::RiskError;
 pub use feeds::{
-    CexAllowlistEntry, DEFAULT_PERMISSIVE_FEEDS, FEED_REQUEST_TIMEOUT, FeedKind, MAX_FEED_BYTES,
-    ParsedThreatRecords, PermissiveFeedSpec, build_bloom_from_records, fetch_bounded_bytes,
-    fetch_bounded_bytes_unchecked_url, parse_cex_allowlist_json, parse_feed_bytes,
+    CexAllowlistEntry, DEFAULT_PERMISSIVE_FEEDS, FEED_REQUEST_TIMEOUT, FeedFetchOutcome, FeedKind,
+    MAX_FEED_BYTES, ParsedThreatRecords, PermissiveFeedSpec, build_bloom_from_records,
+    fetch_bounded_bytes, fetch_bounded_bytes_unchecked_url, fetch_bounded_bytes_with_etag,
+    fetch_bounded_bytes_with_etag_unchecked_url, parse_cex_allowlist_json, parse_feed_bytes,
 };
 pub use goplus::{
     GOPLUS_DEFAULT_BASE_URL, GoPlusFlags, parse_goplus_response, query_goplus_address_security,

@@ -1192,10 +1192,32 @@ pub async fn mark_invoice_reorged_tx(
 
 /// Bulk-upserts deduplicated records from a permissive feed into PG16 threat-intel tables
 /// and records sync metadata in `threat_feed_sync_state`.
+/// Fetches the last stored `ETag` for `feed_name` so 15m syncs can use `If-None-Match`.
+pub async fn get_threat_feed_etag(
+    pool: &PgPool,
+    feed_name: &str,
+) -> Result<Option<String>, ServerError> {
+    let etag: Option<Option<String>> =
+        sqlx::query_scalar("SELECT last_etag FROM threat_feed_sync_state WHERE feed_name = $1")
+            .bind(feed_name)
+            .fetch_optional(pool)
+            .await?;
+    Ok(etag.flatten())
+}
+
 pub async fn upsert_threat_feed_tx(
     pool: &PgPool,
     spec: &PermissiveFeedSpec,
     records: &ParsedThreatRecords,
+) -> Result<usize, ServerError> {
+    upsert_threat_feed_with_etag_tx(pool, spec, records, None).await
+}
+
+pub async fn upsert_threat_feed_with_etag_tx(
+    pool: &PgPool,
+    spec: &PermissiveFeedSpec,
+    records: &ParsedThreatRecords,
+    etag: Option<&str>,
 ) -> Result<usize, ServerError> {
     let mut tx = pool.begin().await?;
     for (fam, addr) in &records.addresses {
@@ -1236,14 +1258,17 @@ pub async fn upsert_threat_feed_tx(
     let total = records.addresses.len() + records.domains.len() + records.ip_cidrs.len();
     let total_i32 = i32::try_from(total).unwrap_or(i32::MAX);
     sqlx::query(
-        "INSERT INTO threat_feed_sync_state (feed_name, source_url, license_tag, record_count, last_synced_at, last_error) \
-         VALUES ($1,$2,$3,$4,NOW(),NULL) \
-         ON CONFLICT (feed_name) DO UPDATE SET record_count = EXCLUDED.record_count, last_synced_at = NOW(), last_error = NULL",
+        "INSERT INTO threat_feed_sync_state (feed_name, source_url, license_tag, record_count, last_etag, last_synced_at, last_error) \
+         VALUES ($1,$2,$3,$4,$5,NOW(),NULL) \
+         ON CONFLICT (feed_name) DO UPDATE SET record_count = EXCLUDED.record_count, \
+             last_etag = COALESCE(EXCLUDED.last_etag, threat_feed_sync_state.last_etag), \
+             last_synced_at = NOW(), last_error = NULL",
     )
     .bind(spec.name)
     .bind(spec.url)
     .bind(spec.license_tag)
     .bind(total_i32)
+    .bind(etag)
     .execute(&mut *tx)
     .await?;
     tx.commit().await?;
@@ -1251,30 +1276,44 @@ pub async fn upsert_threat_feed_tx(
 }
 
 /// Rebuilds the `256 KiB` in-RAM [`ThreatBloom`] cleanly from PG16 `threat_addresses`, `threat_domains`,
-/// and single-host `threat_ip_cidrs` (`masklen = 32` or `128`).
+/// and single-host `threat_ip_cidrs` (`masklen = 32` or `128`). If any table exceeds `100_000` rows,
+/// marks the Bloom filter `overflowed` so callers fall back to indexed PG16 lookups with ZERO false negatives!
 pub async fn rebuild_bloom_from_pg(pool: &PgPool) -> Result<ThreatBloom, ServerError> {
+    const BLOOM_LOAD_CAP: usize = 100_000;
     let mut bloom = ThreatBloom::new();
-    let addrs = sqlx::query("SELECT chain_family, address_norm FROM threat_addresses LIMIT 100000")
-        .fetch_all(pool)
-        .await?;
-    for r in addrs {
+    let addrs = sqlx::query(
+        "SELECT chain_family, address_norm FROM threat_addresses ORDER BY updated_at DESC LIMIT 100001",
+    )
+    .fetch_all(pool)
+    .await?;
+    if addrs.len() > BLOOM_LOAD_CAP {
+        bloom.mark_overflowed();
+    }
+    for r in addrs.into_iter().take(BLOOM_LOAD_CAP) {
         let fam: String = r.get("chain_family");
         let addr: String = r.get("address_norm");
         bloom.insert_address(&fam, &addr);
     }
-    let doms: Vec<String> =
-        sqlx::query_scalar("SELECT domain_norm FROM threat_domains LIMIT 100000")
-            .fetch_all(pool)
-            .await?;
-    for d in doms {
-        bloom.insert_domain(&d);
-    }
-    let ips: Vec<String> = sqlx::query_scalar(
-        "SELECT host(cidr) FROM threat_ip_cidrs WHERE masklen(cidr) IN (32, 128) LIMIT 100000",
+    let doms: Vec<String> = sqlx::query_scalar(
+        "SELECT domain_norm FROM threat_domains ORDER BY updated_at DESC LIMIT 100001",
     )
     .fetch_all(pool)
     .await?;
-    for ip in ips {
+    if doms.len() > BLOOM_LOAD_CAP {
+        bloom.mark_overflowed();
+    }
+    for d in doms.into_iter().take(BLOOM_LOAD_CAP) {
+        bloom.insert_domain(&d);
+    }
+    let ips: Vec<String> = sqlx::query_scalar(
+        "SELECT host(cidr) FROM threat_ip_cidrs WHERE masklen(cidr) IN (32, 128) ORDER BY updated_at DESC LIMIT 100001",
+    )
+    .fetch_all(pool)
+    .await?;
+    if ips.len() > BLOOM_LOAD_CAP {
+        bloom.mark_overflowed();
+    }
+    for ip in ips.into_iter().take(BLOOM_LOAD_CAP) {
         bloom.insert_ip(&ip);
     }
     Ok(bloom)
