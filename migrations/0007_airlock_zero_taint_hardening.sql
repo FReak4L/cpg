@@ -58,30 +58,58 @@ BEGIN
     END IF;
 
     IF NEW.status <> 'confirmed' THEN
-        PERFORM i.id
-          FROM invoices i
-         WHERE i.id = NEW.invoice_id
-            OR (inv_parent_id IS NOT NULL AND i.id = inv_parent_id)
-            OR i.parent_invoice_id = NEW.invoice_id
-            OR (
-                   inv_chain IS NOT NULL
-                   AND inv_deposit_address IS NOT NULL
-                   AND i.chain = inv_chain
-                   AND i.deposit_address IS NOT NULL
-                   AND canonical_sweep_address(i.chain, i.deposit_address)
-                       = canonical_sweep_address(inv_chain, inv_deposit_address)
-               )
-         ORDER BY i.id ASC
-           FOR SHARE;
+        IF current_setting('cryptopay.sweep_claim_nowait', true) = 'on' THEN
+            PERFORM i.id
+              FROM invoices i
+             WHERE i.id = NEW.invoice_id
+                OR (inv_parent_id IS NOT NULL AND i.id = inv_parent_id)
+                OR i.parent_invoice_id = NEW.invoice_id
+                OR (
+                       inv_chain IS NOT NULL
+                       AND inv_deposit_address IS NOT NULL
+                       AND i.chain = inv_chain
+                       AND i.deposit_address IS NOT NULL
+                       AND canonical_sweep_address(i.chain, i.deposit_address)
+                           = canonical_sweep_address(inv_chain, inv_deposit_address)
+                   )
+             ORDER BY i.id ASC
+               FOR SHARE NOWAIT;
+        ELSE
+            PERFORM i.id
+              FROM invoices i
+             WHERE i.id = NEW.invoice_id
+                OR (inv_parent_id IS NOT NULL AND i.id = inv_parent_id)
+                OR i.parent_invoice_id = NEW.invoice_id
+                OR (
+                       inv_chain IS NOT NULL
+                       AND inv_deposit_address IS NOT NULL
+                       AND i.chain = inv_chain
+                       AND i.deposit_address IS NOT NULL
+                       AND canonical_sweep_address(i.chain, i.deposit_address)
+                           = canonical_sweep_address(inv_chain, inv_deposit_address)
+                   )
+             ORDER BY i.id ASC
+               FOR SHARE;
+        END IF;
     END IF;
 
-    SELECT status, airlock_mode, airlock_status, risk_score, parent_invoice_id,
-           chain, asset, deposit_address, hd_derivation_index
-      INTO inv_status, inv_airlock_mode, inv_airlock_status, inv_risk_score, inv_parent_id,
-           inv_chain, inv_asset, inv_deposit_address, inv_hd_index
-      FROM invoices
-     WHERE id = NEW.invoice_id
-       FOR SHARE;
+    IF current_setting('cryptopay.sweep_claim_nowait', true) = 'on' THEN
+        SELECT status, airlock_mode, airlock_status, risk_score, parent_invoice_id,
+               chain, asset, deposit_address, hd_derivation_index
+          INTO inv_status, inv_airlock_mode, inv_airlock_status, inv_risk_score, inv_parent_id,
+               inv_chain, inv_asset, inv_deposit_address, inv_hd_index
+          FROM invoices
+         WHERE id = NEW.invoice_id
+           FOR SHARE NOWAIT;
+    ELSE
+        SELECT status, airlock_mode, airlock_status, risk_score, parent_invoice_id,
+               chain, asset, deposit_address, hd_derivation_index
+          INTO inv_status, inv_airlock_mode, inv_airlock_status, inv_risk_score, inv_parent_id,
+               inv_chain, inv_asset, inv_deposit_address, inv_hd_index
+          FROM invoices
+         WHERE id = NEW.invoice_id
+           FOR SHARE;
+    END IF;
 
     IF NOT FOUND THEN
         RAISE EXCEPTION 'sweep_jobs zero-taint violation: invoice % not found', NEW.invoice_id;
