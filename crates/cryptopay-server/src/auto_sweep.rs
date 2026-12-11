@@ -20,10 +20,12 @@
 //!    integer RBF replacement intents (only marking prior broadcasts `replaced_rbf` upon confirmed
 //!    replacement broadcast), and atomic reorg cancellation.
 
-use cryptopay_types::{Asset, Chain};
+use cryptopay_chains::{MAX_FEE_SAMPLE_AGE_SECS, estimate_rail_fee, verify_block_still_canonical};
+use cryptopay_types::{Asset, Chain, PaymentRail};
 use serde::{Deserialize, Serialize};
 use serde_json::json;
 use sqlx::{PgPool, Postgres, Row, Transaction};
+use time::OffsetDateTime;
 
 use crate::error::ServerError;
 use crate::repo;
@@ -478,8 +480,8 @@ pub async fn run_secondary_kyt_presweep_gate(
     let asset = parse_asset(&job.asset)?;
 
     // Fetch all non-reorged incoming transfers on this invoice to re-screen every sender.
-    let senders: Vec<(i64, Option<String>, String, String)> = sqlx::query_as(
-        "SELECT id, from_address, tx_hash, amount_atomic::text \
+    let senders: Vec<(i64, Option<String>, String, String, i64, String)> = sqlx::query_as(
+        "SELECT id, from_address, tx_hash, amount_atomic::text, block_number, block_hash \
          FROM chain_txs \
          WHERE invoice_id = $1 AND reorged = FALSE \
          ORDER BY id ASC",
@@ -488,12 +490,12 @@ pub async fn run_secondary_kyt_presweep_gate(
     .fetch_all(&state.pool)
     .await?;
 
-    let screened_tx_ids: Vec<i64> = senders.iter().map(|(id, _, _, _)| *id).collect();
+    let screened_tx_ids: Vec<i64> = senders.iter().map(|(id, _, _, _, _, _)| *id).collect();
     let mut worst_quarantine: Option<(cryptopay_risk::RiskVerdict, Vec<String>, Option<String>)> =
         None;
     let mut worst_review: Option<(cryptopay_risk::RiskVerdict, Vec<String>, Option<String>)> = None;
 
-    for (_tx_id, from_opt, tx_hash, amt_s) in &senders {
+    for (_tx_id, from_opt, tx_hash, amt_s, _blk_num, _blk_hash) in &senders {
         let amt_u128 = amt_s.parse::<u128>().ok();
         let (verdict, sources) = evaluate_deposit_risk(
             state,
@@ -523,27 +525,59 @@ pub async fn run_secondary_kyt_presweep_gate(
         }
     }
 
-    let mut tx = state.pool.begin().await?;
-
-    // 1. Lock sweep_jobs & validate our fencing lease token before writing anything.
-    let job_lock = sqlx::query(
-        "SELECT status, next_retry_at::text AS lease FROM sweep_jobs WHERE id = $1 FOR UPDATE",
-    )
-    .bind(job.id)
-    .fetch_optional(&mut *tx)
-    .await?
-    .ok_or(ServerError::NotFound)?;
-    let current_job_status: String = job_lock.get("status");
-    let current_lease: String = job_lock.get("lease");
-    if current_job_status != "prescreening" || current_lease != job.claim_lease_token {
-        tx.rollback().await?;
-        return Ok(PreSweepGateDecision::StaleOrCancelled {
-            job_id: job.id,
-            current_status: current_job_status,
-        });
+    // Post-soak on-chain canonicality revalidation when live RPC providers are configured for this chain.
+    // Prevents signing an invoice whose block was orphaned after the 15-minute reorg-monitor window closed!
+    if worst_quarantine.is_none()
+        && worst_review.is_none()
+        && let Some(rpc_pool) = state.rpc_pools.get(&chain)
+        && !rpc_pool.providers.is_empty()
+    {
+        for (tx_id, _from_opt, _tx_hash, amt_s, blk_num, blk_hash) in &senders {
+            if *blk_num <= 0 || blk_hash.trim().is_empty() {
+                continue;
+            }
+            let Ok(block_u64) = u64::try_from(*blk_num) else {
+                continue;
+            };
+            match verify_block_still_canonical(
+                &state.http_client,
+                &rpc_pool.providers,
+                chain,
+                block_u64,
+                blk_hash,
+            )
+            .await
+            {
+                Ok(true) => {}
+                Ok(false) => {
+                    let target = repo::ReorgWatchTarget {
+                        invoice_id: job.invoice_id.clone(),
+                        chain_tx_id: *tx_id,
+                        chain: job.chain.clone(),
+                        asset: job.asset.clone(),
+                        block_number: *blk_num,
+                        block_hash: blk_hash.clone(),
+                        amount_atomic: amt_s.clone(),
+                    };
+                    repo::mark_invoice_reorged_tx(&state.pool, &state.keys, &target).await?;
+                    return Ok(PreSweepGateDecision::StaleOrCancelled {
+                        job_id: job.id,
+                        current_status: "reorged_post_soak".to_owned(),
+                    });
+                }
+                Err(_) => {
+                    return Ok(PreSweepGateDecision::StaleOrCancelled {
+                        job_id: job.id,
+                        current_status: "canonicality_unconfirmed_deferred".to_owned(),
+                    });
+                }
+            }
+        }
     }
 
-    // 2. Lock invoices & revalidate that it is still settled + clean (preserves concurrent reorged_hold!).
+    let mut tx = state.pool.begin().await?;
+
+    // 1. Lock `invoices` FIRST (matching `mark_invoice_reorged_tx` -> trigger lock order to prevent deadlocks!).
     let inv_lock =
         sqlx::query("SELECT status, airlock_status FROM invoices WHERE id = $1 FOR UPDATE")
             .bind(&job.invoice_id)
@@ -562,32 +596,52 @@ pub async fn run_secondary_kyt_presweep_gate(
         });
     }
 
-    // 3. Revalidate that every screened transfer is still non-reorged (and at least one exists).
-    if screened_tx_ids.is_empty() {
-        tx.rollback().await?;
-        return Ok(PreSweepGateDecision::StaleOrCancelled {
-            job_id: job.id,
-            current_status: "no_active_transfers".to_owned(),
-        });
-    }
-    let active_screened_count: i64 = sqlx::query_scalar(
-        "SELECT COUNT(*) FROM chain_txs \
-         WHERE invoice_id = $1 AND id = ANY($2) AND reorged = FALSE",
+    // 2. Lock `sweep_jobs` SECOND and verify BOTH fencing token equality AND active non-expired lease!
+    let job_lock = sqlx::query(
+        "SELECT status, next_retry_at::text AS lease, (next_retry_at > NOW()) AS lease_active \
+         FROM sweep_jobs WHERE id = $1 FOR UPDATE",
     )
-    .bind(&job.invoice_id)
-    .bind(&screened_tx_ids)
-    .fetch_one(&mut *tx)
-    .await?;
-    let expected_count = i64::try_from(screened_tx_ids.len()).unwrap_or(i64::MAX);
-    if active_screened_count != expected_count {
+    .bind(job.id)
+    .fetch_optional(&mut *tx)
+    .await?
+    .ok_or(ServerError::NotFound)?;
+    let current_job_status: String = job_lock.get("status");
+    let current_lease: String = job_lock.get("lease");
+    let lease_active: bool = job_lock.get("lease_active");
+    if current_job_status != "prescreening"
+        || current_lease != job.claim_lease_token
+        || !lease_active
+    {
         tx.rollback().await?;
         return Ok(PreSweepGateDecision::StaleOrCancelled {
             job_id: job.id,
-            current_status: "transfer_reorged_during_prescreen".to_owned(),
+            current_status: if !lease_active && current_job_status == "prescreening" {
+                "lease_expired".to_owned()
+            } else {
+                current_job_status
+            },
         });
     }
 
-    // 4. Orange/Red quarantine verdict -> burn Airlock child, persist risk + audit_log, abort sweep.
+    // 3. Require the COMPLETE active non-reorged transfer set to match `screened_tx_ids` exactly
+    //    (catches both mid-screening reorgs AND newly settled second transfers!).
+    let current_active_ids: Vec<i64> = sqlx::query_scalar(
+        "SELECT id FROM chain_txs \
+         WHERE invoice_id = $1 AND reorged = FALSE \
+         ORDER BY id ASC",
+    )
+    .bind(&job.invoice_id)
+    .fetch_all(&mut *tx)
+    .await?;
+    if current_active_ids.is_empty() || current_active_ids != screened_tx_ids {
+        tx.rollback().await?;
+        return Ok(PreSweepGateDecision::StaleOrCancelled {
+            job_id: job.id,
+            current_status: "transfer_set_changed_during_prescreen".to_owned(),
+        });
+    }
+
+    // 4. Orange/Red quarantine verdict -> burn Airlock child, persist risk + audit_log + webhook, abort sweep.
     if let Some((verdict, sources, sender_opt)) = worst_quarantine {
         sqlx::query(
             "UPDATE invoices \
@@ -612,6 +666,28 @@ pub async fn run_secondary_kyt_presweep_gate(
             &sources,
         )
         .await?;
+
+        if let Some(target_url) = &state.keys.webhook_target_url {
+            repo::enqueue_generic_webhook_tx(
+                &mut tx,
+                &job.invoice_id,
+                "invoice.quarantined_aml",
+                target_url,
+                json!({
+                    "invoice_id": &job.invoice_id,
+                    "external_order_id": &inv.external_order_id,
+                    "status": "quarantined_aml_hold",
+                    "airlock_status": "quarantined_burned",
+                    "chain": &job.chain,
+                    "asset": &job.asset,
+                    "sweep_job_id": job.id,
+                    "risk_score": verdict.score,
+                    "risk_band": verdict.band.as_str(),
+                    "reasons": &verdict.reasons,
+                }),
+            )
+            .await?;
+        }
 
         repo::append_audit_log_tx(
             &mut tx,
@@ -651,7 +727,9 @@ pub async fn run_secondary_kyt_presweep_gate(
         });
     }
 
-    // 5. Yellow verdict -> hold for manual review without burning the invoice or signing!
+    // 5. Yellow verdict -> hold out of automatic sweep queue (`failed` with `yellow_manual_review_hold:`
+    //    marker) until an operator explicitly resolves via `release_manual_review_sweep_job`, keeping
+    //    Yellow strictly separate from permanent Airlock burn (`quarantined_burned`).
     if let Some((verdict, sources, sender_opt)) = worst_review {
         crate::repo_v54::insert_risk_assessment_tx(
             &mut tx,
@@ -681,17 +759,13 @@ pub async fn run_secondary_kyt_presweep_gate(
 
         sqlx::query(
             "UPDATE sweep_jobs \
-             SET status = 'queued', \
-                 next_retry_at = NOW() + INTERVAL '1 hour', \
+             SET status = 'failed', \
                  last_error = $2, \
                  updated_at = NOW() \
-             WHERE id = $1 AND status = 'prescreening' AND next_retry_at::text = $3",
+             WHERE id = $1 AND status = 'prescreening' AND next_retry_at::text = $3 AND next_retry_at > NOW()",
         )
         .bind(job.id)
-        .bind(format!(
-            "secondary_kyt_presweep_yellow_hold:score={}",
-            verdict.score
-        ))
+        .bind(format!("yellow_manual_review_hold:score={}", verdict.score))
         .bind(&job.claim_lease_token)
         .execute(&mut *tx)
         .await?;
@@ -704,10 +778,10 @@ pub async fn run_secondary_kyt_presweep_gate(
         });
     }
 
-    // 6. Strictly Green across all transfers -> advance to `signing` (fenced + verified rows_affected == 1).
+    // 6. Strictly Green across all transfers -> advance to `signing` (fenced + active lease + rows_affected == 1).
     let res = sqlx::query(
         "UPDATE sweep_jobs SET status = 'signing', updated_at = NOW() \
-         WHERE id = $1 AND status = 'prescreening' AND next_retry_at::text = $2",
+         WHERE id = $1 AND status = 'prescreening' AND next_retry_at::text = $2 AND next_retry_at > NOW()",
     )
     .bind(job.id)
     .bind(&job.claim_lease_token)
@@ -723,6 +797,53 @@ pub async fn run_secondary_kyt_presweep_gate(
     tx.commit().await?;
 
     Ok(PreSweepGateDecision::ApprovedForSigning { job_id: job.id })
+}
+
+/// Operator resolution helper for a Yellow manual-review held sweep job (`yellow_manual_review_hold:*`):
+/// appends an immutable `audit_log` entry and requeues the job only after explicit human sign-off.
+pub async fn release_manual_review_sweep_job(
+    pool: &PgPool,
+    sweep_job_id: i64,
+    operator: &str,
+    note: &str,
+) -> Result<(), ServerError> {
+    if note.trim().len() < 3 {
+        return Err(ServerError::BadRequest(
+            "operator audit note must be at least 3 characters",
+        ));
+    }
+    let mut tx = pool.begin().await?;
+    let invoice_id: String = sqlx::query_scalar(
+        "UPDATE sweep_jobs \
+         SET status = 'queued', \
+             last_error = NULL, \
+             next_retry_at = NOW(), \
+             updated_at = NOW() \
+         WHERE id = $1 \
+           AND status = 'failed' \
+           AND last_error LIKE 'yellow_manual_review_hold:%' \
+         RETURNING invoice_id",
+    )
+    .bind(sweep_job_id)
+    .fetch_optional(&mut *tx)
+    .await?
+    .ok_or(ServerError::Conflict(
+        "sweep_job is not in yellow_manual_review_hold state",
+    ))?;
+
+    repo::append_audit_log_tx(
+        &mut tx,
+        operator,
+        "airlock.yellow_review_released",
+        &invoice_id,
+        &json!({
+            "sweep_job_id": sweep_job_id,
+            "note": note.trim(),
+        }),
+    )
+    .await?;
+    tx.commit().await?;
+    Ok(())
 }
 
 /// Allocates a strictly monotonic per-sender nonce under `pg_advisory_xact_lock` and persists
@@ -890,11 +1011,11 @@ pub async fn prepare_rbf_bump(
         return Ok(None);
     }
 
-    // Resume an existing unbroadcast replacement intent idempotently without burning a bump!
+    // Resume an existing unbroadcast replacement intent (`intent_recorded` OR `signed`) idempotently without burning a bump!
     let pending_replacement = sqlx::query(
         "SELECT id, attempt_no, max_fee_per_gas::text AS fee \
          FROM sweep_attempts \
-         WHERE sweep_job_id = $1 AND status = 'intent_recorded' \
+         WHERE sweep_job_id = $1 AND status IN ('intent_recorded', 'signed') \
          ORDER BY attempt_no DESC \
          LIMIT 1",
     )
@@ -968,6 +1089,10 @@ pub async fn prepare_rbf_bump(
 /// Atomically records that an RBF replacement attempt has been broadcast:
 /// marks the new `attempt_id` as `broadcast` with `replacement_tx_hash`, retires prior
 /// `broadcast` attempts to `replaced_rbf`, and increments `sweep_jobs.rbf_bumps`.
+///
+/// Idempotent on exact replay: if `attempt_id` is already `broadcast` with the exact same
+/// `replacement_tx_hash`, returns `Ok(())` without incrementing `rbf_bumps` a second time;
+/// rejects conflicting hashes.
 pub async fn confirm_rbf_broadcast(
     pool: &PgPool,
     sweep_job_id: i64,
@@ -975,22 +1100,43 @@ pub async fn confirm_rbf_broadcast(
     replacement_tx_hash: &str,
 ) -> Result<(), ServerError> {
     let mut tx = pool.begin().await?;
-    let updated_attempt = sqlx::query(
+    let att_row = sqlx::query(
+        "SELECT status, tx_hash FROM sweep_attempts WHERE id = $1 AND sweep_job_id = $2 FOR UPDATE",
+    )
+    .bind(attempt_id)
+    .bind(sweep_job_id)
+    .fetch_optional(&mut *tx)
+    .await?
+    .ok_or(ServerError::NotFound)?;
+    let att_status: String = att_row.get("status");
+    let att_hash: Option<String> = att_row.get("tx_hash");
+    if att_status == "broadcast" {
+        if att_hash.as_deref() == Some(replacement_tx_hash) {
+            tx.commit().await?;
+            return Ok(());
+        }
+        tx.rollback().await?;
+        return Err(ServerError::Conflict(
+            "RBF replacement attempt already broadcast with a different tx_hash",
+        ));
+    }
+    if !matches!(att_status.as_str(), "intent_recorded" | "signed") {
+        tx.rollback().await?;
+        return Err(ServerError::Conflict(
+            "RBF replacement attempt is not in intent_recorded/signed state",
+        ));
+    }
+
+    sqlx::query(
         "UPDATE sweep_attempts \
          SET status = 'broadcast', tx_hash = $3 \
-         WHERE id = $1 AND sweep_job_id = $2 AND status IN ('intent_recorded', 'signed')",
+         WHERE id = $1 AND sweep_job_id = $2",
     )
     .bind(attempt_id)
     .bind(sweep_job_id)
     .bind(replacement_tx_hash)
     .execute(&mut *tx)
     .await?;
-    if updated_attempt.rows_affected() != 1 {
-        tx.rollback().await?;
-        return Err(ServerError::Conflict(
-            "RBF replacement attempt is not in intent_recorded/signed state",
-        ));
-    }
 
     sqlx::query(
         "UPDATE sweep_attempts \
@@ -1022,9 +1168,109 @@ pub async fn confirm_rbf_broadcast(
     Ok(())
 }
 
+/// Enabled-only Mode B producer: discovers settled, clean (`clean_ready_to_sweep`) invoices
+/// that do not yet have a `sweep_jobs` entry, resolves the verified `[active]` Cold Vault
+/// destination from `state.wallets`, estimates current rail gas in micro-USD from `state.fees`,
+/// and submits them through [`enqueue_clean_sweep_job`] (enforcing EV gas, 24h velocity, and
+/// 15-minute soak invariants). Deferred candidates remain unqueued and retry on later ticks.
+pub async fn enqueue_eligible_clean_invoices_once(
+    state: &AppState,
+    cfg: &AutoSweepConfig,
+) -> Result<usize, ServerError> {
+    if !cfg.enabled {
+        return Ok(0);
+    }
+    let candidates: Vec<(String, String, String, i64)> = sqlx::query_as(
+        "SELECT i.id, i.chain, i.asset, i.quoted_usd_cents \
+         FROM invoices i \
+         WHERE i.status IN ('confirmed', 'overpaid') \
+           AND i.airlock_status = 'clean_ready_to_sweep' \
+           AND i.chain IS NOT NULL \
+           AND i.asset IS NOT NULL \
+           AND i.deposit_address IS NOT NULL \
+           AND NOT EXISTS (SELECT 1 FROM sweep_jobs s WHERE s.invoice_id = i.id) \
+         ORDER BY i.updated_at ASC, i.id ASC \
+         LIMIT 32",
+    )
+    .fetch_all(&state.pool)
+    .await?;
+
+    let wallets = state.wallets.load();
+    let fee_snap = state.fees.snapshot();
+    let oracle_snap = state.oracle.snapshot();
+    let now_unix = u64::try_from(OffsetDateTime::now_utc().unix_timestamp().max(0)).unwrap_or(0);
+    let mut queued_count = 0usize;
+
+    for (inv_id, chain_s, asset_s, quoted_cents) in candidates {
+        let (Ok(chain), Ok(asset)) = (parse_chain(&chain_s), parse_asset(&asset_s)) else {
+            continue;
+        };
+        let dest_opt = match chain {
+            Chain::Ethereum | Chain::Bsc | Chain::Arbitrum | Chain::Base | Chain::Polygon => {
+                wallets
+                    .active_evm
+                    .first()
+                    .map(cryptopay_types::EvmAddress::to_eip55)
+            }
+            Chain::Tron => wallets
+                .active_tron
+                .first()
+                .map(cryptopay_types::TronAddress::to_base58),
+            Chain::Ton => wallets
+                .active_ton
+                .first()
+                .map(cryptopay_types::TonAddress::to_non_bounceable_uq),
+        };
+        let Some(destination_address) = dest_opt else {
+            continue;
+        };
+        let Ok(spec) = (PaymentRail { chain, asset }).spec() else {
+            continue;
+        };
+        let fee_est = estimate_rail_fee(
+            spec,
+            &fee_snap,
+            &oracle_snap,
+            100,
+            now_unix,
+            MAX_FEE_SAMPLE_AGE_SECS,
+        );
+        let gas_usd_micros = u128::from(fee_est.fee_usd_micros);
+        let value_usd_micros = u128::try_from(quoted_cents.max(0))
+            .unwrap_or(0)
+            .saturating_mul(10_000);
+        match enqueue_clean_sweep_job(
+            &state.pool,
+            &inv_id,
+            &destination_address,
+            0,
+            gas_usd_micros,
+            value_usd_micros,
+            cfg,
+        )
+        .await
+        {
+            Ok(EnqueueSweepOutcome::Queued { .. }) => {
+                queued_count = queued_count.saturating_add(1);
+            }
+            Ok(
+                EnqueueSweepOutcome::AlreadyQueued
+                | EnqueueSweepOutcome::DeferredHighGas { .. }
+                | EnqueueSweepOutcome::DeferredVelocityCap { .. },
+            ) => {}
+            Err(err) => {
+                eprintln!("auto_sweep: enqueue candidate invoice_id={inv_id} failed: {err:?}");
+            }
+        }
+    }
+    Ok(queued_count)
+}
+
 /// Executes one opt-in Mode B background sweep worker tick across all configured rails:
-/// claims runnable soaked jobs (`FOR UPDATE SKIP LOCKED`) and runs the mandatory Secondary
-/// KYT Pre-Sweep Gate before handing approved `signing` jobs to the isolated `cryptopay-signer`.
+/// 1. Discovers & enqueues eligible `clean_ready_to_sweep` invoices via [`enqueue_eligible_clean_invoices_once`].
+/// 2. Claims runnable soaked jobs (`FOR UPDATE SKIP LOCKED`) and runs the mandatory Secondary
+///    KYT Pre-Sweep Gate before handing approved `signing` jobs to the isolated `cryptopay-signer`.
+///    Per-job screening errors are logged and isolated so remaining rails continue in the same tick.
 pub async fn run_auto_sweep_tick_once(
     state: &AppState,
     cfg: &AutoSweepConfig,
@@ -1032,38 +1278,58 @@ pub async fn run_auto_sweep_tick_once(
     if !cfg.enabled {
         return Ok(0);
     }
+    if let Err(err) = enqueue_eligible_clean_invoices_once(state, cfg).await {
+        eprintln!("auto_sweep: producer enqueue pass error: {err:?}");
+    }
     let mut processed = 0usize;
     for chain in AUTO_SWEEP_CHAINS {
-        while let Some(job) = claim_next_runnable_sweep_job(&state.pool, chain).await? {
-            let decision = run_secondary_kyt_presweep_gate(state, &job).await?;
-            match decision {
-                PreSweepGateDecision::ApprovedForSigning { job_id } => {
+        while let Some(job) = match claim_next_runnable_sweep_job(&state.pool, chain).await {
+            Ok(opt) => opt,
+            Err(err) => {
+                eprintln!(
+                    "auto_sweep: claim error on chain={}: {err:?}",
+                    chain.as_str()
+                );
+                None
+            }
+        } {
+            match run_secondary_kyt_presweep_gate(state, &job).await {
+                Ok(PreSweepGateDecision::ApprovedForSigning { job_id }) => {
                     eprintln!(
                         "auto_sweep: approved sweep_job_id={job_id} chain={} signer_configured={}",
                         job.chain,
                         cfg.signer_base_url.is_some()
                     );
+                    processed = processed.saturating_add(1);
                 }
-                PreSweepGateDecision::DeferredManualReview { job_id, score, .. } => {
+                Ok(PreSweepGateDecision::DeferredManualReview { job_id, score, .. }) => {
                     eprintln!(
                         "auto_sweep: held Yellow sweep_job_id={job_id} score={score} for manual review"
                     );
+                    processed = processed.saturating_add(1);
                 }
-                PreSweepGateDecision::AbortedQuarantine { job_id, score, .. } => {
+                Ok(PreSweepGateDecision::AbortedQuarantine { job_id, score, .. }) => {
                     eprintln!(
                         "auto_sweep: quarantined & burned late-tainted sweep_job_id={job_id} score={score}"
                     );
+                    processed = processed.saturating_add(1);
                 }
-                PreSweepGateDecision::StaleOrCancelled {
+                Ok(PreSweepGateDecision::StaleOrCancelled {
                     job_id,
                     current_status,
-                } => {
+                }) => {
                     eprintln!(
                         "auto_sweep: skipped stale/cancelled sweep_job_id={job_id} status={current_status}"
                     );
                 }
+                Err(err) => {
+                    eprintln!(
+                        "auto_sweep: presweep screening error sweep_job_id={} chain={}: {err:?}",
+                        job.id, job.chain
+                    );
+                    break;
+                }
             }
-            processed = processed.saturating_add(1);
         }
     }
     Ok(processed)
