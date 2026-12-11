@@ -2118,6 +2118,20 @@ async fn allocate_deposit_slot_tx(
     }
     for addr in candidates {
         let addr_str = addr.to_display_string();
+        // Zero-Contamination Shared-Pool Guard (C5): retire/skip any shared pool address that
+        // received a quarantined/burned AML deposit so future clean payers are NEVER mixed with it!
+        let addr_burned: bool = sqlx::query_scalar(
+            "SELECT EXISTS (SELECT 1 FROM invoices \
+             WHERE chain = $1 AND deposit_address = $2 \
+               AND (status = 'quarantined_aml_hold' OR airlock_status = 'quarantined_burned'))",
+        )
+        .bind(rail.chain.as_str())
+        .bind(&addr_str)
+        .fetch_one(&mut **tx)
+        .await?;
+        if addr_burned {
+            continue;
+        }
         let lock_key = format!(
             "slot:{}:{}:{addr_str}",
             rail.chain.as_str(),

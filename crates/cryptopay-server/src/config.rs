@@ -205,15 +205,13 @@ impl WalletRegistry {
     }
 
     /// Returns the watch-only HD `xpub` used for isolated `hd_per_invoice` Airlock derivation on `chain`.
+    /// NEVER falls back to `[active]` Cold Vault `xpub` (prevents untrusted payer funds from ever
+    /// landing directly on clean Cold Vault HD children!).
     pub fn airlock_hd_xpub(&self, chain: Chain) -> Option<&str> {
         if chain.is_evm() {
-            self.airlock_evm_xpub
-                .as_deref()
-                .or(self.active_evm_xpub.as_deref())
+            self.airlock_evm_xpub.as_deref()
         } else if chain == Chain::Tron {
-            self.airlock_tron_xpub
-                .as_deref()
-                .or(self.active_tron_xpub.as_deref())
+            self.airlock_tron_xpub.as_deref()
         } else {
             None
         }
