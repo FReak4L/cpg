@@ -21,6 +21,22 @@ pub const fn max_gas_topup_atomic(chain: Chain) -> u128 {
     }
 }
 
+/// Hard per-chain ceiling on EIP-1559 `max_fee_per_gas` (in wei) to block validator fee-burn
+/// drain attacks (`CWE-1284`) even if the gateway host is compromised.
+pub const fn max_evm_fee_per_gas_wei(chain: Chain) -> u128 {
+    match chain {
+        Chain::Ethereum => 500_000_000_000,              // 500 gwei
+        Chain::Bsc | Chain::Polygon => 200_000_000_000,  // 200 gwei
+        Chain::Arbitrum | Chain::Base => 50_000_000_000, // 50 gwei
+        Chain::Tron | Chain::Ton => 0,
+    }
+}
+
+/// Rolling 24-hour cumulative `GasTopUp` budget per chain (`10x` single-tx ceiling, `CWE-770`).
+pub const fn max_daily_gas_topup_atomic(chain: Chain) -> u128 {
+    max_gas_topup_atomic(chain).saturating_mul(10)
+}
+
 /// Explicitly declared purpose of a signing request.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
@@ -59,22 +75,45 @@ struct RawWalletSet {
 
 /// Independently verified, immutable Cold Vault + Airlock destination policy loaded directly
 /// from offline-signed `wallets.toml` + `wallets.toml.sig` against the pinned Merchant Root pubkey.
+///
+/// All fields are strictly private so library callers can NEVER mutate destination allowlists
+/// after `load_verified` succeeds.
 #[derive(Debug, Clone)]
 pub struct VerifiedColdVaultPolicy {
-    pub merchant_id: String,
-    pub active_evm: Vec<EvmAddress>,
-    pub active_tron: Vec<TronAddress>,
-    pub active_ton: Vec<TonAddress>,
-    pub airlock_evm: Vec<EvmAddress>,
-    pub airlock_tron: Vec<TronAddress>,
-    pub airlock_ton: Vec<TonAddress>,
-    pub airlock_evm_xpub: Option<String>,
-    pub airlock_tron_xpub: Option<String>,
-    pub airlock_ton_pubkey: Option<[u8; 32]>,
-    pub airlock_ton_base_subwallet_id: u32,
+    merchant_id: String,
+    active_evm: Vec<EvmAddress>,
+    active_tron: Vec<TronAddress>,
+    active_ton: Vec<TonAddress>,
+    airlock_evm: Vec<EvmAddress>,
+    airlock_tron: Vec<TronAddress>,
+    airlock_ton: Vec<TonAddress>,
+    airlock_evm_xpub: Option<String>,
+    airlock_tron_xpub: Option<String>,
+    airlock_ton_pubkey: Option<[u8; 32]>,
+    airlock_ton_base_subwallet_id: u32,
 }
 
 impl VerifiedColdVaultPolicy {
+    /// Returns the verified `merchant_id` from signed `wallets.toml`.
+    pub fn merchant_id(&self) -> &str {
+        &self.merchant_id
+    }
+
+    /// Read-only view of pinned `[active]` EVM Cold Vault addresses.
+    pub fn active_evm(&self) -> &[EvmAddress] {
+        &self.active_evm
+    }
+
+    /// Read-only view of pinned `[active]` TRON Cold Vault addresses.
+    pub fn active_tron(&self) -> &[TronAddress] {
+        &self.active_tron
+    }
+
+    /// Read-only view of pinned `[active]` TON Cold Vault addresses.
+    pub fn active_ton(&self) -> &[TonAddress] {
+        &self.active_ton
+    }
+
     /// Cryptographically verifies `wallets.toml` + `wallets.toml.sig` against `root_ed25519_pubkey`
     /// and extracts the immutable destination allowlist.
     pub fn load_verified(
@@ -216,22 +255,34 @@ impl VerifiedColdVaultPolicy {
 
     /// Returns `true` iff `contract` is an official allowlisted ERC-20 token contract on `chain`.
     pub fn is_allowlisted_evm_token_contract(chain: Chain, contract: EvmAddress) -> bool {
-        ALLOWED_RAILS.iter().any(|spec| {
-            spec.rail.chain == chain
-                && spec.contract.is_some_and(|c| {
-                    EvmAddress::parse(c.address).is_ok_and(|allowed| allowed == contract)
-                })
-        })
+        for spec in ALLOWED_RAILS {
+            if spec.rail.chain != chain {
+                continue;
+            }
+            if let Some(c) = spec.contract
+                && let Ok(allowed) = EvmAddress::parse(c.address)
+                && allowed == contract
+            {
+                return true;
+            }
+        }
+        false
     }
 
     /// Returns `true` iff `contract` is an official allowlisted TRC-20 token contract on TRON.
     pub fn is_allowlisted_tron_token_contract(contract: TronAddress) -> bool {
-        ALLOWED_RAILS.iter().any(|spec| {
-            spec.rail.chain == Chain::Tron
-                && spec.contract.is_some_and(|c| {
-                    TronAddress::parse_base58(c.address).is_ok_and(|allowed| allowed == contract)
-                })
-        })
+        for spec in ALLOWED_RAILS {
+            if spec.rail.chain != Chain::Tron {
+                continue;
+            }
+            if let Some(c) = spec.contract
+                && let Ok(allowed) = TronAddress::parse_base58(c.address)
+                && allowed == contract
+            {
+                return true;
+            }
+        }
+        false
     }
 }
 
