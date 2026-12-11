@@ -647,9 +647,10 @@ fn verify_sweep_manifest_json(
                 item.invoice_id, item.risk_score
             ));
         }
-        let is_tron = match item.chain.as_str() {
-            "tron" => true,
-            "ethereum" | "bsc" | "arbitrum" | "base" | "polygon" => false,
+        let chain_kind = match item.chain.as_str() {
+            "tron" => "tron",
+            "ton" => "ton",
+            "ethereum" | "bsc" | "arbitrum" | "base" | "polygon" => "evm",
             other => {
                 return Err(format!(
                     "UNSUPPORTED CHAIN REJECTION: invoice {} has unsupported chain '{other}'",
@@ -660,41 +661,68 @@ fn verify_sweep_manifest_json(
         let path_str = if let Some(idx) = item.hd_derivation_index {
             let idx_u32 =
                 u32::try_from(idx).map_err(|_| "negative hd_derivation_index".to_owned())?;
-            if is_tron {
-                let xpub = airlock_tron_xpub.ok_or_else(|| {
-                    format!(
-                        "SECURITY REJECTION: --airlock-tron-xpub is REQUIRED to verify HD item {}",
-                        item.invoice_id
-                    )
-                })?;
-                let derived = derive_tron_child(xpub, idx_u32).map_err(|e| e.to_string())?;
-                let actual =
-                    TronAddress::parse_base58(&item.deposit_address).map_err(|e| e.to_string())?;
-                if derived != actual {
+            match chain_kind {
+                "tron" => {
+                    let xpub = airlock_tron_xpub.ok_or_else(|| {
+                        format!(
+                            "SECURITY REJECTION: --airlock-tron-xpub is REQUIRED to verify HD item {}",
+                            item.invoice_id
+                        )
+                    })?;
+                    let derived = derive_tron_child(xpub, idx_u32).map_err(|e| e.to_string())?;
+                    let actual = TronAddress::parse_base58(&item.deposit_address)
+                        .map_err(|e| e.to_string())?;
+                    if derived != actual {
+                        return Err(format!(
+                            "ADDRESS MISMATCH: invoice {} does not match airlock_tron_xpub/{idx_u32}",
+                            item.invoice_id
+                        ));
+                    }
+                    format!("m/44'/195'/0'/0/{idx_u32}")
+                }
+                "evm" => {
+                    let xpub = airlock_evm_xpub.ok_or_else(|| {
+                        format!(
+                            "SECURITY REJECTION: --airlock-evm-xpub is REQUIRED to verify HD item {}",
+                            item.invoice_id
+                        )
+                    })?;
+                    let derived = derive_evm_child(xpub, idx_u32).map_err(|e| e.to_string())?;
+                    let actual =
+                        EvmAddress::parse(&item.deposit_address).map_err(|e| e.to_string())?;
+                    if derived != actual {
+                        return Err(format!(
+                            "ADDRESS MISMATCH: invoice {} does not match airlock_evm_xpub/{idx_u32}",
+                            item.invoice_id
+                        ));
+                    }
+                    format!("m/44'/60'/0'/0/{idx_u32}")
+                }
+                _ => {
                     return Err(format!(
-                        "ADDRESS MISMATCH: invoice {} does not match airlock_tron_xpub/{idx_u32}",
+                        "SECURITY REJECTION: TON invoice {} cannot use BIP-32 hd_derivation_index in Mode A manifest",
                         item.invoice_id
                     ));
                 }
-                format!("m/44'/195'/0'/0/{idx_u32}")
-            } else {
-                let xpub = airlock_evm_xpub.ok_or_else(|| {
-                    format!(
-                        "SECURITY REJECTION: --airlock-evm-xpub is REQUIRED to verify HD item {}",
-                        item.invoice_id
-                    )
-                })?;
-                let derived = derive_evm_child(xpub, idx_u32).map_err(|e| e.to_string())?;
-                let actual = EvmAddress::parse(&item.deposit_address).map_err(|e| e.to_string())?;
-                if derived != actual {
-                    return Err(format!(
-                        "ADDRESS MISMATCH: invoice {} does not match airlock_evm_xpub/{idx_u32}",
-                        item.invoice_id
-                    ));
-                }
-                format!("m/44'/60'/0'/0/{idx_u32}")
             }
         } else {
+            match chain_kind {
+                "tron" => {
+                    TronAddress::parse_base58(&item.deposit_address).map_err(|e| {
+                        format!("INVALID TRON POOL ADDRESS on {}: {e}", item.invoice_id)
+                    })?;
+                }
+                "evm" => {
+                    EvmAddress::parse(&item.deposit_address).map_err(|e| {
+                        format!("INVALID EVM POOL ADDRESS on {}: {e}", item.invoice_id)
+                    })?;
+                }
+                _ => {
+                    TonAddress::parse(&item.deposit_address).map_err(|e| {
+                        format!("INVALID TON POOL ADDRESS on {}: {e}", item.invoice_id)
+                    })?;
+                }
+            }
             "pool".to_owned()
         };
         println!(
@@ -1019,6 +1047,7 @@ metadata_x25519_pubkey_hex = "8520f0098930a754748b7ddcb43ef75a0dbf3a0d26381af4eb
     }
 
     #[test]
+    #[allow(clippy::too_many_lines)]
     fn sweep_manifest_enforces_risk_score_bounds_and_explicit_chain_allowlist() {
         use ed25519_dalek::Signer as _;
 
@@ -1103,8 +1132,47 @@ metadata_x25519_pubkey_hex = "8520f0098930a754748b7ddcb43ef75a0dbf3a0d26381af4eb
         )
         .unwrap();
 
+        // Valid clean TON pool item passes (compatible with mixed TON/EVM Mode A manifest exports)
+        let ton_pool_addr = "EQAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAM9c";
+        verify_sweep_manifest_json(
+            &pk_hex,
+            &make_signed("ton", ton_pool_addr, None, Some(0)),
+            Some(evm_xpub),
+            Some(tron_xpub),
+            Some("accsell"),
+            3_600,
+            now_ts + 10,
+        )
+        .unwrap();
+        // TON with BIP-32 HD index or invalid TON address MUST fail
+        let ton_hd_err = verify_sweep_manifest_json(
+            &pk_hex,
+            &make_signed("ton", ton_pool_addr, Some(2), Some(0)),
+            Some(evm_xpub),
+            Some(tron_xpub),
+            Some("accsell"),
+            3_600,
+            now_ts + 10,
+        )
+        .unwrap_err();
+        assert!(ton_hd_err.contains("SECURITY REJECTION"), "{ton_hd_err}");
+        let ton_bad_addr_err = verify_sweep_manifest_json(
+            &pk_hex,
+            &make_signed("ton", &evm_child, None, Some(0)),
+            Some(evm_xpub),
+            Some(tron_xpub),
+            Some("accsell"),
+            3_600,
+            now_ts + 10,
+        )
+        .unwrap_err();
+        assert!(
+            ton_bad_addr_err.contains("INVALID TON POOL ADDRESS"),
+            "{ton_bad_addr_err}"
+        );
+
         // Unsupported chains (both HD and pool) MUST fail instead of falling through to EVM!
-        for bad_chain in ["solana", "ton", "bitcoin", "Ethereum"] {
+        for bad_chain in ["solana", "bitcoin", "Ethereum", "TRON"] {
             for hd_idx in [Some(2), None] {
                 let err = verify_sweep_manifest_json(
                     &pk_hex,

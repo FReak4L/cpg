@@ -77,10 +77,20 @@ async fn fetch_evm_block_hash(
             detail: "eth_getBlockByNumber returned JSON-RPC error".to_owned(),
         });
     }
-    let Some(block_obj) = val.get("result").and_then(serde_json::Value::as_object) else {
-        // `result: null` means block number does not exist on this chain (reorged past tip!)
+    let result_val = val.get("result").ok_or_else(|| ChainError::RpcTransport {
+        provider: ep.name.clone(),
+        detail: "eth_getBlockByNumber response missing result field".to_owned(),
+    })?;
+    if result_val.is_null() {
+        // Explicit `result: null` means block number does not exist on this chain (reorged past tip!)
         return Ok(None);
-    };
+    }
+    let block_obj = result_val
+        .as_object()
+        .ok_or_else(|| ChainError::RpcTransport {
+            provider: ep.name.clone(),
+            detail: "eth_getBlockByNumber result is neither object nor null".to_owned(),
+        })?;
     let hash_str = block_obj
         .get("hash")
         .and_then(serde_json::Value::as_str)
@@ -228,5 +238,45 @@ mod tests {
         .await
         .expect("JSON-RPC response with `error: null` must be treated as success");
         assert!(ok);
+    }
+
+    #[tokio::test]
+    async fn evm_missing_result_field_is_transport_error_not_false_reorg() {
+        let mk_app = || {
+            Router::new().route(
+                "/",
+                post(|| async {
+                    Json(json!({
+                        "jsonrpc": "2.0",
+                        "id": 1,
+                        "error": null
+                    }))
+                }),
+            )
+        };
+        let l1 = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let a1 = l1.local_addr().unwrap();
+        tokio::spawn(async move { axum::serve(l1, mk_app()).await.unwrap() });
+        let l2 = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let a2 = l2.local_addr().unwrap();
+        tokio::spawn(async move { axum::serve(l2, mk_app()).await.unwrap() });
+
+        let providers = vec![
+            ProviderEndpoint::new_test_loopback("evm1", format!("http://{a1}")),
+            ProviderEndpoint::new_test_loopback("evm2", format!("http://{a2}")),
+        ];
+        let client = reqwest::Client::new();
+        let res = verify_block_still_canonical(
+            &client,
+            &providers,
+            Chain::Ethereum,
+            1_000,
+            &format!("0x{}", "dd".repeat(32)),
+        )
+        .await;
+        assert!(
+            matches!(res, Err(ChainError::QuorumNotReached { .. })),
+            "missing result field must be transport error, not false reorg Ok(false): {res:?}"
+        );
     }
 }

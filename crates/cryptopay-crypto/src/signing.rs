@@ -326,7 +326,7 @@ mod tests {
         let now = 1_795_975_000_i64;
         let hdrs = BridgeHeaders {
             timestamp_unix: now,
-            nonce_hex: "0123456789abcdef0123456789abcdef".to_owned(),
+            nonce_hex: crate::auth::generate_random_nonce_hex().unwrap(),
             signature_hex: hex::encode(small_order_sig),
         };
         let mut cache = NonceReplayCache::new();
