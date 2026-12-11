@@ -11,7 +11,8 @@ use crate::error::ServerError;
 /// Strictly bounded RAM caps matching v5.3 ultra-low-RAM specification (`MemoryMax=96M`).
 pub const MAX_RATE_LIMIT_IPS: usize = 16_384;
 pub const MAX_NEGATIVE_TXID_ENTRIES: usize = 4_096;
-pub const NEGATIVE_TXID_TTL_SECS: u64 = 60;
+/// Short 10s negative TXID cache stops spam without locking impatient buyers out for a full minute.
+pub const NEGATIVE_TXID_TTL_SECS: u64 = 10;
 pub const MAX_GLOBAL_SSE: usize = 2_000;
 pub const MAX_SSE_PER_IP: usize = 5;
 
@@ -288,8 +289,8 @@ mod tests {
         let cache = NegativeTxidCache::new();
         assert!(!cache.is_cached_negative("bsc:0xdead", 1000).await);
         cache.record_not_found("bsc:0xdead", 1000).await;
-        assert!(cache.is_cached_negative("bsc:0xdead", 1030).await);
-        assert!(!cache.is_cached_negative("bsc:0xdead", 1061).await);
+        assert!(cache.is_cached_negative("bsc:0xdead", 1005).await);
+        assert!(!cache.is_cached_negative("bsc:0xdead", 1011).await);
     }
 
     #[tokio::test]

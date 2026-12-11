@@ -25,12 +25,13 @@ pub use evm::{
 };
 pub use fees::{
     ChainFeeSample, CongestionLevel, FeeSnapshot, FeeSource, FeeStore, MAX_FEE_SAMPLE_AGE_SECS,
-    RailFeeEstimate, estimate_rail_fee, fetch_evm_gas_price_wei, fetch_tron_chain_parameters,
+    RailFeeEstimate, estimate_rail_fee, estimate_rail_fee_for_recipient,
+    fee_usd_micros_to_billable_cents, fetch_evm_gas_price_wei, fetch_tron_chain_parameters,
     format_fee_usd_micros, parse_evm_hex_u128, parse_tron_chain_parameters, poll_chain_fee_sample,
 };
 pub use oracle::{
-    CHAINLINK_FEEDS, ChainlinkFeedSpec, ChainlinkRoundData, OracleQuote, OracleSnapshot,
-    OracleStore, TonDualDexTwap, decode_chainlink_latest_round_data,
+    CHAINLINK_FEEDS, ChainlinkFeedSpec, ChainlinkRoundData, FALLBACK_STABLECOIN_FEEDS, OracleQuote,
+    OracleSnapshot, OracleStore, TonDualDexTwap, decode_chainlink_latest_round_data,
     fetch_chainlink_price_usd_micros, fetch_ton_dual_dex_price_usd_micros,
     parse_dedust_reserves_usd_micros, parse_stonfi_pool_data_usd_micros, validate_chainlink_round,
 };
@@ -39,8 +40,8 @@ pub use quorum::{
     run_quorum_2_of_n,
 };
 pub use quote::{
-    CheckoutQuote, RankedRail, build_checkout_quote, rank_healthy_rails,
-    rank_healthy_rails_with_fees,
+    CheckoutQuote, RankedRail, build_checkout_quote, build_checkout_quote_micro,
+    rank_healthy_rails, rank_healthy_rails_with_fees,
 };
 pub use reorg::{normalize_block_hash, verify_block_still_canonical};
 pub use ssrf::{

@@ -354,16 +354,11 @@ pub struct QuarantinedInvoiceItem {
 pub async fn list_quarantined_invoices(
     pool: &PgPool,
 ) -> Result<Vec<QuarantinedInvoiceItem>, ServerError> {
-    let rows = sqlx::query(
-        "SELECT id, merchant_id, external_order_id, payment_link_id, parent_invoice_id, \
-         status, base_usd_cents, quoted_usd_cents, tolerance_cents, chain, asset, deposit_address, \
-         ton_memo, hd_derivation_index, expected_atomic::text AS expected_atomic, \
-         received_atomic::text AS received_atomic, oracle_price_usd_micros, rail_switch_count, \
-         signed_receipt_paseto, return_url, airlock_mode, airlock_status, risk_score, \
-         order_context_title, order_context_image_url, masked_buyer_hint, creator_ip_hash, sweep_tx_hash, \
-         expires_at, late_grace_until, confirmed_at, created_at \
-         FROM invoices WHERE status = 'quarantined_aml_hold' ORDER BY created_at DESC LIMIT 100",
-    )
+    let rows = sqlx::query(concat!(
+        "SELECT ",
+        crate::repo::invoice_cols!(),
+        " FROM invoices WHERE status = 'quarantined_aml_hold' ORDER BY created_at DESC LIMIT 100"
+    ))
     .fetch_all(pool)
     .await?;
 
@@ -435,6 +430,53 @@ pub async fn decide_quarantined_invoice_tx(
                 ));
             }
             let received: u128 = inv.received_atomic.parse().unwrap_or(0);
+            let expected: u128 = inv
+                .expected_atomic
+                .as_deref()
+                .and_then(|s| s.parse().ok())
+                .unwrap_or(0);
+            let (target_status, target_event, overpaid_excess) = if let (Some(cs), Some(as_s)) =
+                (inv.chain.as_deref(), inv.asset.as_deref())
+                && let (Ok(chain), Ok(asset)) = (
+                    serde_json::from_str::<Chain>(&format!("\"{cs}\"")),
+                    serde_json::from_str::<cryptopay_types::Asset>(&format!("\"{as_s}\"")),
+                )
+                && let Ok(spec) = (cryptopay_types::PaymentRail { chain, asset }).spec()
+            {
+                let eff_price = if asset.is_stablecoin() {
+                    1_000_000_u128
+                } else {
+                    u128::try_from(inv.oracle_price_usd_micros.unwrap_or(1_000_000).max(1))
+                        .unwrap_or(1_000_000)
+                };
+                let tol_c = u64::try_from(inv.tolerance_cents.max(0)).unwrap_or(0);
+                let tol = crate::repo::compute_invoice_tolerance_atomic(
+                    asset,
+                    spec.decimals,
+                    tol_c,
+                    eff_price,
+                )?;
+                match cryptopay_types::evaluate_atomic_payment(
+                    cryptopay_types::AtomicAmount(expected),
+                    cryptopay_types::AtomicAmount(received),
+                    tol,
+                ) {
+                    cryptopay_types::AtomicPaymentMatch::Exact
+                    | cryptopay_types::AtomicPaymentMatch::WithinTolerance { .. } => {
+                        ("confirmed", "invoice.confirmed", 0_u128)
+                    }
+                    cryptopay_types::AtomicPaymentMatch::Overpaid { excess_atomic } => {
+                        ("overpaid", "invoice.overpaid", excess_atomic)
+                    }
+                    cryptopay_types::AtomicPaymentMatch::Underpaid { .. } => {
+                        ("underpaid", "invoice.underpaid", 0_u128)
+                    }
+                }
+            } else {
+                ("confirmed", "invoice.confirmed", 0_u128)
+            };
+            let is_settled = matches!(target_status, "confirmed" | "overpaid");
+
             let tx_row = sqlx::query(
                 "SELECT id, tx_hash, log_index, chain, asset, to_address FROM chain_txs WHERE invoice_id = $1 ORDER BY id DESC LIMIT 1",
             )
@@ -442,7 +484,7 @@ pub async fn decide_quarantined_invoice_tx(
             .fetch_optional(&mut *tx)
             .await?;
 
-            let receipt_token = if let Some(ref tr) = tx_row {
+            let receipt_token = if is_settled && let Some(ref tr) = tx_row {
                 let claims = cryptopay_crypto::PaymentReceiptClaims {
                     invoice_id: invoice_id.to_owned(),
                     chain: tr.get("chain"),
@@ -462,16 +504,23 @@ pub async fn decide_quarantined_invoice_tx(
                 None
             };
 
-            // Reset effective risk_score to 0 after manual Admin clearance of a soft hold so the
-            // air-gapped sweep-manifest verifier accepts it (original score remains permanently in risk_assessments!).
+            let next_airlock = if is_settled {
+                "clean_ready_to_sweep"
+            } else {
+                "pending_screening"
+            };
             sqlx::query(
-                "UPDATE invoices SET status = 'confirmed', airlock_status = 'clean_ready_to_sweep', \
+                "UPDATE invoices SET status = $2, airlock_status = $3, \
                  risk_score = 0, \
-                 signed_receipt_paseto = COALESCE($2, signed_receipt_paseto), \
-                 confirmed_at = COALESCE(confirmed_at, NOW()), updated_at = NOW() WHERE id = $1",
+                 signed_receipt_paseto = COALESCE($4, signed_receipt_paseto), \
+                 confirmed_at = CASE WHEN $5 AND confirmed_at IS NULL THEN NOW() ELSE confirmed_at END, \
+                 updated_at = NOW() WHERE id = $1",
             )
             .bind(invoice_id)
+            .bind(target_status)
+            .bind(next_airlock)
             .bind(&receipt_token)
+            .bind(is_settled)
             .execute(&mut *tx)
             .await?;
 
@@ -506,9 +555,24 @@ pub async fn decide_quarantined_invoice_tx(
                     "cleared to clean treasury",
                 )
                 .await?;
+                let fee_alloc = if is_settled {
+                    let inv_fee = inv.network_fee_atomic.parse::<u128>().unwrap_or(0);
+                    inv_fee.min(received.saturating_sub(overpaid_excess))
+                } else {
+                    0_u128
+                };
+                crate::repo::book_settlement_subaccounts_tx(
+                    &mut tx,
+                    invoice_id,
+                    chain_tx_id,
+                    &asset_s,
+                    overpaid_excess,
+                    fee_alloc,
+                )
+                .await?;
             }
 
-            if let Some(link_id) = &inv.payment_link_id {
+            if is_settled && let Some(link_id) = &inv.payment_link_id {
                 sqlx::query(
                     "UPDATE payment_links SET paid_uses = paid_uses + 1, updated_at = NOW() \
                      WHERE id = $1 AND (max_uses IS NULL OR paid_uses < max_uses)",
@@ -521,12 +585,12 @@ pub async fn decide_quarantined_invoice_tx(
                 enqueue_generic_webhook_tx(
                     &mut tx,
                     invoice_id,
-                    "invoice.confirmed",
+                    target_event,
                     target_url,
                     serde_json::json!({
                         "invoice_id": invoice_id,
                         "external_order_id": inv.external_order_id,
-                        "status": "confirmed",
+                        "status": target_status,
                         "cleared_by": actor,
                     }),
                 )
@@ -691,9 +755,10 @@ pub async fn list_recent_high_value_confirmed_for_reorg(
         "SELECT i.id AS invoice_id, t.id AS chain_tx_id, t.chain, t.asset, t.block_number, \
          t.block_hash, t.amount_atomic::text AS amount_atomic \
          FROM invoices i \
+         LEFT JOIN invoices p ON p.id = i.parent_invoice_id \
          JOIN chain_txs t ON t.invoice_id = i.id \
-         WHERE i.status IN ('confirmed', 'overpaid') \
-           AND i.quoted_usd_cents >= $1 \
+         WHERE i.status IN ('confirmed', 'overpaid', 'reorged_hold') \
+           AND GREATEST(i.quoted_usd_cents, COALESCE(p.quoted_usd_cents, 0)) >= $1 \
            AND i.confirmed_at >= NOW() - INTERVAL '15 minutes' \
            AND t.reorged = FALSE AND t.chain <> 'ton' AND t.block_number > 0 \
          ORDER BY i.confirmed_at DESC LIMIT 50",
@@ -716,62 +781,269 @@ pub async fn list_recent_high_value_confirmed_for_reorg(
         .collect())
 }
 
+async fn hold_related_parent_invoice_tx(
+    tx: &mut Transaction<'_, Postgres>,
+    keys: &RuntimeKeys,
+    parent_invoice_id: &str,
+    target: &ReorgWatchTarget,
+) -> Result<(), ServerError> {
+    let held_parent: Option<(Option<String>,)> = sqlx::query_as(
+        "UPDATE invoices SET status = 'reorged_hold', airlock_status = 'pending_screening', updated_at = NOW() \
+         WHERE id = $1 AND status IN ('confirmed', 'overpaid') \
+         RETURNING external_order_id",
+    )
+    .bind(parent_invoice_id)
+    .fetch_optional(&mut **tx)
+    .await?;
+    if let Some((parent_ext_id,)) = held_parent {
+        if let Some(url) = &keys.webhook_target_url {
+            enqueue_generic_webhook_tx(
+                tx,
+                parent_invoice_id,
+                "invoice.reorged_hold",
+                url,
+                serde_json::json!({
+                    "invoice_id": parent_invoice_id,
+                    "external_order_id": parent_ext_id,
+                    "status": "reorged_hold",
+                    "block_number": target.block_number,
+                    "block_hash": target.block_hash,
+                    "reorged_child_invoice_id": target.invoice_id,
+                }),
+            )
+            .await?;
+        }
+        append_audit_log_tx(
+            tx,
+            "reorg_monitor",
+            "invoice.reorged_hold",
+            parent_invoice_id,
+            &serde_json::json!({
+                "chain_tx_id": target.chain_tx_id,
+                "reorged_child_invoice_id": target.invoice_id,
+                "block_number": target.block_number,
+            }),
+        )
+        .await?;
+    }
+    Ok(())
+}
+
 /// Atomically transitions a reorged invoice to `reorged_hold`, flags `chain_txs.reorged = TRUE`,
 /// writes balanced double-entry reversal (`merchant_cold_treasury debit` -> `reorg_suspense credit`),
 /// and enqueues `invoice.reorged_hold` webhook!
+#[allow(clippy::too_many_lines)]
 pub async fn mark_invoice_reorged_tx(
     pool: &PgPool,
     keys: &RuntimeKeys,
     target: &ReorgWatchTarget,
 ) -> Result<(), ServerError> {
+    let parent_hint: Option<String> =
+        sqlx::query_scalar("SELECT parent_invoice_id FROM invoices WHERE id = $1")
+            .bind(&target.invoice_id)
+            .fetch_optional(pool)
+            .await?
+            .flatten();
     let mut tx = pool.begin().await?;
+    if let Some(ref parent_id) = parent_hint {
+        // Lock parent and child in ascending ID order (matching settlement) to prevent deadlocks.
+        let _ =
+            sqlx::query("SELECT id FROM invoices WHERE id IN ($1, $2) ORDER BY id ASC FOR UPDATE")
+                .bind(&target.invoice_id)
+                .bind(parent_id)
+                .fetch_all(&mut *tx)
+                .await?;
+    }
     let inv = fetch_invoice_for_update(&mut tx, &target.invoice_id)
         .await?
         .ok_or(ServerError::NotFound)?;
-    let state = inv.parsed_state()?;
-    if !state.is_settled() {
+    let already_reorged: Option<bool> = sqlx::query_scalar(
+        "SELECT reorged FROM chain_txs WHERE id = $1 AND invoice_id = $2 FOR UPDATE",
+    )
+    .bind(target.chain_tx_id)
+    .bind(&target.invoice_id)
+    .fetch_optional(&mut *tx)
+    .await?;
+    if already_reorged != Some(false) {
         return Ok(());
     }
-    let _ = state.transition_to(InvoiceState::ReorgedHold)?;
+    let state = inv.parsed_state()?;
+    let was_settled = state.is_settled();
+    if !was_settled && state != InvoiceState::ReorgedHold {
+        return Ok(());
+    }
+    if was_settled {
+        let _ = state.transition_to(InvoiceState::ReorgedHold)?;
+    }
 
     sqlx::query("UPDATE chain_txs SET finalized = FALSE, reorged = TRUE WHERE id = $1")
         .bind(target.chain_tx_id)
         .execute(&mut *tx)
         .await?;
-    sqlx::query(
-        "UPDATE invoices SET status = 'reorged_hold', airlock_status = 'pending_screening', updated_at = NOW() WHERE id = $1",
+    if was_settled {
+        sqlx::query(
+            "UPDATE invoices SET status = 'reorged_hold', airlock_status = 'pending_screening', updated_at = NOW() WHERE id = $1",
+        )
+        .bind(&target.invoice_id)
+        .execute(&mut *tx)
+        .await?;
+    }
+
+    // Unwind net outstanding overpaid_credit_due / network_fee_reserve credits linked to either
+    // this reorged transfer OR the invalidated invoice (including reserves posted when a delta
+    // top-up child settled a parent), capping reorg_suspense at the orphaned transfer amount.
+    let sub_credits: Vec<(String, String, String)> = sqlx::query_as(
+        "SELECT invoice_id, account, \
+                SUM(CASE WHEN direction = 'credit' THEN amount_atomic ELSE -amount_atomic END)::text \
+         FROM ledger_entries \
+         WHERE (chain_tx_id = $1 OR invoice_id = $2) \
+           AND account IN ('overpaid_credit_due', 'network_fee_reserve') \
+         GROUP BY invoice_id, account \
+         HAVING SUM(CASE WHEN direction = 'credit' THEN amount_atomic ELSE -amount_atomic END) > 0",
     )
+    .bind(target.chain_tx_id)
     .bind(&target.invoice_id)
-    .execute(&mut *tx)
+    .fetch_all(&mut *tx)
     .await?;
+    let total_amt = target.amount_atomic.parse::<u128>().unwrap_or(0);
+    let mut suspense_remaining = total_amt;
+    let mut held_other_invoices: std::collections::HashSet<String> =
+        std::collections::HashSet::new();
+    for (entry_inv_id, acct, amt_s) in sub_credits {
+        let amt = amt_s.parse::<u128>().unwrap_or(0);
+        if amt == 0 {
+            continue;
+        }
+        if entry_inv_id == target.invoice_id {
+            let to_suspense = amt.min(suspense_remaining);
+            let to_treasury = amt.saturating_sub(to_suspense);
+            if to_suspense > 0 {
+                suspense_remaining = suspense_remaining.saturating_sub(to_suspense);
+                let sg = Uuid::new_v4();
+                let s_str = to_suspense.to_string();
+                insert_ledger_row(
+                    &mut tx,
+                    sg,
+                    &entry_inv_id,
+                    target.chain_tx_id,
+                    &acct,
+                    "debit",
+                    &target.asset,
+                    &s_str,
+                    "reorg sub-account reversal",
+                )
+                .await?;
+                insert_ledger_row(
+                    &mut tx,
+                    sg,
+                    &entry_inv_id,
+                    target.chain_tx_id,
+                    "reorg_suspense",
+                    "credit",
+                    &target.asset,
+                    &s_str,
+                    "reorg suspense hold",
+                )
+                .await?;
+            }
+            if to_treasury > 0 {
+                let tg = Uuid::new_v4();
+                let t_str = to_treasury.to_string();
+                insert_ledger_row(
+                    &mut tx,
+                    tg,
+                    &entry_inv_id,
+                    target.chain_tx_id,
+                    &acct,
+                    "debit",
+                    &target.asset,
+                    &t_str,
+                    "reorg reserve return to treasury",
+                )
+                .await?;
+                insert_ledger_row(
+                    &mut tx,
+                    tg,
+                    &entry_inv_id,
+                    target.chain_tx_id,
+                    "merchant_cold_treasury",
+                    "credit",
+                    &target.asset,
+                    &t_str,
+                    "reorg reserve return to treasury",
+                )
+                .await?;
+            }
+        } else {
+            // Reserve belonged to a delta-topup parent invoice: unwind under the parent invoice ID,
+            // move the parent into `reorged_hold`, and notify the merchant webhook for the parent too.
+            let pg = Uuid::new_v4();
+            insert_ledger_row(
+                &mut tx,
+                pg,
+                &entry_inv_id,
+                target.chain_tx_id,
+                &acct,
+                "debit",
+                &target.asset,
+                &amt_s,
+                "parent reorg reserve reversal",
+            )
+            .await?;
+            insert_ledger_row(
+                &mut tx,
+                pg,
+                &entry_inv_id,
+                target.chain_tx_id,
+                "merchant_cold_treasury",
+                "credit",
+                &target.asset,
+                &amt_s,
+                "parent reorg reserve return",
+            )
+            .await?;
+            if held_other_invoices.insert(entry_inv_id.clone()) {
+                hold_related_parent_invoice_tx(&mut tx, keys, &entry_inv_id, target).await?;
+            }
+        }
+    }
+    // Always propagate `reorged_hold` to a delta-topup parent even when the child carried zero
+    // sub-account reserves (e.g., exact-amount zero-fee delta settlement).
+    if let Some(ref parent_id) = inv.parent_invoice_id
+        && held_other_invoices.insert(parent_id.clone())
+    {
+        hold_related_parent_invoice_tx(&mut tx, keys, parent_id, target).await?;
+    }
+    if suspense_remaining > 0 {
+        let grp = Uuid::new_v4();
+        let rev_s = suspense_remaining.to_string();
+        insert_ledger_row(
+            &mut tx,
+            grp,
+            &target.invoice_id,
+            target.chain_tx_id,
+            "merchant_cold_treasury",
+            "debit",
+            &target.asset,
+            &rev_s,
+            "confirmed block reorg reversal",
+        )
+        .await?;
+        insert_ledger_row(
+            &mut tx,
+            grp,
+            &target.invoice_id,
+            target.chain_tx_id,
+            "reorg_suspense",
+            "credit",
+            &target.asset,
+            &rev_s,
+            "reorg suspense hold",
+        )
+        .await?;
+    }
 
-    let grp = Uuid::new_v4();
-    insert_ledger_row(
-        &mut tx,
-        grp,
-        &target.invoice_id,
-        target.chain_tx_id,
-        "merchant_cold_treasury",
-        "debit",
-        &target.asset,
-        &target.amount_atomic,
-        "confirmed block reorg reversal",
-    )
-    .await?;
-    insert_ledger_row(
-        &mut tx,
-        grp,
-        &target.invoice_id,
-        target.chain_tx_id,
-        "reorg_suspense",
-        "credit",
-        &target.asset,
-        &target.amount_atomic,
-        "reorg suspense hold",
-    )
-    .await?;
-
-    if let Some(url) = &keys.webhook_target_url {
+    if was_settled && let Some(url) = &keys.webhook_target_url {
         enqueue_generic_webhook_tx(
             &mut tx,
             &target.invoice_id,
@@ -792,7 +1064,11 @@ pub async fn mark_invoice_reorged_tx(
         "reorg_monitor",
         "invoice.reorged_hold",
         &target.invoice_id,
-        &serde_json::json!({ "block_number": target.block_number, "block_hash": target.block_hash }),
+        &serde_json::json!({
+            "chain_tx_id": target.chain_tx_id,
+            "block_number": target.block_number,
+            "block_hash": target.block_hash,
+        }),
     )
     .await?;
     tx.commit().await?;
@@ -889,25 +1165,77 @@ pub async fn rebuild_bloom_from_pg(pool: &PgPool) -> Result<ThreatBloom, ServerE
     Ok(bloom)
 }
 
-/// Lists active unpaid/underpaid/grace invoices that have a deposit address (Demand-Only Watcher input!).
+/// Lists active unpaid, underpaid, or late-grace invoices with an assigned deposit address.
+/// Queries up to `1001` rows so the watcher can detect truncation and avoid advancing cursors past omitted rows.
 pub async fn list_active_watch_invoices(pool: &PgPool) -> Result<Vec<InvoiceRow>, ServerError> {
-    let rows = sqlx::query(
-        "SELECT id, merchant_id, external_order_id, payment_link_id, parent_invoice_id, \
-         status, base_usd_cents, quoted_usd_cents, tolerance_cents, chain, asset, deposit_address, \
-         ton_memo, hd_derivation_index, expected_atomic::text AS expected_atomic, \
-         received_atomic::text AS received_atomic, oracle_price_usd_micros, rail_switch_count, \
-         signed_receipt_paseto, return_url, airlock_mode, airlock_status, risk_score, \
-         order_context_title, order_context_image_url, masked_buyer_hint, creator_ip_hash, sweep_tx_hash, \
-         expires_at, late_grace_until, confirmed_at, created_at \
-         FROM invoices \
+    let rows = sqlx::query(concat!(
+        "SELECT ",
+        crate::repo::invoice_cols!(),
+        " FROM invoices \
          WHERE deposit_address IS NOT NULL AND chain IS NOT NULL AND asset IS NOT NULL \
            AND (status IN ('awaiting_payment','detected_unconfirmed','confirming','underpaid') \
                 OR (status = 'expired' AND late_grace_until > NOW())) \
-         ORDER BY created_at DESC LIMIT 100",
-    )
+         ORDER BY created_at ASC LIMIT 1001"
+    ))
     .fetch_all(pool)
     .await?;
     Ok(rows.iter().map(map_invoice_row).collect())
+}
+
+/// Persisted per-address blockchain scan cursor (`chain_scan_cursors`).
+#[derive(Debug, Clone, Copy, Default)]
+pub struct ChainScanCursor {
+    pub last_block: u64,
+    pub last_ton_lt: i64,
+    pub last_tron_ts_ms: i64,
+}
+
+/// Reads the persisted scan cursor for `(chain, deposit_address)`.
+pub async fn get_chain_scan_cursor(
+    pool: &PgPool,
+    chain: Chain,
+    deposit_address: &str,
+) -> Result<Option<ChainScanCursor>, ServerError> {
+    let row = sqlx::query(
+        "SELECT last_block, last_ton_lt, last_tron_ts_ms \
+         FROM chain_scan_cursors WHERE chain = $1 AND deposit_address = $2",
+    )
+    .bind(chain.as_str())
+    .bind(deposit_address)
+    .fetch_optional(pool)
+    .await?;
+    Ok(row.map(|r| ChainScanCursor {
+        last_block: u64::try_from(r.get::<i64, _>("last_block").max(0)).unwrap_or(0),
+        last_ton_lt: r.get::<i64, _>("last_ton_lt").max(0),
+        last_tron_ts_ms: r.get::<i64, _>("last_tron_ts_ms").max(0),
+    }))
+}
+
+/// Monotonically advances the persisted scan cursor for `(chain, deposit_address)`.
+pub async fn advance_chain_scan_cursor(
+    pool: &PgPool,
+    chain: Chain,
+    deposit_address: &str,
+    cursor: ChainScanCursor,
+) -> Result<(), ServerError> {
+    let blk = i64::try_from(cursor.last_block).unwrap_or(i64::MAX);
+    sqlx::query(
+        "INSERT INTO chain_scan_cursors (chain, deposit_address, last_block, last_ton_lt, last_tron_ts_ms, updated_at) \
+         VALUES ($1, $2, $3, $4, $5, NOW()) \
+         ON CONFLICT (chain, deposit_address) DO UPDATE SET \
+             last_block = GREATEST(chain_scan_cursors.last_block, EXCLUDED.last_block), \
+             last_ton_lt = GREATEST(chain_scan_cursors.last_ton_lt, EXCLUDED.last_ton_lt), \
+             last_tron_ts_ms = GREATEST(chain_scan_cursors.last_tron_ts_ms, EXCLUDED.last_tron_ts_ms), \
+             updated_at = NOW()",
+    )
+    .bind(chain.as_str())
+    .bind(deposit_address)
+    .bind(blk)
+    .bind(cursor.last_ton_lt.max(0))
+    .bind(cursor.last_tron_ts_ms.max(0))
+    .execute(pool)
+    .await?;
+    Ok(())
 }
 
 /// Pure integer volatile-asset late-payment FX slippage check (`> 2%` adverse price drop!).

@@ -87,6 +87,47 @@ pub const CHAINLINK_FEEDS: &[ChainlinkFeedSpec] = &[
     },
 ];
 
+/// Redundant multi-chain Chainlink stablecoin feeds (live-verified on BSC & Arbitrum `2026-12-01`)
+/// used whenever Ethereum mainnet RPCs degrade so `USDT` & `USDC` never disappear across all 7 chains!
+pub const FALLBACK_STABLECOIN_FEEDS: &[ChainlinkFeedSpec] = &[
+    ChainlinkFeedSpec {
+        asset: Asset::Usdt,
+        chain: Chain::Bsc,
+        aggregator_address: "0xB97Ad0E74fa7d920791E90258A6E2085088b4320",
+        feed_decimals: 8,
+        max_stale_secs: 86_700,
+        min_usd_micros: 950_000,
+        max_usd_micros: 1_050_000,
+    },
+    ChainlinkFeedSpec {
+        asset: Asset::Usdt,
+        chain: Chain::Arbitrum,
+        aggregator_address: "0x3f3f5dF88dC9F13eac63DF89EC16ef6e7E25DdE7",
+        feed_decimals: 8,
+        max_stale_secs: 3_900, // Arbitrum Chainlink 1h heartbeat + 5m grace
+        min_usd_micros: 950_000,
+        max_usd_micros: 1_050_000,
+    },
+    ChainlinkFeedSpec {
+        asset: Asset::Usdc,
+        chain: Chain::Bsc,
+        aggregator_address: "0x51597f405303C4377E36123cBc172b13269EA163",
+        feed_decimals: 8,
+        max_stale_secs: 86_700,
+        min_usd_micros: 950_000,
+        max_usd_micros: 1_050_000,
+    },
+    ChainlinkFeedSpec {
+        asset: Asset::Usdc,
+        chain: Chain::Arbitrum,
+        aggregator_address: "0x50834F3163758fcC1Df9973b6e91f0F0F0434aD3",
+        feed_decimals: 8,
+        max_stale_secs: 3_900, // Arbitrum Chainlink 1h heartbeat + 5m grace
+        min_usd_micros: 950_000,
+        max_usd_micros: 1_050_000,
+    },
+];
+
 /// Decoded 5-tuple from Chainlink `AggregatorV3` `latestRoundData()`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct ChainlinkRoundData {

@@ -161,14 +161,20 @@ pub fn verify_tron_trc20_tx(
         if t0 != ERC20_TRANSFER_TOPIC0 {
             continue;
         }
+        let Ok(log_contract) = parse_tron_any(&log.address) else {
+            continue;
+        };
+        if log_contract != official_contract {
+            if let Ok(to) = parse_tron_topic_addr(&log.topics[2])
+                && to == expected_recipient
+            {
+                saw_wrong_contract_to_recipient = true;
+            }
+            continue;
+        }
         let from = parse_tron_topic_addr(&log.topics[1])?;
         let to = parse_tron_topic_addr(&log.topics[2])?;
         if to != expected_recipient {
-            continue;
-        }
-        let log_contract = parse_tron_any(&log.address)?;
-        if log_contract != official_contract {
-            saw_wrong_contract_to_recipient = true;
             continue;
         }
         let data_bytes = parse_hex_32_raw(&log.data)?;

@@ -2,8 +2,10 @@ use serde::{Deserialize, Serialize};
 
 use crate::error::TypesError;
 
-/// Maximum pre-payment coin/network switches per invoice (prevents slot-churn `DoS`).
-pub const MAX_RAIL_SWITCHES: u8 = 5;
+/// Maximum pre-payment coin/network switches per invoice (generous UX ceiling while stopping slot-churn `DoS`).
+pub const MAX_RAIL_SWITCHES: u8 = 15;
+/// Maximum unpaid invoice renewals (`POST /v1/checkout/{id}/renew` — prevents infinite HD gap-limit / slot abuse).
+pub const MAX_INVOICE_RENEWS: u8 = 3;
 
 /// Strict Finite State Machine for crypto invoices (matches PostgreSQL CHECK & monotonic SQL guards).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]

@@ -1,12 +1,11 @@
-//! End-to-End Checkout Quote Builder & Smart Rail Ranking (bridges Phase 1 `cryptopay-types`
-//! + Phase 2 `cryptopay-chains` for BOTH standalone `/l/{id}` checkout AND Accsell `IPaymentGateway`).
+//! Checkout quote builder and live fee-based rail ranking.
 
 use std::collections::HashMap;
 
 use cryptopay_types::{
     Asset, AtomicAmount, CanonicalAddress, Chain, DEFAULT_TOLERANCE_CENTS, PaymentRail, RailSpec,
-    UsdCents, allocate_unique_slot, format_atomic, quantize_atomic_ceil, usd_cents_to_atomic,
-    usd_cents_to_tolerance_atomic,
+    UsdCents, allocate_unique_slot, format_atomic, micro_step_atomic, quantize_atomic_ceil,
+    usd_cents_to_atomic, usd_cents_to_tolerance_atomic,
 };
 use serde::{Deserialize, Serialize};
 
@@ -99,23 +98,8 @@ pub fn build_checkout_quote(
     let visual_checksum = deposit_address.visual_checksum_parts();
     let token_contract_tail_6 = spec.contract.map(|c| c.tail_6().to_owned());
 
-    let wallet_deep_link = match (rail.chain, rail.asset, deposit_address) {
-        (c, a, CanonicalAddress::Evm(evm_addr)) if c.is_evm() => {
-            Some(build_eip681_uri(c, a, evm_addr, expected_atomic)?)
-        }
-        (Chain::Ton, Asset::Ton, CanonicalAddress::Ton(ton_addr)) => {
-            Some(build_ton_native_deep_link(ton_addr, expected_atomic, memo))
-        }
-        (Chain::Ton, Asset::Usdt, CanonicalAddress::Ton(ton_addr)) => {
-            Some(build_ton_jetton_deep_link(ton_addr, expected_atomic, memo)?)
-        }
-        (Chain::Tron, _, CanonicalAddress::Tron(_)) => None,
-        _ => {
-            return Err(ChainError::InvalidAbiData(
-                "deposit address family does not match selected chain",
-            ));
-        }
-    };
+    let wallet_deep_link =
+        build_safe_wallet_deep_link(rail, deposit_address, expected_atomic, memo)?;
 
     Ok(CheckoutQuote {
         chain: rail.chain,
@@ -132,6 +116,115 @@ pub fn build_checkout_quote(
         wallet_deep_link,
         typical_eta_secs: spec.typical_eta_secs,
     })
+}
+
+/// Builds a sub-cent micro-slot `CheckoutQuote` against active `(expected_atomic, tolerance_atomic)`
+/// bands on a shared deposit address. Supports up to 999 concurrent invoices per address with
+/// non-overlapping `step / 3` micro-tolerance.
+#[allow(clippy::too_many_arguments)]
+pub fn build_checkout_quote_micro(
+    rail: PaymentRail,
+    subtotal_usd_cents: UsdCents,
+    active_bands: &[(u128, u128)],
+    price_usd_micros: u128,
+    deposit_address: CanonicalAddress,
+    memo: Option<&str>,
+    is_fresh_subwallet: bool,
+) -> Result<CheckoutQuote, ChainError> {
+    let spec = rail.spec()?;
+    let display_decimals: u8 =
+        if rail.asset.is_stablecoin() || matches!(rail.asset, Asset::Trx | Asset::Ton) {
+            4
+        } else {
+            6
+        };
+
+    let effective_price = if rail.asset.is_stablecoin() {
+        if !(950_000..=1_050_000).contains(&price_usd_micros) {
+            return Err(ChainError::OracleOutOfBounds(
+                "stablecoin depegged outside $0.95..$1.05",
+            ));
+        }
+        1_000_000_u128
+    } else {
+        price_usd_micros
+    };
+
+    let expected_atomic = cryptopay_types::allocate_unique_micro_slot_with_bands(
+        subtotal_usd_cents,
+        active_bands,
+        effective_price,
+        spec.decimals,
+        display_decimals,
+    )?;
+    if is_fresh_subwallet && expected_atomic.raw() < spec.min_atomic_on_fresh_subwallet {
+        return Err(ChainError::BelowChainMinimum);
+    }
+
+    let step = micro_step_atomic(spec.decimals, display_decimals)?;
+    let tolerance_atomic = AtomicAmount(step / 3);
+    let display_amount = format_atomic(expected_atomic, spec.decimals, display_decimals);
+    let deposit_display = deposit_address.to_display_string();
+    let visual_checksum = deposit_address.visual_checksum_parts();
+    let token_contract_tail_6 = spec.contract.map(|c| c.tail_6().to_owned());
+    let wallet_deep_link =
+        build_safe_wallet_deep_link(rail, deposit_address, expected_atomic, memo)?;
+
+    let scale = 10_u128.pow(u32::from(spec.decimals));
+    let usd_cents_u128 = expected_atomic
+        .raw()
+        .saturating_mul(effective_price)
+        .div_ceil(scale.saturating_mul(10_000));
+    let quoted_raw = u64::try_from(usd_cents_u128)
+        .unwrap_or(subtotal_usd_cents.raw())
+        .max(subtotal_usd_cents.raw());
+    let quoted_usd_cents = UsdCents::new(quoted_raw)?;
+
+    Ok(CheckoutQuote {
+        chain: rail.chain,
+        asset: rail.asset,
+        base_usd_cents: subtotal_usd_cents,
+        quoted_usd_cents,
+        oracle_price_usd_micros: price_usd_micros,
+        expected_atomic,
+        tolerance_atomic,
+        display_amount,
+        deposit_address: deposit_display,
+        visual_checksum,
+        token_contract_tail_6,
+        wallet_deep_link,
+        typical_eta_secs: spec.typical_eta_secs,
+    })
+}
+
+/// Generates a 1-tap wallet deep-link ONLY when mobile wallets honor the target network safely:
+/// - Native ETH on Ethereum Mainnet (`chain_id = 1`): safe `ethereum:<addr>@1?value=...`
+/// - Native TON (`ton://transfer/UQ...`) & TON USDT Jetton (Tonkeeper universal link): safe
+/// - Non-Mainnet EVM chains (`BSC`, `Base`, `Arbitrum`, `Polygon`) & ERC-20 tokens: intentionally
+///   returns `None` because Trust Wallet and common mobile wallets ignore `@56`/`@8453` in
+///   `ethereum:` URIs and open Ethereum Mainnet by mistake!
+fn build_safe_wallet_deep_link(
+    rail: PaymentRail,
+    deposit_address: CanonicalAddress,
+    expected_atomic: AtomicAmount,
+    memo: Option<&str>,
+) -> Result<Option<String>, ChainError> {
+    match (rail.chain, rail.asset, deposit_address) {
+        (Chain::Ethereum, Asset::Eth, CanonicalAddress::Evm(evm_addr)) => Ok(Some(
+            build_eip681_uri(Chain::Ethereum, Asset::Eth, evm_addr, expected_atomic)?,
+        )),
+        (c, _, CanonicalAddress::Evm(_)) if c.is_evm() => Ok(None),
+        (Chain::Ton, Asset::Ton, CanonicalAddress::Ton(ton_addr)) => Ok(Some(
+            build_ton_native_deep_link(ton_addr, expected_atomic, memo),
+        )),
+        (Chain::Ton, Asset::Usdt, CanonicalAddress::Ton(ton_addr)) => Ok(Some(
+            build_ton_jetton_deep_link(ton_addr, expected_atomic, memo)?,
+        )),
+        (Chain::Tron, _, CanonicalAddress::Tron(_)) => Ok(None),
+        _ => Err(ChainError::InvalidAbiData(
+            "deposit address family does not match selected chain",
+        )),
+    }
 }
 
 /// Smart checkout rail recommendation entry sorted by real-time network fee, congestion, speed, and RPC health.
@@ -220,8 +313,13 @@ pub fn rank_healthy_rails_with_fees<S: std::hash::BuildHasher>(
         if cb.ensure_quorum_available(now_unix).is_err() {
             continue;
         }
+        let eff_max_age = if spec.rail.asset.is_stablecoin() {
+            max_oracle_age_secs.max(600)
+        } else {
+            max_oracle_age_secs
+        };
         if oracle_store
-            .get_fresh_price(spec.rail.asset, now_unix, max_oracle_age_secs)
+            .get_fresh_price(spec.rail.asset, now_unix, eff_max_age)
             .is_err()
         {
             continue;

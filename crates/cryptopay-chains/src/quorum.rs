@@ -73,38 +73,43 @@ pub fn default_mainnet_pools() -> HashMap<Chain, ChainRpcPool> {
         (
             Chain::Ethereum,
             &[
-                ("drpc", "https://eth.drpc.org"),
                 ("publicnode", "https://ethereum-rpc.publicnode.com"),
+                ("onerpc", "https://1rpc.io/eth"),
+                ("drpc", "https://eth.drpc.org"),
             ],
         ),
         (
             Chain::Arbitrum,
             &[
-                ("drpc", "https://arbitrum.drpc.org"),
                 ("arb_official", "https://arb1.arbitrum.io/rpc"),
+                ("onerpc", "https://1rpc.io/arb"),
                 ("publicnode", "https://arbitrum-one-rpc.publicnode.com"),
+                ("drpc", "https://arbitrum.drpc.org"),
             ],
         ),
         (
             Chain::Base,
             &[
-                ("drpc", "https://base.drpc.org"),
-                ("base_official", "https://mainnet.base.org"),
                 ("publicnode", "https://base-rpc.publicnode.com"),
+                ("onerpc", "https://1rpc.io/base"),
+                ("base_official", "https://mainnet.base.org"),
+                ("drpc", "https://base.drpc.org"),
             ],
         ),
         (
             Chain::Bsc,
             &[
                 ("publicnode", "https://bsc-rpc.publicnode.com"),
+                ("binance_defibit", "https://bsc-dataseed1.defibit.io"),
                 ("binance_dataseed", "https://bsc-dataseed.binance.org"),
             ],
         ),
         (
             Chain::Polygon,
             &[
-                ("drpc", "https://polygon.drpc.org"),
                 ("publicnode", "https://polygon-bor-rpc.publicnode.com"),
+                ("quiknode", "https://rpc-mainnet.matic.quiknode.pro"),
+                ("drpc", "https://polygon.drpc.org"),
             ],
         ),
         (
@@ -175,6 +180,10 @@ where
 
     let mut buckets: Vec<(T, Vec<String>)> = Vec::new();
     let mut error_count = 0_usize;
+    let mut not_found_count = 0_usize;
+    let mut pre_invoice_count = 0_usize;
+    let mut reverted_count = 0_usize;
+    let mut fake_contract_count = 0_usize;
 
     while let Some(joined) = set.join_next().await {
         let Ok((provider_name, outcome)) = joined else {
@@ -203,6 +212,22 @@ where
                     buckets.push((val, vec![provider_name]));
                 }
             }
+            Err(ChainError::TxNotFound) => {
+                error_count += 1;
+                not_found_count += 1;
+            }
+            Err(ChainError::PreInvoiceTx) => {
+                error_count += 1;
+                pre_invoice_count += 1;
+            }
+            Err(ChainError::TxReverted(_)) => {
+                error_count += 1;
+                reverted_count += 1;
+            }
+            Err(ChainError::FakeContract) => {
+                error_count += 1;
+                fake_contract_count += 1;
+            }
             Err(_) => {
                 error_count += 1;
             }
@@ -211,6 +236,22 @@ where
 
     if buckets.len() >= 2 {
         return Err(ChainError::QuorumDisagreement);
+    }
+    if buckets.is_empty() {
+        if not_found_count >= 2 {
+            return Err(ChainError::TxNotFound);
+        }
+        if pre_invoice_count >= 2 {
+            return Err(ChainError::PreInvoiceTx);
+        }
+        if reverted_count >= 2 {
+            return Err(ChainError::TxReverted(
+                "quorum confirmed reverted transaction".to_owned(),
+            ));
+        }
+        if fake_contract_count >= 2 {
+            return Err(ChainError::FakeContract);
+        }
     }
     let max_agreed = buckets.iter().map(|(_, n)| n.len()).max().unwrap_or(0);
     Err(ChainError::QuorumNotReached {
