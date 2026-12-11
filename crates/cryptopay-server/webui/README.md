@@ -16,12 +16,12 @@ Zero-CDN, non-iOS architectural ledger frontend baked straight into the `cryptop
 
 | File | Route | Raw Size | Gzip-9 | Brotli-11 & Notes |
 | --- | --- | --- | --- | --- |
-| `checkout.html` | `GET /pay/{id}` | `48,517 B` (`47.4 KiB`) | `18,024 B` (`17.6 KiB`) | Precompressed `br`; 13-locale SPA + live SSE + QR + AML prescreen |
-| `link.html` | `GET /l/{id}` | `5,713 B` (`5.6 KiB`) | `3,072 B` (`3.0 KiB`) | `< 2.6 KiB` Brotli-11; compact voucher + MIT ALTCHA PoW |
-| `admin.html` | `GET /admin` | `28,797 B` (`28.1 KiB`) | `10,414 B` (`10.2 KiB`) | Precompressed `br`; 7-view Argon2id + TOTP 2FA console |
+| `checkout.html` | `GET /pay/{id}` | `49,124 B` (`48.0 KiB`) | `18,168 B` (`17.7 KiB`) | Precompressed `br`; 13-locale SPA + live SSE + QR + AML prescreen |
+| `link.html` | `GET /l/{id}` | `5,881 B` (`5.7 KiB`) | `3,163 B` (`3.1 KiB`) | `< 2.7 KiB` Brotli-11; compact voucher + hollow-coin SVG + MIT ALTCHA PoW |
+| `admin.html` | `GET /admin` | `29,312 B` (`28.6 KiB`) | `10,557 B` (`10.3 KiB`) | Precompressed `br`; 7-view Argon2id + TOTP 2FA console |
 | `IRANYekanXVF.woff2` | `GET /assets/font.woff2` | `95,404 B` (`93.2 KiB`) | n/a (WOFF2) | Self-hosted variable font; `Cache-Control: public, max-age=31536000, immutable` |
 
-Total raw HTML across all three pages is `83,027 B` (`81.1 KiB`), and precompressed Gzip-9 totals `31,510 B` (`30.8 KiB`) with Brotli-11 smaller still. Current `webui_csp_tests` hard-cap raw HTML below `96 KiB`, while the WebUI size guideline targets `< 64 KiB` combined WebUI payload. All precompressed assets are 100% static public markup with zero embedded secrets or CSRF tokens, keeping them immune to BREACH compression attacks.
+Total raw HTML across all three pages is `84,317 B` (`82.3 KiB`), and precompressed Gzip-9 totals `31,888 B` (`31.1 KiB`) with Brotli-11 smaller still. Current `webui_csp_tests` hard-cap raw HTML below `96 KiB`, while the WebUI size guideline targets `< 64 KiB` combined WebUI payload. All precompressed assets are 100% static public markup with zero embedded secrets or CSRF tokens, keeping them immune to BREACH compression attacks.
 
 ## Request & Strict SHA-256 CSP Flow
 

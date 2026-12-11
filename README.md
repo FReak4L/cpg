@@ -1,12 +1,39 @@
-# `cpg`: CryptoPay Standalone Non-Custodial Gateway
+<div align="center">
+
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="./docs/assets/brand/logo-wordmark-dark.svg" />
+  <source media="(prefers-color-scheme: light)" srcset="./docs/assets/brand/logo-wordmark-light.svg" />
+  <img alt="cpg: Minimal Hollow-Coin Brand Wordmark" src="./docs/assets/brand/logo-wordmark-dark.svg" width="210" />
+</picture>
+
+<br />
+
+**Self-hosted, non-custodial, zero-CEX multi-chain crypto payment gateway in Rust (`edition = "2024"`, `#![forbid(unsafe_code)]`, `#![deny(clippy::float_arithmetic)]`).**
 
 [![CI](https://github.com/FReak4L/cpg/actions/workflows/ci.yml/badge.svg)](https://github.com/FReak4L/cpg/actions/workflows/ci.yml)
 [![CodeQL](https://github.com/FReak4L/cpg/actions/workflows/codeql.yml/badge.svg)](https://github.com/FReak4L/cpg/actions/workflows/codeql.yml)
 [![OpenSSF Scorecard](https://api.scorecard.dev/projects/github.com/FReak4L/cpg/badge)](https://scorecard.dev/viewer/?uri=github.com/FReak4L/cpg)
+[![Release](https://img.shields.io/github/v/release/FReak4L/cpg?sort=semver)](https://github.com/FReak4L/cpg/releases)
 [![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
 
-Self-hosted, non-custodial, zero-CEX multi-chain crypto payment gateway in Rust (`edition = "2024"`, `#![forbid(unsafe_code)]`, `#![deny(clippy::float_arithmetic)]`).
+</div>
+
 Built for a low-RAM VPS beside any merchant backend over a signed HTTP/JSON bridge, with **zero private spending keys ever loaded into `cryptopay-server`** (and zero spending keys on the host in default Mode A).
+
+## Visual Showcase
+
+![cpg Invoice Quote and Signed Bridge Response](./docs/assets/showcase/01-gateway-overview.png)
+
+<details>
+<summary><strong>Explore More Visuals (Zero-Taint Airlock &amp; AML, Embedded WebUI &amp; CSP)</strong></summary>
+
+#### Fail-Closed AML Engine &amp; Isolated Signer
+![Zero-Taint Airlock and Fail-Closed AML](./docs/assets/showcase/03-airlock-and-aml.png)
+
+#### Zero-CDN Embedded WebUI &amp; Strict SHA-256 CSP
+![Embedded Swiss Clearinghouse WebUI Surfaces](./docs/assets/showcase/04-webui-and-security.png)
+
+</details>
 
 ## Why `cpg`
 
@@ -19,6 +46,11 @@ Built for a low-RAM VPS beside any merchant backend over a signed HTTP/JSON brid
 
 ## System Architecture
 
+![cpg v0.2.0 Minimal 4-Stage Architecture](./docs/assets/showcase/02-architecture-minimal.png)
+
+<details>
+<summary><strong>View Mermaid Text Diagram</strong></summary>
+
 ```mermaid
 flowchart LR
     U["Customer Browser"] -->|"HTTPS /pay/{id}\n(Strict SHA-256 CSP)"| CP["cryptopay-server\n(Watch-Only Rust, 0 Hot Keys)"]
@@ -29,6 +61,8 @@ flowchart LR
     CP -.->|"Mode A (Default)\nSigned Sweep Manifest"| OFF["Air-Gapped cryptopay-offline-keygen\n& Cold Vault"]
     PG -.->|"Mode B (Opt-In)\nsigning jobs via external dispatcher"| SIG["Loopback cryptopay-signer\n(127.0.0.1, Destination-Pinned)"]
 ```
+
+</details>
 
 ## Dual-Mode Airlock
 
