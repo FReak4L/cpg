@@ -2705,3 +2705,50 @@ async fn v54_e2e_06_airlock_auto_sweep_saga_kyt_rescreen_and_reorg_cancel() {
         "allocate_nonce_and_record_intent MUST reject cancelled_reorg sweep jobs"
     );
 }
+
+#[tokio::test]
+#[ignore = "requires live PostgreSQL 16 DATABASE_URL"]
+async fn v54_e2e_07_gas_station_admin_api_and_auth() {
+    let pool = connect_and_reset_db().await;
+    let h = build_v54_harness(pool.clone(), vec![]).await;
+    let client = reqwest::Client::new();
+
+    // 1) Unauthenticated caller MUST receive 401 Unauthorized.
+    let unauth = client
+        .get(format!("{}/admin/api/gas-station", h.base_url))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(unauth.status(), reqwest::StatusCode::UNAUTHORIZED);
+
+    // 2) Seed Gas Tank rows and authenticate as admin via Argon2id + TOTP 2FA.
+    sqlx::query(
+        "INSERT INTO gas_tank_wallets (chain, address, min_balance_atomic, last_balance_atomic, status) \
+         VALUES \
+           ('base', '0x71C7656EC7ab88b098defB751B7401B5f6d8976F', 5000000000000000, 15000000000000000, 'healthy'), \
+           ('tron', 'TNPeeaaFB7K9cmo4uQpcU32zGK8G1NYqeL', 10000000, 12500000, 'healthy') \
+         ON CONFLICT (chain) DO UPDATE \
+           SET last_balance_atomic = EXCLUDED.last_balance_atomic, status = EXCLUDED.status",
+    )
+    .execute(&pool)
+    .await
+    .unwrap();
+
+    let resp = client
+        .get(format!("{}/admin/api/gas-station", h.base_url))
+        .header("cookie", &h.admin_cookie)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), reqwest::StatusCode::OK);
+    let body: Value = resp.json().await.unwrap();
+    assert_eq!(body["mode"], "mode_a_offline_manifest");
+    assert_eq!(body["auto_sweep_enabled"], false);
+    assert_eq!(body["max_gas_bps"], 500);
+    let tanks = body["tanks"].as_array().unwrap();
+    assert!(tanks.len() >= 2);
+    let base_tank = tanks.iter().find(|t| t["chain"] == "base").unwrap();
+    assert_eq!(base_tank["balance_display"], "0.0150 ETH");
+    let tron_tank = tanks.iter().find(|t| t["chain"] == "tron").unwrap();
+    assert_eq!(tron_tank["balance_display"], "12.5000 TRX");
+}
