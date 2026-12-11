@@ -1,0 +1,9 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 210 64" width="210" height="64" fill="none">
+  <g transform="translate(-2 4) scale(0.875)">
+    <circle cx="32" cy="32" r="22" stroke="#059669" stroke-width="5.5"/>
+    <path d="M32 19 L43 32 L32 45 L21 32 Z" stroke="#059669" stroke-width="4.5" stroke-linejoin="round"/>
+  </g>
+  <text x="62" y="43" fill="#0F172A" font-family="'DejaVu Sans', -apple-system, BlinkMacSystemFont, sans-serif" font-size="34" font-weight="700" letter-spacing="-0.6">cpg</text>
+  <circle cx="136" cy="34" r="3.5" fill="#059669"/>
+  <text x="146" y="39" fill="#059669" font-family="'DejaVu Sans Mono', monospace" font-size="14" font-weight="700">v0.2</text>
+</svg>

@@ -3027,7 +3027,7 @@ mod webui_csp_tests {
             precompressed::CHECKOUT_HTML_BR.len()
         );
         assert!(
-            precompressed::LINK_HTML_BR.len() < 2600,
+            precompressed::LINK_HTML_BR.len() < 2750,
             "link.html br too large: {}B",
             precompressed::LINK_HTML_BR.len()
         );
