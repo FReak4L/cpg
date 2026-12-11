@@ -1,5 +1,33 @@
 # Changelog
 
+## [0.2.1](https://github.com/FReak4L/cpg/compare/v0.2.0...v0.2.1) (2026-12-11)
+
+
+### Features
+
+* **brand,webui:** add minimal hollow-coin logo, usdtapi-style visuals, and subtle WebUI micro-radius ([2e2a890](https://github.com/FReak4L/cpg/commit/2e2a890a59175a1dfd9f662af7daa65e0b7a5f08))
+
+
+### Bug Fixes
+
+* **airlock:** close PG16 FOR KEY SHARE race, quarantine laundering, cross-rail race, and late-taint skip ([4f70a44](https://github.com/FReak4L/cpg/commit/4f70a443536e65ddabfac4d3d7c193c8a748971e))
+* **airlock:** handle invalidated claim rows, audited Yellow overrides, delta child risk, and late Green reconcile ([55a59e0](https://github.com/FReak4L/cpg/commit/55a59e04784a8a14f6882e961b13a43feda888fe))
+* **airlock:** non-blocking claim group lock, ordered parent-child approval, and accurate peer-taint outcomes ([394a021](https://github.com/FReak4L/cpg/commit/394a0217d54cdda9006b7765d3c377c542e85c00))
+* **airlock:** propagate NOWAIT through claim trigger, persist busy-page scan cursor, and prove lock order ([74d6cd1](https://github.com/FReak4L/cpg/commit/74d6cd1e2028aeea41e74351c8994da1b6166081))
+* **airlock:** restrict hard veto to deposit-backed assessments, enforce velocity caps, and filter Mode A export ([aa8ff2a](https://github.com/FReak4L/cpg/commit/aa8ff2a9a1e396794147ddc7b57790ef8344af31))
+* **airlock:** serialize shared-address quarantine checks, preserve airlock_pool producer, and use wall-clock leases ([dc96863](https://github.com/FReak4L/cpg/commit/dc96863a0c928b0c3a32f4cfb89fbd1509bb02c9))
+* **chains:** dedupe quorum by normalized host, harden TWAP/fees/RPC hash checks, and block IPv6 transitions ([8a156fc](https://github.com/FReak4L/cpg/commit/8a156fc73dcb436feccd97381de1bb8c5b1706c9))
+* **core:** use random test nonce for CodeQL, reject missing RPC result in reorg, and allow TON pool manifests ([d98ba71](https://github.com/FReak4L/cpg/commit/d98ba71481bb9029485f5758ecc08d68abc6ae5c))
+* **crypto,risk:** enforce strict Ed25519, weak TON pubkey check, fail-closed TON AML, and TRON hex41 GoPlus ([e03cdfb](https://github.com/FReak4L/cpg/commit/e03cdfb0c54e4f5624aff3d713a1025275d3df61))
+* **keygen:** guard init-root with O_EXCL, add bidirectional xpub overlap check, and harden sweep verifier ([1ff8395](https://github.com/FReak4L/cpg/commit/1ff8395f25318e50a7d23a06dbfa768d0325c843))
+* **signer,keygen,docs:** pin positive Jetton digest vector, validate ton_jetton_wallets offline, and document upgrade ([79e28da](https://github.com/FReak4L/cpg/commit/79e28da4c76c98871eff4023d4dd4dcd4d81918c))
+* **signer:** pin TON Jetton destination/amount, cap TRON fee_limit, and add 64-task ledger stress test ([73fa0b7](https://github.com/FReak4L/cpg/commit/73fa0b77c9a45e95164a0a4db196acef23561f6a))
+
+
+### Documentation
+
+* **readme:** wrap brand wordmark picture in top-level h1 heading ([e0fb72c](https://github.com/FReak4L/cpg/commit/e0fb72c386d68f7784ececb17130b9af42cd153e))
+
 ## [0.2.0](https://github.com/FReak4L/cpg/compare/v0.1.3...v0.2.0) (2026-12-11)
 
 
