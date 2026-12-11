@@ -23,8 +23,10 @@ pub mod rlp;
 pub mod tron_ton;
 
 use std::collections::{HashMap, VecDeque};
+use std::io::Write;
+use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
-use std::time::{Duration, Instant};
+use std::time::{SystemTime, UNIX_EPOCH};
 
 use axum::extract::{DefaultBodyLimit, State};
 use axum::http::StatusCode;
@@ -51,7 +53,7 @@ pub use tron_ton::{
     verify_and_sign_tron_raw, verify_tron_raw_protobuf,
 };
 
-const GAS_WINDOW_DURATION: Duration = Duration::from_hours(24);
+const GAS_WINDOW_SECS: u64 = 86_400;
 const MAX_GAS_RESERVATIONS_PER_CHAIN: usize = 4_096;
 const MAX_SIGNER_HTTP_BODY_BYTES: usize = 16 * 1024;
 
@@ -113,9 +115,9 @@ impl std::fmt::Debug for SignerKeyMaterial {
     }
 }
 
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone, Copy, Serialize, Deserialize)]
 struct GasReservation {
-    recorded_at: Instant,
+    recorded_at_unix: u64,
     amount_atomic: u128,
 }
 
@@ -125,27 +127,125 @@ struct ChainGasBudget {
     active_spent: u128,
 }
 
+#[derive(Debug, Serialize, Deserialize)]
+struct PersistedGasLedger {
+    entries: HashMap<String, Vec<GasReservation>>,
+}
+
+fn current_unix_secs() -> Result<u64, SignerError> {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .map_err(|_| SignerError::Signing("system clock before UNIX_EPOCH"))
+}
+
+fn parse_chain_key(raw: &str) -> Option<Chain> {
+    match raw {
+        "tron" => Some(Chain::Tron),
+        "ton" => Some(Chain::Ton),
+        "bsc" => Some(Chain::Bsc),
+        "arbitrum" => Some(Chain::Arbitrum),
+        "base" => Some(Chain::Base),
+        "polygon" => Some(Chain::Polygon),
+        "ethereum" => Some(Chain::Ethereum),
+        _ => None,
+    }
+}
+
+fn load_gas_ledger(
+    path: &Path,
+    now_unix: u64,
+) -> Result<HashMap<Chain, ChainGasBudget>, SignerError> {
+    if !path.exists() {
+        return Ok(HashMap::new());
+    }
+    let bytes = std::fs::read(path)
+        .map_err(|e| SignerError::Transport(format!("failed to read gas ledger: {e}")))?;
+    let persisted: PersistedGasLedger = serde_json::from_slice(&bytes)
+        .map_err(|e| SignerError::Transport(format!("corrupt gas ledger JSON: {e}")))?;
+    let mut restored: HashMap<Chain, ChainGasBudget> = HashMap::new();
+    for (chain_str, list) in persisted.entries {
+        let Some(chain) = parse_chain_key(&chain_str) else {
+            continue;
+        };
+        let mut budget = ChainGasBudget::default();
+        for entry in list {
+            if now_unix.saturating_sub(entry.recorded_at_unix) < GAS_WINDOW_SECS {
+                budget.active_spent = budget.active_spent.saturating_add(entry.amount_atomic);
+                budget.entries.push_back(entry);
+            }
+        }
+        if !budget.entries.is_empty() {
+            restored.insert(chain, budget);
+        }
+    }
+    Ok(restored)
+}
+
+fn persist_gas_ledger(
+    path: &Path,
+    state: &HashMap<Chain, ChainGasBudget>,
+) -> Result<(), SignerError> {
+    let mut entries: HashMap<String, Vec<GasReservation>> = HashMap::new();
+    for (&chain, budget) in state {
+        if !budget.entries.is_empty() {
+            entries.insert(
+                chain.as_str().to_owned(),
+                budget.entries.iter().copied().collect(),
+            );
+        }
+    }
+    let payload = serde_json::to_vec(&PersistedGasLedger { entries })
+        .map_err(|_| SignerError::Signing("failed to serialize gas ledger"))?;
+    let tmp_path = path.with_extension("json.tmp");
+    let mut file = std::fs::File::create(&tmp_path)
+        .map_err(|e| SignerError::Transport(format!("failed to create gas ledger tmp: {e}")))?;
+    file.write_all(&payload)
+        .and_then(|()| file.sync_all())
+        .map_err(|e| SignerError::Transport(format!("failed to flush gas ledger: {e}")))?;
+    std::fs::rename(&tmp_path, path)
+        .map_err(|e| SignerError::Transport(format!("failed to commit gas ledger: {e}")))?;
+    Ok(())
+}
+
 /// Destination-pinned signing engine holding an immutable verified Cold Vault policy,
-/// purpose-isolated keys, and per-chain sliding 24h `GasTopUp` budget guards.
+/// purpose-isolated keys, and per-chain persistent sliding 24h `GasTopUp` budget guards.
 #[derive(Debug)]
 pub struct DestinationPinnedSigner {
     policy: VerifiedColdVaultPolicy,
     keys: SignerKeyMaterial,
     gas_budget: Mutex<HashMap<Chain, ChainGasBudget>>,
+    ledger_path: Option<PathBuf>,
 }
 
 impl DestinationPinnedSigner {
-    /// Creates a new signer bound to a cryptographically verified `wallets.toml` policy after
-    /// eagerly validating all loaded signing keys.
+    /// Creates an in-memory signer bound to a cryptographically verified `wallets.toml` policy
+    /// (for unit tests or ephemeral harnesses; production daemon uses [`Self::new_with_ledger`]).
     pub fn new(
         policy: VerifiedColdVaultPolicy,
         keys: SignerKeyMaterial,
     ) -> Result<Self, SignerError> {
+        Self::new_with_ledger(policy, keys, None)
+    }
+
+    /// Creates a signer with optional durable cross-restart `GasTopUp` reservation persistence
+    /// (`CWE-799`), restoring all unexpired (< 24h) reservations BEFORE accepting any requests.
+    pub fn new_with_ledger(
+        policy: VerifiedColdVaultPolicy,
+        keys: SignerKeyMaterial,
+        ledger_path: Option<PathBuf>,
+    ) -> Result<Self, SignerError> {
         keys.validate()?;
+        let now_unix = current_unix_secs()?;
+        let initial_budget = match &ledger_path {
+            Some(path) => load_gas_ledger(path, now_unix)?,
+            None => HashMap::new(),
+        };
         Ok(Self {
             policy,
             keys,
-            gas_budget: Mutex::new(HashMap::new()),
+            gas_budget: Mutex::new(initial_budget),
+            ledger_path,
         })
     }
 
@@ -159,14 +259,15 @@ impl DestinationPinnedSigner {
         chain: Chain,
         amount_atomic: u128,
     ) -> Result<(), SignerError> {
-        self.reserve_gas_topup_budget_at(chain, amount_atomic, Instant::now())
+        let now_unix = current_unix_secs()?;
+        self.reserve_gas_topup_budget_at(chain, amount_atomic, now_unix)
     }
 
     fn reserve_gas_topup_budget_at(
         &self,
         chain: Chain,
         amount_atomic: u128,
-        now: Instant,
+        now_unix: u64,
     ) -> Result<(), SignerError> {
         let cap = max_daily_gas_topup_atomic(chain);
         let mut guard = self
@@ -177,7 +278,7 @@ impl DestinationPinnedSigner {
         // O(1) amortized sliding 24-hour window: evict ONLY expired reservations and maintain a
         // checked running total so burst spend stays charged across window edges without rescans.
         while let Some(front) = budget.entries.front() {
-            if now.saturating_duration_since(front.recorded_at) >= GAS_WINDOW_DURATION {
+            if now_unix.saturating_sub(front.recorded_at_unix) >= GAS_WINDOW_SECS {
                 let expired = budget.entries.pop_front().map_or(0, |e| e.amount_atomic);
                 budget.active_spent = budget.active_spent.saturating_sub(expired);
             } else {
@@ -202,10 +303,22 @@ impl DestinationPinnedSigner {
             ));
         }
         budget.entries.push_back(GasReservation {
-            recorded_at: now,
+            recorded_at_unix: now_unix,
             amount_atomic,
         });
         budget.active_spent = next;
+
+        // Persist atomically BEFORE releasing any signature (CWE-799 cross-restart enforcement!).
+        if let Some(ref path) = self.ledger_path
+            && let Err(err) = persist_gas_ledger(path, &guard)
+        {
+            if let Some(b) = guard.get_mut(&chain)
+                && let Some(popped) = b.entries.pop_back()
+            {
+                b.active_spent = b.active_spent.saturating_sub(popped.amount_atomic);
+            }
+            return Err(err);
+        }
         Ok(())
     }
 
@@ -822,13 +935,39 @@ ton_base_subwallet_id = {TON_V4R2_DEFAULT_SUBWALLET_ID}
             cold_ton.to_non_bounceable_uq()
         );
         assert_eq!(ton_env.send_mode, 160);
+        // Cross-verified bit-for-bit against official `@ton/core` `storeMessageRelaxed(internal(...))` + Wallet v4R2!
+        assert_eq!(
+            ton_env.signing_digest_hex,
+            "013880097bef5dedc2cc5097efcd35e3406a4141f875494ec798c17d86c50cae",
+            "TON mode-160 ColdVaultSweep digest must match official @ton/core TL-B cell hash"
+        );
+
+        // 1b. Native mode-3 transfer (0.065 TON) cross-verified against official `@ton/core` vector!
+        let mode3_sweep = TonUnsignedTransfer {
+            subwallet_id: TON_V4R2_DEFAULT_SUBWALLET_ID,
+            valid_until: 1_900_000_000,
+            seqno: 12,
+            destination: cold_ton.to_non_bounceable_uq(),
+            amount_nanotons: 65_000_000,
+            send_mode: 3,
+            is_jetton_transfer: false,
+            jetton_recipient: None,
+            response_destination: None,
+            purpose: SweepPurpose::ColdVaultSweep,
+        };
+        let mode3_env = signer.sign_ton_v4r2(&mode3_sweep).unwrap();
+        assert_eq!(
+            mode3_env.signing_digest_hex,
+            "79c32b91b6b4755ba29094b417202665c63a596245e0b9f52c10632f4015c99d",
+            "TON mode-3 native transfer digest must match official @ton/core TL-B cell hash"
+        );
 
         // 2. Jetton transfer with missing response_destination or carry-all mode 160 is refused!
         let bad_jetton = TonUnsignedTransfer {
             subwallet_id: sub_id,
             valid_until: 1_900_000_000,
             seqno: 1,
-            destination: child_addr.to_non_bounceable_uq(),
+            destination: cold_ton.to_non_bounceable_uq(),
             amount_nanotons: 65_000_000,
             send_mode: 160,
             is_jetton_transfer: true,
@@ -841,13 +980,18 @@ ton_base_subwallet_id = {TON_V4R2_DEFAULT_SUBWALLET_ID}
             Err(SignerError::PolicyViolation(_))
         ));
 
-        // 3. Valid Jetton transfer with mode=3 and pinned response_destination signs cleanly!
+        // 3. Valid Jetton transfer with mode=3 and pinned response_destination matches official `@ton/core`!
         let valid_jetton = TonUnsignedTransfer {
             send_mode: 3,
             response_destination: Some(cold_ton.to_non_bounceable_uq()),
             ..bad_jetton
         };
-        assert!(signer.sign_ton_v4r2(&valid_jetton).is_ok());
+        let jetton_env = signer.sign_ton_v4r2(&valid_jetton).unwrap();
+        assert_eq!(
+            jetton_env.signing_digest_hex,
+            "6c813281b7b7108eee59ef70e95fcf9a6d9758f4f28086b550eef5c5d36848e0",
+            "TON TEP-74 Jetton transfer digest must match official @ton/core TL-B cell hash"
+        );
 
         // 4. Capped 0.065 TON GasTopUp to derived Airlock child #3 succeeds!
         let topup_req = TonUnsignedTransfer {
@@ -880,7 +1024,7 @@ ton_base_subwallet_id = {TON_V4R2_DEFAULT_SUBWALLET_ID}
     fn rolling_gas_topup_budget_expires_entries_individually_across_24h_boundary() {
         let (signer, _, _) = build_test_signer();
         let per_tx = max_gas_topup_atomic(Chain::Base);
-        let t0 = Instant::now();
+        let t0: u64 = 1_800_000_000;
 
         // Hour 0: 1 top-up.
         assert!(
@@ -889,7 +1033,7 @@ ton_base_subwallet_id = {TON_V4R2_DEFAULT_SUBWALLET_ID}
                 .is_ok()
         );
         // Hour 23: 9 more top-ups fill the exact 10x daily cap; an 11th is rejected.
-        let t23 = t0 + Duration::from_hours(23);
+        let t23 = t0 + 23 * 3_600;
         for _ in 0..9 {
             assert!(
                 signer
@@ -904,7 +1048,7 @@ ton_base_subwallet_id = {TON_V4R2_DEFAULT_SUBWALLET_ID}
 
         // Hour 24 + 1s: ONLY the Hour-0 reservation expires! The 9 Hour-23 reservations remain
         // charged, so exactly 1 new top-up fits and a 2nd is hard-refused (blocks 2x boundary bypass).
-        let t24 = t0 + GAS_WINDOW_DURATION + Duration::from_secs(1);
+        let t24 = t0 + GAS_WINDOW_SECS + 1;
         assert!(
             signer
                 .reserve_gas_topup_budget_at(Chain::Base, per_tx, t24)
@@ -914,5 +1058,51 @@ ton_base_subwallet_id = {TON_V4R2_DEFAULT_SUBWALLET_ID}
             signer.reserve_gas_topup_budget_at(Chain::Base, per_tx, t24),
             Err(SignerError::PolicyViolation(_))
         ));
+    }
+
+    #[test]
+    fn gas_topup_budget_persists_across_signer_restart() {
+        let ledger_path = std::env::temp_dir().join(format!(
+            "cryptopay-signer-ledger-test-{}.json",
+            current_unix_secs().unwrap()
+        ));
+        let _ = std::fs::remove_file(&ledger_path);
+        let (base_signer, _, _) = build_test_signer();
+        let policy = base_signer.policy().clone();
+        let keys = SignerKeyMaterial {
+            airlock_secp256k1_key: Some([0x11_u8; 32]),
+            gas_tank_secp256k1_key: Some([0x22_u8; 32]),
+            airlock_ton_ed25519_seed: Some([0x33_u8; 32]),
+            gas_tank_ton_ed25519_seed: Some([0x44_u8; 32]),
+        };
+        let per_tx = max_gas_topup_atomic(Chain::Base);
+
+        // Session 1: fill the entire 10x daily cap and persist atomically to disk.
+        {
+            let s1 = DestinationPinnedSigner::new_with_ledger(
+                policy.clone(),
+                keys,
+                Some(ledger_path.clone()),
+            )
+            .unwrap();
+            for _ in 0..10 {
+                assert!(s1.reserve_gas_topup_budget(Chain::Base, per_tx).is_ok());
+            }
+        }
+
+        // Session 2 (simulated daemon restart): restores all 10 unexpired reservations & rejects #11!
+        let keys2 = SignerKeyMaterial {
+            airlock_secp256k1_key: Some([0x11_u8; 32]),
+            gas_tank_secp256k1_key: Some([0x22_u8; 32]),
+            airlock_ton_ed25519_seed: Some([0x33_u8; 32]),
+            gas_tank_ton_ed25519_seed: Some([0x44_u8; 32]),
+        };
+        let s2 = DestinationPinnedSigner::new_with_ledger(policy, keys2, Some(ledger_path.clone()))
+            .unwrap();
+        assert!(matches!(
+            s2.reserve_gas_topup_budget(Chain::Base, per_tx),
+            Err(SignerError::PolicyViolation(_))
+        ));
+        let _ = std::fs::remove_file(&ledger_path);
     }
 }

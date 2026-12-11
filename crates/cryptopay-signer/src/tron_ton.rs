@@ -379,41 +379,25 @@ pub fn verify_and_sign_ton_v4r2(
         (dest, None)
     };
 
-    // Build canonical TON Wallet v4R2 TVM signing-body cell hash (pure-Rust TVM cell repr):
+    // Build canonical TON Wallet v4R2 TL-B `MessageRelaxed` (`int_msg_info$0`) & signing body cell hash
+    // matching `@ton/core` `storeMessageRelaxed(internal(...))` + `WalletContractV4` bit-for-bit:
     let (msg_cell_depth, msg_cell_hash) = if let Some(refund_dest) = refund_dest_opt {
-        let mut j_body = Vec::with_capacity(96);
-        j_body.extend_from_slice(&TON_JETTON_TRANSFER_OPCODE.to_be_bytes());
-        j_body.extend_from_slice(&0_u64.to_be_bytes()); // query_id = 0
-        j_body.extend_from_slice(&verified_recipient.workchain.to_be_bytes());
-        j_body.extend_from_slice(&verified_recipient.hash);
-        j_body.extend_from_slice(&refund_dest.workchain.to_be_bytes());
-        j_body.extend_from_slice(&refund_dest.hash);
-        let j_hash = tvm_ordinary_cell_hash(&j_body, &[]);
-
-        let mut int_msg = Vec::with_capacity(48);
-        int_msg.push(0x18); // int_msg_info$0 ihr_disabled:1 bounce:1 bounced:0
-        int_msg.extend_from_slice(&dest.workchain.to_be_bytes());
-        int_msg.extend_from_slice(&dest.hash);
-        int_msg.extend_from_slice(&req.amount_nanotons.to_be_bytes());
-        let msg_hash = tvm_ordinary_cell_hash(&int_msg, &[(0_u16, j_hash)]);
+        let j_body_hash = build_ton_jetton_body_cell(0_u128, verified_recipient, refund_dest);
+        let msg_hash =
+            build_ton_relaxed_int_msg_cell(dest, req.amount_nanotons, true, Some((0, j_body_hash)));
         (1_u16, msg_hash)
     } else {
-        let mut int_msg = Vec::with_capacity(48);
-        int_msg.push(0x10); // non-bounceable int_msg_info
-        int_msg.extend_from_slice(&dest.workchain.to_be_bytes());
-        int_msg.extend_from_slice(&dest.hash);
-        int_msg.extend_from_slice(&req.amount_nanotons.to_be_bytes());
-        let msg_hash = tvm_ordinary_cell_hash(&int_msg, &[]);
+        let msg_hash = build_ton_relaxed_int_msg_cell(dest, req.amount_nanotons, false, None);
         (0_u16, msg_hash)
     };
 
-    let mut body_bytes = Vec::with_capacity(14);
-    body_bytes.extend_from_slice(&req.subwallet_id.to_be_bytes());
-    body_bytes.extend_from_slice(&req.valid_until.to_be_bytes());
-    body_bytes.extend_from_slice(&req.seqno.to_be_bytes());
-    body_bytes.push(0_u8); // v4R2 op = 0 (simple send)
-    body_bytes.push(req.send_mode);
-    let digest = tvm_ordinary_cell_hash(&body_bytes, &[(msg_cell_depth, msg_cell_hash)]);
+    let mut body = BitBuilder::new();
+    body.push_uint(u128::from(req.subwallet_id), 32);
+    body.push_uint(u128::from(req.valid_until), 32);
+    body.push_uint(u128::from(req.seqno), 32);
+    body.push_uint(0, 8); // v4R2 op = 0 (simple send)
+    body.push_uint(u128::from(req.send_mode), 8);
+    let digest = body.hash_with_refs(&[(msg_cell_depth, msg_cell_hash)]);
 
     let sig = signing_key.sign(&digest);
     Ok(SignedTonTransfer {
@@ -424,22 +408,147 @@ pub fn verify_and_sign_ton_v4r2(
     })
 }
 
-/// Computes canonical TON TVM ordinary cell SHA-256 representation hash for byte-aligned data + refs.
-fn tvm_ordinary_cell_hash(data: &[u8], refs: &[(u16, [u8; 32])]) -> [u8; 32] {
-    let mut h = Sha256::new();
-    #[allow(clippy::cast_possible_truncation)]
-    let d1 = refs.len() as u8;
-    #[allow(clippy::cast_possible_truncation)]
-    let d2 = (data.len() * 2) as u8;
-    h.update([d1, d2]);
-    h.update(data);
-    for (depth, _) in refs {
-        h.update(depth.to_be_bytes());
+/// Pure-Rust TON TVM cell bit-stream builder supporting exact TL-B bit-level serialization
+/// and canonical SHA-256 representation hashes (matching `@ton/core` `beginCell().endCell().hash()`).
+struct BitBuilder {
+    bytes: Vec<u8>,
+    bit_len: usize,
+}
+
+impl BitBuilder {
+    fn new() -> Self {
+        Self {
+            bytes: Vec::with_capacity(96),
+            bit_len: 0,
+        }
     }
-    for (_, ref_hash) in refs {
-        h.update(ref_hash);
+
+    fn push_bit(&mut self, bit: bool) {
+        let byte_idx = self.bit_len / 8;
+        let bit_offset = 7 - (self.bit_len % 8);
+        if byte_idx == self.bytes.len() {
+            self.bytes.push(0);
+        }
+        if bit {
+            self.bytes[byte_idx] |= 1_u8 << bit_offset;
+        }
+        self.bit_len += 1;
     }
-    h.finalize().into()
+
+    fn push_uint(&mut self, value: u128, bits: usize) {
+        for shift in (0..bits).rev() {
+            let bit = if shift < 128 {
+                ((value >> shift) & 1) == 1
+            } else {
+                false
+            };
+            self.push_bit(bit);
+        }
+    }
+
+    fn push_bytes(&mut self, data: &[u8]) {
+        for &b in data {
+            self.push_uint(u128::from(b), 8);
+        }
+    }
+
+    /// Serializes TON `addr_std$10 anycast:(Maybe Anycast)=0 workchain_id:int8 address:bits256`.
+    fn push_addr_std(&mut self, addr: TonAddress) {
+        self.push_uint(0b10, 2); // addr_std$10
+        self.push_bit(false); // anycast = None (0)
+        #[allow(clippy::cast_sign_loss, clippy::cast_possible_truncation)]
+        let wc_u8 = (addr.workchain as i8) as u8;
+        self.push_uint(u128::from(wc_u8), 8);
+        self.push_bytes(&addr.hash);
+    }
+
+    /// Serializes TON `Grams` / `VarUInteger 16`: 4-bit minimal byte length + big-endian bytes.
+    fn push_coins(&mut self, amount: u128) {
+        if amount == 0 {
+            self.push_uint(0, 4);
+            return;
+        }
+        let be = amount.to_be_bytes();
+        let first_nz = be.iter().position(|&b| b != 0).unwrap_or(be.len());
+        let slice = &be[first_nz..];
+        self.push_uint(slice.len() as u128, 4);
+        self.push_bytes(slice);
+    }
+
+    /// Computes canonical TON TVM ordinary cell SHA-256 representation hash.
+    fn hash_with_refs(mut self, refs: &[(u16, [u8; 32])]) -> [u8; 32] {
+        let orig_bits = self.bit_len;
+        let d2 = (orig_bits / 8) + orig_bits.div_ceil(8);
+        if !orig_bits.is_multiple_of(8) {
+            // TVM completion tag: append single 1-bit then pad remaining low bits with 0.
+            self.push_bit(true);
+            while !self.bit_len.is_multiple_of(8) {
+                self.push_bit(false);
+            }
+        }
+        let mut h = Sha256::new();
+        #[allow(clippy::cast_possible_truncation)]
+        let d1 = refs.len() as u8;
+        #[allow(clippy::cast_possible_truncation)]
+        let d2_u8 = d2 as u8;
+        h.update([d1, d2_u8]);
+        h.update(&self.bytes);
+        for (depth, _) in refs {
+            h.update(depth.to_be_bytes());
+        }
+        for (_, ref_hash) in refs {
+            h.update(ref_hash);
+        }
+        h.finalize().into()
+    }
+}
+
+/// Builds canonical TON TL-B `MessageRelaxed` (`int_msg_info$0`) cell hash matching `@ton/core`.
+fn build_ton_relaxed_int_msg_cell(
+    dest: TonAddress,
+    amount_nanotons: u64,
+    bounce: bool,
+    body_ref: Option<(u16, [u8; 32])>,
+) -> [u8; 32] {
+    let mut b = BitBuilder::new();
+    b.push_bit(false); // int_msg_info$0
+    b.push_bit(true); // ihr_disabled:1
+    b.push_bit(bounce); // bounce:1
+    b.push_bit(false); // bounced:0
+    b.push_uint(0b00, 2); // src: addr_none$00
+    b.push_addr_std(dest); // dest: addr_std$10
+    b.push_coins(u128::from(amount_nanotons)); // value.grams
+    b.push_bit(false); // value.other = empty ExtraCurrencyCollection
+    b.push_coins(0); // ihr_fee = 0
+    b.push_coins(0); // fwd_fee = 0
+    b.push_uint(0, 64); // created_lt = 0
+    b.push_uint(0, 32); // created_at = 0
+    b.push_bit(false); // init:(Maybe ...) = None
+    if let Some(r) = body_ref {
+        b.push_bit(true); // body:(Either X ^X) = Right (^ref)
+        b.hash_with_refs(&[r])
+    } else {
+        b.push_bit(false); // body:(Either X ^X) = Left (empty)
+        b.hash_with_refs(&[])
+    }
+}
+
+/// Builds canonical TEP-74 `transfer#0f8a7ea5` Jetton body cell hash matching `@ton/core`.
+fn build_ton_jetton_body_cell(
+    jetton_amount: u128,
+    dest: TonAddress,
+    response_dest: TonAddress,
+) -> [u8; 32] {
+    let mut b = BitBuilder::new();
+    b.push_uint(u128::from(TON_JETTON_TRANSFER_OPCODE), 32);
+    b.push_uint(0, 64); // query_id = 0
+    b.push_coins(jetton_amount);
+    b.push_addr_std(dest);
+    b.push_addr_std(response_dest);
+    b.push_bit(false); // custom_payload = Maybe None
+    b.push_coins(1); // forward_ton_amount = 1 nanoton
+    b.push_bit(false); // forward_payload = Either Left (empty)
+    b.hash_with_refs(&[])
 }
 
 fn parse_tron_21b_address(bytes: &[u8]) -> Result<TronAddress, SignerError> {
