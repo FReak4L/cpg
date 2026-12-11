@@ -237,68 +237,107 @@ async fn refresh_live_network_fees(state: &AppState) {
     for (&chain, pool) in &state.rpc_pools {
         let client = state.http_client.clone();
         let providers = pool.providers.clone();
-        set.spawn(async move { poll_chain_fee_sample(&client, chain, &providers, now_unix).await });
+        let names: Vec<String> = providers.iter().map(|p| p.name.clone()).collect();
+        set.spawn(async move {
+            let started = std::time::Instant::now();
+            let sample = poll_chain_fee_sample(&client, chain, &providers, now_unix).await;
+            let elapsed_ms = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
+            (chain, names, sample, elapsed_ms)
+        });
     }
     while let Some(res) = set.join_next().await {
-        if let Ok(Some(sample)) = res {
-            state.fees.upsert_sample(sample);
+        if let Ok((chain, names, sample_opt, elapsed_ms)) = res {
+            let mut breakers = state.breakers.write().await;
+            if let Some(sample) = sample_opt {
+                if let Some(br) = breakers.get_mut(&chain) {
+                    for name in &names {
+                        br.record_success_with_latency(name, elapsed_ms);
+                    }
+                }
+                state.fees.upsert_sample(sample);
+            } else if let Some(br) = breakers.get_mut(&chain) {
+                for name in &names {
+                    br.record_failure(name, now_unix);
+                }
+            }
         }
     }
 }
 
+#[allow(clippy::too_many_lines)]
 async fn refresh_zero_cex_oracles(state: &AppState, ton_twap: &mut TonDualDexTwap) {
     let now_unix = u64::try_from(OffsetDateTime::now_utc().unix_timestamp().max(0)).unwrap_or(0);
     let mut quotes = state.oracle.snapshot().quotes.clone();
 
     let mut refreshed_assets = std::collections::HashSet::new();
+    let mut depegged_assets = std::collections::HashSet::new();
     for spec in CHAINLINK_FEEDS {
         let Some(pool) = state.rpc_pools.get(&spec.chain) else {
             continue;
         };
-        if let Ok(q) =
-            fetch_chainlink_price_usd_micros(&state.http_client, &pool.providers, spec, now_unix)
-                .await
+        match fetch_chainlink_price_usd_micros(&state.http_client, &pool.providers, spec, now_unix)
+            .await
         {
-            refreshed_assets.insert(spec.asset);
-            quotes.insert(
-                spec.asset,
-                OracleQuote {
-                    asset: spec.asset,
-                    price_usd_micros: q.value,
-                    updated_at_unix: now_unix,
-                    source: format!("chainlink:{}", q.agreed_providers.join("+")),
-                },
-            );
+            Ok(q) => {
+                if let Some(br) = state.breakers.write().await.get_mut(&spec.chain) {
+                    for name in &q.agreed_providers {
+                        br.record_success(name);
+                    }
+                }
+                refreshed_assets.insert(spec.asset);
+                quotes.insert(
+                    spec.asset,
+                    OracleQuote {
+                        asset: spec.asset,
+                        price_usd_micros: q.value,
+                        updated_at_unix: now_unix,
+                        source: format!("chainlink:{}", q.agreed_providers.join("+")),
+                    },
+                );
+            }
+            Err(cryptopay_chains::ChainError::OracleOutOfBounds(_)) => {
+                // Immediately evict depegged/out-of-corridor quotes so stale pre-depeg quotes
+                // cannot stay active for up to 600s!
+                quotes.remove(&spec.asset);
+                depegged_assets.insert(spec.asset);
+            }
+            Err(_) => {}
         }
     }
 
     // Multi-chain Chainlink fallback for USDT/USDC (BSC & Arbitrum feeds) so an Ethereum RPC outage
-    // NEVER causes USDT or USDC rails to vanish from the checkout page!
+    // NEVER causes USDT or USDC rails to vanish from the checkout page (skipped if primary proved depeg!).
     for spec in FALLBACK_STABLECOIN_FEEDS {
-        if refreshed_assets.contains(&spec.asset) {
+        if refreshed_assets.contains(&spec.asset) || depegged_assets.contains(&spec.asset) {
             continue;
         }
         let Some(pool) = state.rpc_pools.get(&spec.chain) else {
             continue;
         };
-        if let Ok(q) =
-            fetch_chainlink_price_usd_micros(&state.http_client, &pool.providers, spec, now_unix)
-                .await
+        match fetch_chainlink_price_usd_micros(&state.http_client, &pool.providers, spec, now_unix)
+            .await
         {
-            refreshed_assets.insert(spec.asset);
-            quotes.insert(
-                spec.asset,
-                OracleQuote {
-                    asset: spec.asset,
-                    price_usd_micros: q.value,
-                    updated_at_unix: now_unix,
-                    source: format!(
-                        "chainlink_fb:{}:{}",
-                        spec.chain.as_str(),
-                        q.agreed_providers.join("+")
-                    ),
-                },
-            );
+            Ok(q) => {
+                refreshed_assets.insert(spec.asset);
+                quotes.insert(
+                    spec.asset,
+                    OracleQuote {
+                        asset: spec.asset,
+                        price_usd_micros: q.value,
+                        updated_at_unix: now_unix,
+                        source: format!(
+                            "chainlink_fb:{}:{}",
+                            spec.chain.as_str(),
+                            q.agreed_providers.join("+")
+                        ),
+                    },
+                );
+            }
+            Err(cryptopay_chains::ChainError::OracleOutOfBounds(_)) => {
+                quotes.remove(&spec.asset);
+                depegged_assets.insert(spec.asset);
+            }
+            Err(_) => {}
         }
     }
 
@@ -315,17 +354,27 @@ async fn refresh_zero_cex_oracles(state: &AppState, ton_twap: &mut TonDualDexTwa
         )
         && let Ok((ston_p, dedust_p)) =
             fetch_ton_dual_dex_price_usd_micros(&state.http_client, &tc.url, &ta.url).await
-        && let Ok(median_p) = ton_twap.record_dual_dex_quote(ston_p, dedust_p)
     {
-        quotes.insert(
-            Asset::Ton,
-            OracleQuote {
-                asset: Asset::Ton,
-                price_usd_micros: median_p,
-                updated_at_unix: now_unix,
-                source: "ton_dual_dex:stonfi+dedust".to_owned(),
-            },
-        );
+        match ton_twap.record_dual_dex_quote(ston_p, dedust_p) {
+            Ok(median_p) => {
+                quotes.insert(
+                    Asset::Ton,
+                    OracleQuote {
+                        asset: Asset::Ton,
+                        price_usd_micros: median_p,
+                        updated_at_unix: now_unix,
+                        source: "ton_dual_dex:stonfi+dedust".to_owned(),
+                    },
+                );
+            }
+            Err(
+                cryptopay_chains::ChainError::TonDexSpreadTooWide { .. }
+                | cryptopay_chains::ChainError::OracleOutOfBounds(_),
+            ) => {
+                quotes.remove(&Asset::Ton);
+            }
+            Err(_) => {}
+        }
     }
 
     state.oracle.update(OracleSnapshot {

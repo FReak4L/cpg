@@ -2090,6 +2090,8 @@ async fn allocate_deposit_slot_tx(
     // Prefer isolated per-invoice watch-only HD child address when configured
     if let Some((hd_addr, hd_idx)) = allocate_airlock_hd_address_tx(tx, wallets, rail.chain).await?
     {
+        // Enforce `RailSpec::min_atomic_on_fresh_subwallet` (M2) so fresh HD Airlock children
+        // never accept negative-EV dust invoices (e.g., < 5 TRX / < $10 ETH L1 / < 0.5 TON).
         let quote = build_checkout_quote(
             rail,
             subtotal_cents,
@@ -2097,7 +2099,7 @@ async fn allocate_deposit_slot_tx(
             price_micros,
             hd_addr,
             memo,
-            false,
+            true,
         )?;
         return Ok(AllocatedDeposit {
             quote,
