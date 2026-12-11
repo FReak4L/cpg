@@ -209,12 +209,12 @@ fn spawn_background_loops(state: Arc<AppState>, fees_primed: bool) {
         }
     });
 
-    // 6. Permissive Threat-Intel Feed Syncer (every 6h — streaming 5 MiB cap + 256 KiB Bloom swap!)
+    // 6. Permissive Threat-Intel Feed Syncer (every 15m with ETag conditional caching + 256 KiB Bloom swap!)
     let feed_state = state.clone();
     tokio::spawn(async move {
         loop {
             let _ = watcher::run_threat_feed_sync_once(&feed_state).await;
-            tokio::time::sleep(Duration::from_hours(6)).await;
+            tokio::time::sleep(Duration::from_mins(15)).await;
         }
     });
 
@@ -368,7 +368,7 @@ async fn refresh_zero_cex_oracles(state: &AppState, ton_twap: &mut TonDualDexTwa
                 );
             }
             Err(
-                cryptopay_chains::ChainError::TonDexSpreadTooWide { .. }
+                cryptopay_chains::ChainError::OracleSpreadTooWide { .. }
                 | cryptopay_chains::ChainError::OracleOutOfBounds(_),
             ) => {
                 quotes.remove(&Asset::Ton);

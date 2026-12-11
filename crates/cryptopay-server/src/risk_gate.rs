@@ -212,20 +212,15 @@ pub async fn evaluate_deposit_risk(
     });
 
     if let Some(sender) = sender_addr.map(str::trim).filter(|s| !s.is_empty()) {
-        // 1. Local 256 KiB Bloom + PG16 `threat_addresses` confirmation
-        let bloom_hit = state
-            .threat_bloom
-            .load()
-            .might_contain_address(chain_family, sender);
-        if let Some((cat, src)) = if bloom_hit {
+        // 1. Local 256 KiB Bloom + PG16 `threat_addresses` confirmation (with overflow fallback!)
+        let bloom_guard = state.threat_bloom.load();
+        let must_query_pg = bloom_guard.inserted_count() == 0
+            || bloom_guard.is_overflowed()
+            || bloom_guard.might_contain_address(chain_family, sender);
+        if let Some((cat, src)) = if must_query_pg {
             repo::lookup_threat_address(&state.pool, chain_family, sender).await?
         } else {
-            // Also verify directly if Bloom is still empty (e.g., fresh DB seeded directly in tests)
-            if state.threat_bloom.load().inserted_count() == 0 {
-                repo::lookup_threat_address(&state.pool, chain_family, sender).await?
-            } else {
-                None
-            }
+            None
         } {
             sources.push(format!("local_threat:{src}:{cat}"));
             match cat.as_str() {

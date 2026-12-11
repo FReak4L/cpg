@@ -2092,15 +2092,8 @@ async fn allocate_deposit_slot_tx(
     {
         // Enforce `RailSpec::min_atomic_on_fresh_subwallet` (M2) so fresh HD Airlock children
         // never accept negative-EV dust invoices (e.g., < 5 TRX / < $10 ETH L1 / < 0.5 TON).
-        let quote = build_checkout_quote(
-            rail,
-            subtotal_cents,
-            &[],
-            price_micros,
-            hd_addr,
-            memo,
-            true,
-        )?;
+        let quote =
+            build_checkout_quote(rail, subtotal_cents, &[], price_micros, hd_addr, memo, true)?;
         return Ok(AllocatedDeposit {
             quote,
             airlock_mode: "hd_per_invoice",

@@ -66,7 +66,9 @@ pub async fn process_due_webhooks_guarded(
         if let Ok(dom) = extract_ascii_domain(&target_url) {
             let bloom_hit = threat_bloom.is_none_or(|b| {
                 let guard = b.load();
-                guard.inserted_count() == 0 || guard.might_contain_domain(&dom)
+                guard.inserted_count() == 0
+                    || guard.is_overflowed()
+                    || guard.might_contain_domain(&dom)
             });
             if bloom_hit && repo::is_threat_domain(pool, &dom).await? {
                 mark_dead_letter(pool, id, attempts + 1, "blocked: threat_domain").await?;

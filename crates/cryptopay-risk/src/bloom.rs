@@ -16,6 +16,7 @@ const BLOOM_HASH_PROBES: u64 = 5;
 pub struct ThreatBloom {
     bits: Box<[u8; BLOOM_BYTES]>,
     count: usize,
+    overflowed: bool,
 }
 
 impl std::fmt::Debug for ThreatBloom {
@@ -23,6 +24,7 @@ impl std::fmt::Debug for ThreatBloom {
         f.debug_struct("ThreatBloom")
             .field("bytes", &BLOOM_BYTES)
             .field("inserted_count", &self.count)
+            .field("overflowed", &self.overflowed)
             .finish_non_exhaustive()
     }
 }
@@ -42,6 +44,7 @@ impl ThreatBloom {
                 .try_into()
                 .expect("exact BLOOM_BYTES length"),
             count: 0,
+            overflowed: false,
         }
     }
 
@@ -51,6 +54,16 @@ impl ThreatBloom {
 
     pub const fn inserted_count(&self) -> usize {
         self.count
+    }
+
+    /// Marks this Bloom filter as truncated/overflowed (> PG load cap) so callers fall back to
+    /// direct indexed PostgreSQL lookups instead of risking silent false negatives!
+    pub const fn mark_overflowed(&mut self) {
+        self.overflowed = true;
+    }
+
+    pub const fn is_overflowed(&self) -> bool {
+        self.overflowed
     }
 
     /// Inserts a normalized blockchain address under its chain family (`"evm"`, `"tron"`, `"ton"`).
