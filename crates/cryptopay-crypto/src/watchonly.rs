@@ -1,5 +1,6 @@
 use bip32::{ChildNumber, XPub};
-use cryptopay_types::{EvmAddress, TronAddress};
+use cryptopay_types::{EvmAddress, TonAddress, TronAddress};
+use sha2::{Digest, Sha256};
 use tiny_keccak::{Hasher, Keccak};
 
 use crate::error::CryptoError;
@@ -7,6 +8,16 @@ use crate::keyguard::reject_secret_material;
 
 /// Default TON Wallet v4R2 mainnet `subwallet_id` (`0x29a9a317` = `698_983_191`).
 pub const TON_V4R2_DEFAULT_SUBWALLET_ID: u32 = 698_983_191;
+
+/// Official TON Wallet v4R2 code cell representation SHA-256 hash
+/// (`feb5ff6820e2ff0d9483e7e0d62c817d846789fb4ae580c878866d959dabd5c0`).
+pub const TON_V4R2_CODE_HASH: [u8; 32] = [
+    0xfe, 0xb5, 0xff, 0x68, 0x20, 0xe2, 0xff, 0x0d, 0x94, 0x83, 0xe7, 0xe0, 0xd6, 0x2c, 0x81, 0x7d,
+    0x84, 0x67, 0x89, 0xfb, 0x4a, 0xe5, 0x80, 0xc8, 0x78, 0x86, 0x6d, 0x95, 0x9d, 0xab, 0xd5, 0xc0,
+];
+
+/// Official TON Wallet v4R2 code cell Merkle depth (`7`).
+pub const TON_V4R2_CODE_DEPTH: u16 = 7;
 
 /// Derives a watch-only EVM child address (`index` under an account-level change `xpub`,
 /// e.g., `m/44'/60'/0'/0` compatible 1:1 with Trust Wallet, `MetaMask`, and Ledger).
@@ -38,6 +49,65 @@ pub fn derive_ton_subwallet_id(
     base_subwallet_id
         .checked_add(invoice_seq)
         .ok_or(CryptoError::DerivationFailed("TON subwallet_id overflow"))
+}
+
+/// Derives a deterministic watch-only **TON Wallet v4R2** `StateInit` account address
+/// from a 32-byte Ed25519 master public key, workchain (`-1` or `0`), and `subwallet_id`.
+///
+/// Uses pure-Rust TVM cell representation hashing (SHA-256 over canonical descriptors + refs),
+/// matching `@ton/ton` `WalletContractV4` byte-for-byte with zero external TON runtime crates:
+/// - Data cell (321 bits): `seqno(32)=0 || subwallet_id(32) || pubkey(256) || plugins_empty(1)=0`
+///   (`d1 = 0x00`, `d2 = 0x51`, trailing completion byte `0x40`, depth `0`).
+/// - `StateInit` cell (5 bits `00110`, 2 refs): `d1 = 0x02`, `d2 = 0x01`, data byte `0x34`,
+///   code cell depth `7` + `TON_V4R2_CODE_HASH`, data cell depth `0` + `data_hash`.
+pub fn derive_ton_v4r2_subwallet(
+    pubkey_32: &[u8; 32],
+    workchain: i8,
+    subwallet_id: u32,
+) -> Result<TonAddress, CryptoError> {
+    if !(-1..=0).contains(&workchain) {
+        return Err(CryptoError::DerivationFailed(
+            "TON workchain must be 0 (basechain) or -1 (masterchain)",
+        ));
+    }
+    if *pubkey_32 == [0_u8; 32] {
+        return Err(CryptoError::DerivationFailed(
+            "TON Ed25519 public key must be non-zero",
+        ));
+    }
+
+    // 1. Wallet v4R2 initial persistent data cell (321 bits, 0 refs, depth 0).
+    let mut data_hasher = Sha256::new();
+    data_hasher.update([0x00_u8, 0x51_u8]); // d1=0 refs, d2=floor(321/8)+ceil(321/8)=81
+    data_hasher.update(0_u32.to_be_bytes()); // seqno = 0
+    data_hasher.update(subwallet_id.to_be_bytes());
+    data_hasher.update(pubkey_32);
+    data_hasher.update([0x40_u8]); // empty plugins dict bit (0) + completion bit (1) + 000000
+    let data_hash: [u8; 32] = data_hasher.finalize().into();
+
+    // 2. StateInit cell (5 bits = 00110, 2 refs: code depth 7 + data depth 0).
+    let mut si_hasher = Sha256::new();
+    si_hasher.update([0x02_u8, 0x01_u8, 0x34_u8]); // d1=2 refs, d2=1, 0b0011_0100
+    si_hasher.update(TON_V4R2_CODE_DEPTH.to_be_bytes());
+    si_hasher.update(0_u16.to_be_bytes());
+    si_hasher.update(TON_V4R2_CODE_HASH);
+    si_hasher.update(data_hash);
+    let account_hash: [u8; 32] = si_hasher.finalize().into();
+
+    Ok(TonAddress::new(i32::from(workchain), account_hash))
+}
+
+/// Derives `(subwallet_id, TonAddress)` for a per-invoice TON Wallet v4R2 Airlock subwallet
+/// from `base_subwallet_id` + `invoice_seq` (`>= 1`).
+pub fn derive_ton_v4r2_invoice_subwallet(
+    pubkey_32: &[u8; 32],
+    workchain: i8,
+    base_subwallet_id: u32,
+    invoice_seq: u32,
+) -> Result<(u32, TonAddress), CryptoError> {
+    let subwallet_id = derive_ton_subwallet_id(base_subwallet_id, invoice_seq)?;
+    let addr = derive_ton_v4r2_subwallet(pubkey_32, workchain, subwallet_id)?;
+    Ok((subwallet_id, addr))
 }
 
 fn derive_keccak_last20(xpub_str: &str, index: u32) -> Result<[u8; 20], CryptoError> {
@@ -126,5 +196,48 @@ mod tests {
         assert_eq!(id, TON_V4R2_DEFAULT_SUBWALLET_ID + 42);
         assert!(derive_ton_subwallet_id(TON_V4R2_DEFAULT_SUBWALLET_ID, 0).is_err());
         assert!(derive_ton_subwallet_id(u32::MAX, 1).is_err());
+    }
+
+    #[test]
+    fn ton_v4r2_subwallet_matches_official_ton_sdk_vectors() {
+        let mut pubkey = [0_u8; 32];
+        hex::decode_to_slice(
+            "1234567890123456789012345678901234567890123456789012345678901234",
+            &mut pubkey,
+        )
+        .unwrap();
+
+        let base = derive_ton_v4r2_subwallet(&pubkey, 0, TON_V4R2_DEFAULT_SUBWALLET_ID).unwrap();
+        assert_eq!(
+            hex::encode(base.hash),
+            "1377088ee0d9c3fef836c0f29755fc03b9b770f23e384a756b0e260b8e97dfd8"
+        );
+        assert_eq!(
+            base.to_bounceable_eq(),
+            "EQATdwiO4NnD_vg2wPKXVfwDubdw8j44SnVrDiYLjpff2NNO"
+        );
+        assert_eq!(
+            base.to_non_bounceable_uq(),
+            "UQATdwiO4NnD_vg2wPKXVfwDubdw8j44SnVrDiYLjpff2I6L"
+        );
+
+        let (sub_id_1, child_1) =
+            derive_ton_v4r2_invoice_subwallet(&pubkey, 0, TON_V4R2_DEFAULT_SUBWALLET_ID, 1)
+                .unwrap();
+        assert_eq!(sub_id_1, TON_V4R2_DEFAULT_SUBWALLET_ID + 1);
+        assert_eq!(
+            hex::encode(child_1.hash),
+            "7152054577a35265ed9d4bd91e8548cdf5dbf26868be3d8c93d4df8058a27eeb"
+        );
+        assert_eq!(
+            child_1.to_non_bounceable_uq(),
+            "UQBxUgVFd6NSZe2dS9kehUjN9dvyaGi-PYyT1N-AWKJ-6-ap"
+        );
+        assert_ne!(base, child_1);
+
+        // Masterchain (-1) succeeds; unsupported workchain and zero pubkey fail cleanly.
+        assert!(derive_ton_v4r2_subwallet(&pubkey, -1, TON_V4R2_DEFAULT_SUBWALLET_ID).is_ok());
+        assert!(derive_ton_v4r2_subwallet(&pubkey, 1, TON_V4R2_DEFAULT_SUBWALLET_ID).is_err());
+        assert!(derive_ton_v4r2_subwallet(&[0_u8; 32], 0, TON_V4R2_DEFAULT_SUBWALLET_ID).is_err());
     }
 }
