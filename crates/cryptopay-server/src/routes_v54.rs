@@ -320,6 +320,17 @@ pub async fn admin_confirm_sweep(
     Ok(Json(serde_json::json!({ "ok": true, "updated": updated })))
 }
 
+/// `GET /admin/api/gas-station` — returns live Mode A/B status, per-chain Gas Tank telemetry,
+/// and `sweep_jobs` queue counts (strictly protected by Argon2id + TOTP admin PASETO session).
+pub async fn admin_get_gas_station(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+) -> Result<Json<crate::gas_station::GasStationSnapshot>, ServerError> {
+    let _admin = require_admin_session(&state, &headers)?;
+    let snap = crate::gas_station::load_gas_station_snapshot(&state.pool).await?;
+    Ok(Json(snap))
+}
+
 fn is_valid_sweep_tx_hash(raw: &str) -> bool {
     if raw
         .bytes()

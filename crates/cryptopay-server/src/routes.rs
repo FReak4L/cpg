@@ -190,6 +190,10 @@ pub fn build_router(state: Arc<AppState>) -> Router {
             "/admin/api/sweep-manifest/confirm",
             post(routes_v54::admin_confirm_sweep),
         )
+        .route(
+            "/admin/api/gas-station",
+            get(routes_v54::admin_get_gas_station),
+        )
         .route("/admin/api/ledger.csv", get(admin_export_ledger_csv))
         .layer(DefaultBodyLimit::max(MAX_BODY_BYTES))
         .layer(middleware::from_fn_with_state(
