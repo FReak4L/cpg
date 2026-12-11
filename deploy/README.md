@@ -63,14 +63,16 @@ Files: [`cloudflare-email-worker/worker.js`](cloudflare-email-worker/worker.js) 
 ```bash
 cd deploy/cloudflare-email-worker
 
-# 1. Edit wrangler.toml: set ALLOWED_CANONICAL_ORIGIN, MAIL_FROM, and add a [[routes]] binding
+# 1. Create a proxied DNS record (orange-cloud Proxied, e.g. AAAA 100::) for mail-relay.yourdomain.com
+#    in Cloudflare DNS if it does not already exist (Worker [[routes]] do not create DNS records).
+# 2. Edit wrangler.toml: set ALLOWED_CANONICAL_ORIGIN, MAIL_FROM, and add a [[routes]] binding
 #    for your custom hostname (e.g. pattern = "mail-relay.yourdomain.com/receipt", zone_name = "yourdomain.com")
 #    or bind the route in the Cloudflare Dashboard (workers_dev = false disables *.workers.dev!)
-# 2. Push secrets (never commit them)
+# 3. Push secrets (never commit them)
 npx wrangler secret put CRYPTOPAY_EMAIL_HMAC_SECRET
 npx wrangler secret put MAIL_API_KEY
 
-# 3. Deploy to your configured Cloudflare Worker route
+# 4. Deploy to your configured Cloudflare Worker route
 npx wrangler deploy
 ```
 
