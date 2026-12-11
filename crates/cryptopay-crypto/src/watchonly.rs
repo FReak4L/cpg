@@ -1,5 +1,6 @@
 use bip32::{ChildNumber, XPub};
 use cryptopay_types::{EvmAddress, TonAddress, TronAddress};
+use ed25519_dalek::VerifyingKey;
 use sha2::{Digest, Sha256};
 use tiny_keccak::{Hasher, Keccak};
 
@@ -73,6 +74,14 @@ pub fn derive_ton_v4r2_subwallet(
     if *pubkey_32 == [0_u8; 32] {
         return Err(CryptoError::DerivationFailed(
             "TON Ed25519 public key must be non-zero",
+        ));
+    }
+    let vk = VerifyingKey::from_bytes(pubkey_32).map_err(|_| {
+        CryptoError::DerivationFailed("TON Ed25519 public key is not a valid curve point")
+    })?;
+    if vk.is_weak() {
+        return Err(CryptoError::DerivationFailed(
+            "TON Ed25519 public key is a weak/small-order point",
         ));
     }
 
@@ -239,5 +248,36 @@ mod tests {
         assert!(derive_ton_v4r2_subwallet(&pubkey, -1, TON_V4R2_DEFAULT_SUBWALLET_ID).is_ok());
         assert!(derive_ton_v4r2_subwallet(&pubkey, 1, TON_V4R2_DEFAULT_SUBWALLET_ID).is_err());
         assert!(derive_ton_v4r2_subwallet(&[0_u8; 32], 0, TON_V4R2_DEFAULT_SUBWALLET_ID).is_err());
+    }
+
+    #[test]
+    fn ton_v4r2_subwallet_rejects_weak_and_invalid_ed25519_pubkeys() {
+        // Identity point (order 1): weak/small-order point MUST be rejected.
+        let mut identity_pk = [0_u8; 32];
+        identity_pk[0] = 1;
+        assert!(VerifyingKey::from_bytes(&identity_pk).unwrap().is_weak());
+        assert!(derive_ton_v4r2_subwallet(&identity_pk, 0, TON_V4R2_DEFAULT_SUBWALLET_ID).is_err());
+
+        // Order-2 point (y = p - 1 = -1): weak/small-order point MUST be rejected.
+        let mut order2_pk = [0xff_u8; 32];
+        order2_pk[0] = 0xec;
+        order2_pk[31] = 0x7f;
+        assert!(VerifyingKey::from_bytes(&order2_pk).unwrap().is_weak());
+        assert!(derive_ton_v4r2_subwallet(&order2_pk, 0, TON_V4R2_DEFAULT_SUBWALLET_ID).is_err());
+
+        // Non-curve point (not a valid compressed Edwards Y coordinate) MUST be rejected.
+        let mut off_curve = [0_u8; 32];
+        off_curve[0] = 2;
+        if VerifyingKey::from_bytes(&off_curve).is_ok() {
+            // Find deterministic off-curve byte pattern
+            for b in 3_u8..=255 {
+                off_curve[0] = b;
+                if VerifyingKey::from_bytes(&off_curve).is_err() {
+                    break;
+                }
+            }
+        }
+        assert!(VerifyingKey::from_bytes(&off_curve).is_err());
+        assert!(derive_ton_v4r2_subwallet(&off_curve, 0, TON_V4R2_DEFAULT_SUBWALLET_ID).is_err());
     }
 }

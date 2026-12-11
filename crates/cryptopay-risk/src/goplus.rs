@@ -56,7 +56,7 @@ pub async fn query_goplus_address_security(
             .map_err(|_| RiskError::UnsafeInput("invalid EVM address for GoPlus query"))?
             .to_eip55()
     } else {
-        TronAddress::parse_base58(address)
+        TronAddress::parse(address)
             .map_err(|_| RiskError::UnsafeInput("invalid TRON address for GoPlus query"))?
             .to_base58()
     };
@@ -162,5 +162,66 @@ mod tests {
                 .triggered_names
                 .contains(&"phishing_activities".to_owned())
         );
+    }
+
+    #[tokio::test]
+    async fn goplus_accepts_tron_hex41_and_canonicalizes_to_base58() {
+        use std::sync::{Arc, Mutex};
+
+        use axum::{Json, Router, extract::Path, routing::get};
+        use tokio::net::TcpListener;
+
+        let captured = Arc::new(Mutex::new(Vec::<String>::new()));
+        let captured_c = Arc::clone(&captured);
+        let app = Router::new().route(
+            "/api/v1/address_security/{addr}",
+            get(move |Path(addr): Path<String>| {
+                let cap = Arc::clone(&captured_c);
+                async move {
+                    cap.lock().unwrap().push(addr);
+                    Json(json!({
+                        "code": 1,
+                        "message": "OK",
+                        "result": {
+                            "sanctioned": "1"
+                        }
+                    }))
+                }
+            }),
+        );
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+
+        let client = reqwest::Client::new();
+        let base_url = format!("http://{addr}");
+        let canonical_b58 = "TUEZSdKsoDHQMeZwihtdoBiN46zxhGWYdH";
+        let tron = TronAddress::parse_base58(canonical_b58).unwrap();
+        let hex41 = format!("41{}", hex::encode(tron.as_bytes()));
+
+        let flags_hex = query_goplus_address_security(&client, &base_url, Chain::Tron, &hex41)
+            .await
+            .unwrap();
+        assert_eq!(flags_hex.severe_count, 1);
+
+        let flags_b58 =
+            query_goplus_address_security(&client, &base_url, Chain::Tron, canonical_b58)
+                .await
+                .unwrap();
+        assert_eq!(flags_b58.severe_count, 1);
+
+        let seen = captured.lock().unwrap().clone();
+        assert_eq!(
+            seen,
+            vec![canonical_b58.to_owned(), canonical_b58.to_owned()]
+        );
+
+        // Invalid TRON address must still be rejected cleanly.
+        assert!(matches!(
+            query_goplus_address_security(&client, &base_url, Chain::Tron, "not-a-tron-addr").await,
+            Err(RiskError::UnsafeInput(_))
+        ));
     }
 }

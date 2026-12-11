@@ -1,6 +1,6 @@
 use std::collections::{HashMap, VecDeque};
 
-use ed25519_dalek::{Signature, Signer, SigningKey, Verifier, VerifyingKey};
+use ed25519_dalek::{Signature, Signer, SigningKey, VerifyingKey};
 use sha2::{Digest, Sha256};
 
 use crate::error::CryptoError;
@@ -77,7 +77,7 @@ pub fn verify_wallet_manifest(
         .map_err(|_| CryptoError::InvalidKey("invalid Ed25519 root pubkey"))?;
     let sig = Signature::from_bytes(signature_bytes);
     let digest = domain_digest(WALLETS_DOMAIN, manifest_bytes);
-    vk.verify(&digest, &sig)
+    vk.verify_strict(&digest, &sig)
         .map_err(|_| CryptoError::InvalidSignature)
 }
 
@@ -132,7 +132,7 @@ pub fn verify_bridge_request(
         headers.timestamp_unix,
         &headers.nonce_hex,
     );
-    vk.verify(&msg, &sig)
+    vk.verify_strict(&msg, &sig)
         .map_err(|_| CryptoError::InvalidSignature)?;
 
     // Only insert into replay cache AFTER signature is verified so unauthenticated spam cannot pollute cache!
@@ -307,5 +307,47 @@ mod tests {
         let d1 = bridge_signing_digest("POST", "/a\n/b", b"", 100, "0123456789abcdef");
         let d2 = bridge_signing_digest("POST\n/a", "/b", b"", 100, "0123456789abcdef");
         assert_ne!(d1, d2);
+    }
+
+    #[test]
+    fn verify_strict_rejects_small_order_ed25519_pubkey_and_signature() {
+        // Identity point (order 1) as pubkey & R with S = 0 satisfies cofactor equation
+        // under non-strict verify(), but verify_strict() MUST reject it.
+        let mut identity_pk = [0_u8; 32];
+        identity_pk[0] = 1;
+        let mut small_order_sig = [0_u8; 64];
+        small_order_sig[0] = 1; // R = identity, S = 0
+
+        assert!(matches!(
+            verify_wallet_manifest(&identity_pk, b"wallets.toml", &small_order_sig),
+            Err(CryptoError::InvalidSignature)
+        ));
+
+        let now = 1_795_975_000_i64;
+        let hdrs = BridgeHeaders {
+            timestamp_unix: now,
+            nonce_hex: "0123456789abcdef0123456789abcdef".to_owned(),
+            signature_hex: hex::encode(small_order_sig),
+        };
+        let mut cache = NonceReplayCache::new();
+        assert!(matches!(
+            verify_bridge_request(
+                &identity_pk,
+                "POST",
+                "/v1/invoices",
+                b"{}",
+                &hdrs,
+                now,
+                &mut cache,
+            ),
+            Err(CryptoError::InvalidSignature)
+        ));
+
+        // Order-4 small-order pubkey ([0; 32]) MUST also be rejected.
+        let order4_pk = [0_u8; 32];
+        assert!(matches!(
+            verify_wallet_manifest(&order4_pk, b"wallets.toml", &small_order_sig),
+            Err(CryptoError::InvalidSignature)
+        ));
     }
 }

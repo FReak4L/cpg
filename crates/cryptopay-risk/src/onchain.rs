@@ -317,7 +317,9 @@ async fn screen_ton_sender<S: BuildHasher>(
             let Ok(val) = read_bounded_json(resp_ok, &ta.name, MAX_RPC_RESPONSE_BYTES).await else {
                 continue;
             };
-            let is_scam = val.get("is_scam").and_then(serde_json::Value::as_bool) == Some(true);
+            let Some(is_scam) = val.get("is_scam").and_then(serde_json::Value::as_bool) else {
+                continue;
+            };
             return Some(is_scam);
         }
         None
@@ -343,15 +345,23 @@ async fn screen_ton_sender<S: BuildHasher>(
             let Ok(val) = read_bounded_json(resp_ok, &tc.name, MAX_RPC_RESPONSE_BYTES).await else {
                 continue;
             };
-            let Some(jw_addr) = val
+            let Some(wallets) = val
                 .get("jetton_wallets")
                 .and_then(serde_json::Value::as_array)
-                .and_then(|a| a.first())
+            else {
+                continue;
+            };
+            if wallets.is_empty() {
+                // Sender genuinely has no TON USDT jetton wallet -> cleanly checked, not frozen
+                return Some(false);
+            }
+            let Some(jw_addr) = wallets
+                .first()
                 .and_then(|w| w.get("address"))
                 .and_then(serde_json::Value::as_str)
+                .filter(|s| !s.is_empty())
             else {
-                // Sender has no TON USDT jetton wallet -> cleanly checked, not frozen
-                return Some(false);
+                continue;
             };
             let run_url = format!("{base}/runGetMethod");
             let body = json!({ "address": jw_addr, "method": "get_status", "stack": [] });
@@ -543,5 +553,101 @@ mod tests {
             Some(true)
         );
         assert_eq!(decode_abi_bool(&format!("0x{}02", "0".repeat(62))), None);
+    }
+
+    async fn spawn_ton_mock(
+        tonapi_body: serde_json::Value,
+        toncenter_body: serde_json::Value,
+    ) -> HashMap<Chain, ChainRpcPool> {
+        use axum::{Json, Router, routing::get};
+        use tokio::net::TcpListener;
+
+        let app = Router::new()
+            .route(
+                "/accounts/{uq}",
+                get(move || {
+                    let body = tonapi_body.clone();
+                    async move { Json(body) }
+                }),
+            )
+            .route(
+                "/jetton/wallets",
+                get(move || {
+                    let body = toncenter_body.clone();
+                    async move { Json(body) }
+                }),
+            );
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+
+        let mut pools = HashMap::new();
+        pools.insert(
+            Chain::Ton,
+            ChainRpcPool {
+                chain: Chain::Ton,
+                providers: vec![
+                    ProviderEndpoint {
+                        name: "tonapi_mock".to_owned(),
+                        url: format!("http://{addr}"),
+                    },
+                    ProviderEndpoint {
+                        name: "toncenter_mock".to_owned(),
+                        url: format!("http://{addr}"),
+                    },
+                ],
+            },
+        );
+        pools
+    }
+
+    #[tokio::test]
+    async fn ton_screening_fails_closed_on_missing_or_malformed_fields_and_clears_empty_wallets() {
+        let client = reqwest::Client::new();
+        let sender = TonAddress::new(0, [0x22_u8; 32]).to_non_bounceable_uq();
+
+        // 1. Missing `is_scam` and missing `jetton_wallets` (e.g. HTTP 200 soft error) -> degraded!
+        let pools = spawn_ton_mock(
+            json!({ "error": "rate_limited" }),
+            json!({ "error": "busy" }),
+        )
+        .await;
+        let res = screen_sender_onchain(&client, &pools, Chain::Ton, Asset::Ton, &sender).await;
+        assert!(res.required_checks_degraded);
+        assert!(res.all_critical_checks_failed());
+        assert_eq!(res.checked_sources, Vec::<String>::new());
+
+        // 2. Non-bool `is_scam` and wallet entry missing `address` -> degraded!
+        let pools = spawn_ton_mock(
+            json!({ "is_scam": "false" }),
+            json!({ "jetton_wallets": [{ "balance": "100" }] }),
+        )
+        .await;
+        let res = screen_sender_onchain(&client, &pools, Chain::Ton, Asset::Ton, &sender).await;
+        assert!(res.required_checks_degraded);
+        assert_eq!(res.checked_sources, Vec::<String>::new());
+
+        // 3. Valid `is_scam: false`, non-array `jetton_wallets: null` -> still degraded!
+        let pools = spawn_ton_mock(
+            json!({ "is_scam": false }),
+            json!({ "jetton_wallets": null }),
+        )
+        .await;
+        let res = screen_sender_onchain(&client, &pools, Chain::Ton, Asset::Ton, &sender).await;
+        assert!(res.required_checks_degraded);
+        assert!(res.all_critical_checks_failed());
+        assert_eq!(res.checked_sources, vec!["tonapi_account_reputation"]);
+
+        // 4. Valid `is_scam: false` and explicit empty `jetton_wallets: []` -> clean, not degraded!
+        let pools =
+            spawn_ton_mock(json!({ "is_scam": false }), json!({ "jetton_wallets": [] })).await;
+        let res = screen_sender_onchain(&client, &pools, Chain::Ton, Asset::Ton, &sender).await;
+        assert!(!res.required_checks_degraded);
+        assert!(!res.all_critical_checks_failed());
+        assert!(!res.is_ton_scam);
+        assert!(!res.is_token_frozen);
+        assert_eq!(res.checked_sources.len(), 2);
     }
 }
