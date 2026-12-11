@@ -303,6 +303,9 @@ pub async fn enqueue_clean_sweep_job(
     }
 
     let mut tx = pool.begin().await?;
+    // Lock target invoice + family + shared canonical (chain, deposit_address) peers in
+    // deterministic ascending `id` order BEFORE touching `sweep_jobs`.
+    lock_invoice_family_and_shared_addr_share_tx(&mut tx, invoice_id, false).await?;
     let inv_row = sqlx::query(
         "SELECT chain, asset, deposit_address, hd_derivation_index, \
                 received_atomic::text AS recv, expected_atomic::text AS exp, quoted_usd_cents \
@@ -354,7 +357,7 @@ pub async fn enqueue_clean_sweep_job(
             (invoice_id, chain, asset, source_address, destination_address, derivation_index, \
              amount_atomic, estimated_gas_atomic, gas_bps, status, soak_until, reserved_at) \
          VALUES ($1, $2, $3, $4, $5, $6, $7::numeric, $8::numeric, $9, 'queued', \
-                 NOW() + ($10::bigint * INTERVAL '1 second'), NOW()) \
+                 NOW() + ($10::bigint * INTERVAL '1 second'), clock_timestamp()) \
          ON CONFLICT (invoice_id) DO NOTHING \
          RETURNING id",
     )
@@ -424,12 +427,14 @@ pub async fn claim_next_runnable_sweep_job(
 
         for (cand_job_id, cand_invoice_id) in candidates {
             let mut tx = pool.begin().await?;
-            // 1. Lock invoice FIRST (`FOR SHARE SKIP LOCKED`) to match `forbid_quarantined_sweep_job`,
-            //    `mark_invoice_reorged_tx`, and presweep gate without lock-order inversion.
+            // 1. Lock invoice + family + shared canonical (chain, deposit_address) peers FIRST
+            //    in deterministic ascending `id` order (`FOR SHARE`) BEFORE locking `sweep_jobs`,
+            //    matching `forbid_quarantined_sweep_job`, `mark_invoice_reorged_tx`, and presweep gate.
+            lock_invoice_family_and_shared_addr_share_tx(&mut tx, &cand_invoice_id, false).await?;
             let locked_inv = sqlx::query(
                 "SELECT status, airlock_mode, airlock_status, risk_score, \
                         parent_invoice_id, chain, deposit_address \
-                 FROM invoices WHERE id = $1 FOR SHARE SKIP LOCKED",
+                 FROM invoices WHERE id = $1 FOR SHARE",
             )
             .bind(&cand_invoice_id)
             .fetch_optional(&mut *tx)
@@ -756,6 +761,8 @@ pub async fn run_secondary_kyt_presweep_gate(
     run_secondary_kyt_presweep_gate_with_config(state, job, &cfg).await
 }
 
+type PresweepTransferRow = (i64, String, Option<String>, String, String, i64, String);
+
 /// Runs the mandatory **Secondary KYT/OFAC Pre-Sweep Re-Screen** right before signing with an
 /// explicit [`AutoSweepConfig`].
 ///
@@ -784,8 +791,8 @@ pub async fn run_secondary_kyt_presweep_gate_with_config(
 
     // Fetch ALL non-reorged incoming transfers on this parent invoice AND any Delta Top-Up children
     // contributing to its sweep balance, so a tainted top-up sender can NEVER slip through!
-    let senders: Vec<(i64, Option<String>, String, String, i64, String)> = sqlx::query_as(
-        "SELECT ct.id, ct.from_address, ct.tx_hash, ct.amount_atomic::text, ct.block_number, ct.block_hash \
+    let senders: Vec<PresweepTransferRow> = sqlx::query_as(
+        "SELECT ct.id, ct.invoice_id, ct.from_address, ct.tx_hash, ct.amount_atomic::text, ct.block_number, ct.block_hash \
          FROM chain_txs ct \
          JOIN invoices ci ON ci.id = ct.invoice_id \
          WHERE (ci.id = $1 OR ci.parent_invoice_id = $1) \
@@ -796,12 +803,12 @@ pub async fn run_secondary_kyt_presweep_gate_with_config(
     .fetch_all(&state.pool)
     .await?;
 
-    let screened_tx_ids: Vec<i64> = senders.iter().map(|(id, _, _, _, _, _)| *id).collect();
+    let screened_tx_ids: Vec<i64> = senders.iter().map(|(id, _, _, _, _, _, _)| *id).collect();
     let mut worst_quarantine: Option<(cryptopay_risk::RiskVerdict, Vec<String>, Option<String>)> =
         None;
     let mut worst_review: Option<(cryptopay_risk::RiskVerdict, Vec<String>, Option<String>)> = None;
 
-    for (_tx_id, from_opt, tx_hash, amt_s, _blk_num, _blk_hash) in &senders {
+    for (_tx_id, _transfer_inv_id, from_opt, tx_hash, amt_s, _blk_num, _blk_hash) in &senders {
         let amt_u128 = amt_s.parse::<u128>().ok();
         let (verdict, sources) = evaluate_deposit_risk(
             state,
@@ -844,7 +851,8 @@ pub async fn run_secondary_kyt_presweep_gate_with_config(
         && let Some(rpc_pool) = state.rpc_pools.get(&chain)
         && !rpc_pool.providers.is_empty()
     {
-        for (tx_id, _from_opt, _tx_hash, amt_s, blk_num, blk_hash) in &senders {
+        for (tx_id, transfer_invoice_id, _from_opt, _tx_hash, amt_s, blk_num, blk_hash) in &senders
+        {
             if *blk_num <= 0 || blk_hash.trim().is_empty() {
                 continue;
             }
@@ -863,7 +871,7 @@ pub async fn run_secondary_kyt_presweep_gate_with_config(
                 Ok(true) => {}
                 Ok(false) => {
                     let target = repo::ReorgWatchTarget {
-                        invoice_id: job.invoice_id.clone(),
+                        invoice_id: transfer_invoice_id.clone(),
                         chain_tx_id: *tx_id,
                         chain: job.chain.clone(),
                         asset: job.asset.clone(),
@@ -889,9 +897,13 @@ pub async fn run_secondary_kyt_presweep_gate_with_config(
 
     let mut tx = state.pool.begin().await?;
 
-    // 1. Lock `invoices` FIRST (matching `mark_invoice_reorged_tx` -> trigger lock order to prevent deadlocks!).
+    // 1. Lock `invoices` (target + family + shared canonical deposit_address peers) FIRST in
+    //    deterministic ascending `id` order BEFORE locking `sweep_jobs`, preventing deadlocks
+    //    and shared-address quarantine races!
+    lock_invoice_family_and_shared_addr_share_tx(&mut tx, &job.invoice_id, true).await?;
     let inv_lock = sqlx::query(
         "SELECT status, airlock_status, risk_score, \
+                parent_invoice_id, chain, deposit_address, \
                 received_atomic::text AS received_atomic, \
                 expected_atomic::text AS expected_atomic, \
                 quoted_usd_cents \
@@ -904,6 +916,9 @@ pub async fn run_secondary_kyt_presweep_gate_with_config(
     let inv_status: String = inv_lock.get("status");
     let inv_airlock: String = inv_lock.get("airlock_status");
     let inv_risk_score: Option<i16> = inv_lock.get("risk_score");
+    let inv_parent_id: Option<String> = inv_lock.get("parent_invoice_id");
+    let inv_chain: Option<String> = inv_lock.get("chain");
+    let inv_deposit_address: Option<String> = inv_lock.get("deposit_address");
     let inv_received_atomic: String = inv_lock.get("received_atomic");
     let inv_expected_atomic: Option<String> = inv_lock.get("expected_atomic");
     let inv_quoted_usd_cents: i64 = inv_lock.get("quoted_usd_cents");
@@ -919,7 +934,7 @@ pub async fn run_secondary_kyt_presweep_gate_with_config(
              WHERE id = $1 \
                AND status = 'prescreening' \
                AND next_retry_at::text = $2 \
-               AND next_retry_at > NOW()",
+               AND next_retry_at > clock_timestamp()",
         )
         .bind(job.id)
         .bind(&job.claim_lease_token)
@@ -948,7 +963,7 @@ pub async fn run_secondary_kyt_presweep_gate_with_config(
 
     // 2. Lock `sweep_jobs` SECOND and verify BOTH fencing token equality AND active non-expired lease!
     let job_lock = sqlx::query(
-        "SELECT status, next_retry_at::text AS lease, (next_retry_at > NOW()) AS lease_active, \
+        "SELECT status, next_retry_at::text AS lease, (next_retry_at > clock_timestamp()) AS lease_active, \
                 amount_atomic::text AS amount_atomic, \
                 manual_override_approved, manual_override_by, manual_override_note \
          FROM sweep_jobs WHERE id = $1 FOR UPDATE",
@@ -1217,7 +1232,7 @@ pub async fn run_secondary_kyt_presweep_gate_with_config(
                  SET status = 'failed', \
                      last_error = $2, \
                      updated_at = NOW() \
-                 WHERE id = $1 AND status = 'prescreening' AND next_retry_at::text = $3 AND next_retry_at > NOW()",
+                 WHERE id = $1 AND status = 'prescreening' AND next_retry_at::text = $3 AND next_retry_at > clock_timestamp()",
             )
             .bind(job.id)
             .bind(format!("yellow_manual_review_hold:score={}", verdict.score))
@@ -1258,7 +1273,7 @@ pub async fn run_secondary_kyt_presweep_gate_with_config(
              SET status = 'failed', \
                  last_error = $2, \
                  updated_at = NOW() \
-             WHERE id = $1 AND status = 'prescreening' AND next_retry_at::text = $3 AND next_retry_at > NOW()",
+             WHERE id = $1 AND status = 'prescreening' AND next_retry_at::text = $3 AND next_retry_at > clock_timestamp()",
         )
         .bind(job.id)
         .bind(format!("yellow_manual_review_hold:score={score_u8}"))
@@ -1271,6 +1286,63 @@ pub async fn run_secondary_kyt_presweep_gate_with_config(
             job_id: job.id,
             score: score_u8,
             reasons,
+        });
+    }
+
+    // 5c. Shared-address / parent-child taint check under held ordered invoice locks so any peer
+    //     quarantine or reorg cleanly retires this job instead of failing inside step 6.
+    let (has_tainted_quarantine, has_tainted_reorg) = invoice_tainted_family_or_shared_addr_tx(
+        &mut tx,
+        &job.invoice_id,
+        inv_parent_id.as_deref(),
+        inv_chain.as_deref(),
+        inv_deposit_address.as_deref(),
+    )
+    .await?;
+    if has_tainted_quarantine || has_tainted_reorg {
+        let (next_status, reason_str) = if has_tainted_quarantine {
+            (
+                "aborted_quarantine",
+                "tainted_family_or_address_before_sign",
+            )
+        } else {
+            ("cancelled_reorg", "reorged_family_or_address_before_sign")
+        };
+        let retire_res = sqlx::query(
+            "UPDATE sweep_jobs \
+             SET status = $2, \
+                 last_error = $3, \
+                 updated_at = NOW() \
+             WHERE id = $1 \
+               AND status = 'prescreening' \
+               AND next_retry_at::text = $4 \
+               AND next_retry_at > clock_timestamp()",
+        )
+        .bind(job.id)
+        .bind(next_status)
+        .bind(reason_str)
+        .bind(&job.claim_lease_token)
+        .execute(&mut *tx)
+        .await?;
+        if retire_res.rows_affected() != 1 {
+            tx.rollback().await?;
+            return Ok(PreSweepGateDecision::StaleOrCancelled {
+                job_id: job.id,
+                current_status: "fenced_update_missed".to_owned(),
+            });
+        }
+        tx.commit().await?;
+        return Ok(if has_tainted_quarantine {
+            PreSweepGateDecision::AbortedQuarantine {
+                job_id: job.id,
+                score: u8::try_from(inv_risk_score.unwrap_or(100).clamp(0, 100)).unwrap_or(100),
+                reasons: vec![reason_str.to_owned()],
+            }
+        } else {
+            PreSweepGateDecision::StaleOrCancelled {
+                job_id: job.id,
+                current_status: "cancelled_reorg".to_owned(),
+            }
         });
     }
 
@@ -1301,13 +1373,13 @@ pub async fn run_secondary_kyt_presweep_gate_with_config(
             let defer_res = sqlx::query(
                 "UPDATE sweep_jobs \
                  SET status = 'queued', \
-                     next_retry_at = NOW() + INTERVAL '5 minutes', \
+                     next_retry_at = clock_timestamp() + INTERVAL '5 minutes', \
                      last_error = 'deferred_velocity_cap_late_green', \
                      updated_at = NOW() \
                  WHERE id = $1 \
                    AND status = 'prescreening' \
                    AND next_retry_at::text = $2 \
-                   AND next_retry_at > NOW()",
+                   AND next_retry_at > clock_timestamp()",
             )
             .bind(job.id)
             .bind(&job.claim_lease_token)
@@ -1329,21 +1401,92 @@ pub async fn run_secondary_kyt_presweep_gate_with_config(
         }
     }
 
-    let res = sqlx::query(
+    sqlx::query("SAVEPOINT pre_sign").execute(&mut *tx).await?;
+    let sign_res = sqlx::query(
         "UPDATE sweep_jobs \
          SET status = 'signing', \
              amount_atomic = GREATEST(amount_atomic, $3::numeric), \
-             reserved_at = CASE WHEN $4 THEN NOW() ELSE reserved_at END, \
+             reserved_at = CASE WHEN $4 THEN clock_timestamp() ELSE reserved_at END, \
              last_error = NULL, \
              updated_at = NOW() \
-         WHERE id = $1 AND status = 'prescreening' AND next_retry_at::text = $2 AND next_retry_at > NOW()",
+         WHERE id = $1 \
+           AND status = 'prescreening' \
+           AND next_retry_at::text = $2 \
+           AND next_retry_at > clock_timestamp()",
     )
     .bind(job.id)
     .bind(&job.claim_lease_token)
     .bind(&inv_received_atomic)
     .bind(amount_increased)
     .execute(&mut *tx)
-    .await?;
+    .await;
+    let res = match sign_res {
+        Ok(r) => {
+            sqlx::query("RELEASE SAVEPOINT pre_sign")
+                .execute(&mut *tx)
+                .await?;
+            r
+        }
+        Err(sqlx::Error::Database(db_err))
+            if db_err.code().as_deref() == Some("P0001")
+                && (db_err.message().contains("sweep_jobs zero-taint violation")
+                    || db_err.message().contains("binding violation")) =>
+        {
+            let err_msg = format!("presign_trigger_rejected:{}", db_err.message());
+            let is_zero_taint = db_err.message().contains("zero-taint violation");
+            sqlx::query("ROLLBACK TO SAVEPOINT pre_sign")
+                .execute(&mut *tx)
+                .await?;
+            let (taint_q, taint_r) = if is_zero_taint {
+                invoice_tainted_family_or_shared_addr_tx(
+                    &mut tx,
+                    &job.invoice_id,
+                    inv_parent_id.as_deref(),
+                    inv_chain.as_deref(),
+                    inv_deposit_address.as_deref(),
+                )
+                .await?
+            } else {
+                (false, false)
+            };
+            let next_status = if !is_zero_taint {
+                "failed"
+            } else if !taint_q && taint_r {
+                "cancelled_reorg"
+            } else {
+                "aborted_quarantine"
+            };
+            sqlx::query(
+                "UPDATE sweep_jobs \
+                 SET status = $2, \
+                     last_error = $3, \
+                     updated_at = NOW() \
+                 WHERE id = $1 \
+                   AND status = 'prescreening' \
+                   AND next_retry_at::text = $4",
+            )
+            .bind(job.id)
+            .bind(next_status)
+            .bind(&err_msg)
+            .bind(&job.claim_lease_token)
+            .execute(&mut *tx)
+            .await?;
+            tx.commit().await?;
+            return Ok(if next_status == "aborted_quarantine" {
+                PreSweepGateDecision::AbortedQuarantine {
+                    job_id: job.id,
+                    score: u8::try_from(inv_risk_score.unwrap_or(100).clamp(0, 100)).unwrap_or(100),
+                    reasons: vec![err_msg],
+                }
+            } else {
+                PreSweepGateDecision::StaleOrCancelled {
+                    job_id: job.id,
+                    current_status: next_status.to_owned(),
+                }
+            });
+        }
+        Err(err) => return Err(err.into()),
+    };
     if res.rows_affected() != 1 {
         tx.rollback().await?;
         return Ok(PreSweepGateDecision::StaleOrCancelled {
@@ -1391,6 +1534,9 @@ pub async fn release_manual_review_sweep_job(
         ))?;
 
     let mut tx = pool.begin().await?;
+    // Lock target invoice + family + shared canonical deposit_address peers in deterministic
+    // ascending `id` order BEFORE locking `sweep_jobs` (preventing deadlocks and shared-address races).
+    lock_invoice_family_and_shared_addr_share_tx(&mut tx, &inv_id_hint, true).await?;
     let inv_info = sqlx::query(
         "SELECT status, airlock_mode, airlock_status, risk_score, \
                 expected_atomic::text AS exp, quoted_usd_cents \
@@ -1498,7 +1644,7 @@ pub async fn release_manual_review_sweep_job(
          SET status = 'queued', \
              last_error = NULL, \
              next_retry_at = NOW(), \
-             reserved_at = NOW(), \
+             reserved_at = clock_timestamp(), \
              manual_override_approved = TRUE, \
              manual_override_by = $2, \
              manual_override_note = $3, \
@@ -1528,6 +1674,64 @@ pub async fn release_manual_review_sweep_job(
     Ok(())
 }
 
+/// Locks `invoice_id` together with its parent, Delta Top-Up children, and any peer invoices
+/// sharing the same canonical `(chain, deposit_address)` in deterministic ascending `id` order
+/// BEFORE locking `sweep_jobs`, preventing shared-address quarantine races and lock-order cycles.
+async fn lock_invoice_family_and_shared_addr_share_tx(
+    tx: &mut Transaction<'_, Postgres>,
+    invoice_id: &str,
+    for_update: bool,
+) -> Result<(), ServerError> {
+    let sql = if for_update {
+        "WITH target AS ( \
+             SELECT id, parent_invoice_id, chain, deposit_address \
+             FROM invoices \
+             WHERE id = $1 \
+         ) \
+         SELECT i.id \
+         FROM invoices i, target t \
+         WHERE i.id = t.id \
+            OR (t.parent_invoice_id IS NOT NULL AND i.id = t.parent_invoice_id) \
+            OR i.parent_invoice_id = t.id \
+            OR ( \
+                t.chain IS NOT NULL \
+                AND t.deposit_address IS NOT NULL \
+                AND i.chain = t.chain \
+                AND i.deposit_address IS NOT NULL \
+                AND canonical_sweep_address(i.chain, i.deposit_address) \
+                    = canonical_sweep_address(t.chain, t.deposit_address) \
+            ) \
+         ORDER BY i.id ASC \
+         FOR UPDATE OF i"
+    } else {
+        "WITH target AS ( \
+             SELECT id, parent_invoice_id, chain, deposit_address \
+             FROM invoices \
+             WHERE id = $1 \
+         ) \
+         SELECT i.id \
+         FROM invoices i, target t \
+         WHERE i.id = t.id \
+            OR (t.parent_invoice_id IS NOT NULL AND i.id = t.parent_invoice_id) \
+            OR i.parent_invoice_id = t.id \
+            OR ( \
+                t.chain IS NOT NULL \
+                AND t.deposit_address IS NOT NULL \
+                AND i.chain = t.chain \
+                AND i.deposit_address IS NOT NULL \
+                AND canonical_sweep_address(i.chain, i.deposit_address) \
+                    = canonical_sweep_address(t.chain, t.deposit_address) \
+            ) \
+         ORDER BY i.id ASC \
+         FOR SHARE OF i"
+    };
+    let _ = sqlx::query(sql)
+        .bind(invoice_id)
+        .fetch_all(&mut **tx)
+        .await?;
+    Ok(())
+}
+
 async fn rolling_24h_velocity_usd_cents_tx(
     tx: &mut Transaction<'_, Postgres>,
     chain: &str,
@@ -1546,7 +1750,7 @@ async fn rolling_24h_velocity_usd_cents_tx(
          FROM sweep_jobs s \
          JOIN invoices i ON i.id = s.invoice_id \
          WHERE s.chain = $1 \
-           AND COALESCE(s.reserved_at, s.created_at) >= NOW() - INTERVAL '24 hours' \
+           AND COALESCE(s.reserved_at, s.created_at) >= clock_timestamp() - INTERVAL '24 hours' \
            AND s.status NOT IN ('cancelled_reorg', 'aborted_quarantine', 'failed') \
            AND ($2::bigint IS NULL OR s.id <> $2)",
     )
@@ -1993,7 +2197,7 @@ pub async fn enqueue_eligible_clean_invoices_once(
                      FROM invoices i \
                      WHERE i.status IN ('confirmed', 'overpaid') \
                        AND i.airlock_status = 'clean_ready_to_sweep' \
-                       AND i.airlock_mode = 'hd_per_invoice' \
+                       AND i.airlock_mode IN ('hd_per_invoice', 'airlock_pool') \
                        AND COALESCE(i.risk_score, 0) < 30 \
                        AND i.parent_invoice_id IS NULL \
                        AND i.chain IS NOT NULL \
@@ -2015,7 +2219,7 @@ pub async fn enqueue_eligible_clean_invoices_once(
                      FROM invoices i \
                      WHERE i.status IN ('confirmed', 'overpaid') \
                        AND i.airlock_status = 'clean_ready_to_sweep' \
-                       AND i.airlock_mode = 'hd_per_invoice' \
+                       AND i.airlock_mode IN ('hd_per_invoice', 'airlock_pool') \
                        AND COALESCE(i.risk_score, 0) < 30 \
                        AND i.parent_invoice_id IS NULL \
                        AND i.chain IS NOT NULL \
