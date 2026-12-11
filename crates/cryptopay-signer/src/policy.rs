@@ -67,6 +67,8 @@ struct RawWalletSet {
     tron_addresses: Vec<String>,
     #[serde(default)]
     ton_addresses: Vec<String>,
+    #[serde(default)]
+    ton_jetton_wallets: Vec<String>,
     evm_xpub: Option<String>,
     tron_xpub: Option<String>,
     ton_master_pubkey_hex: Option<String>,
@@ -87,6 +89,7 @@ pub struct VerifiedColdVaultPolicy {
     airlock_evm: Vec<EvmAddress>,
     airlock_tron: Vec<TronAddress>,
     airlock_ton: Vec<TonAddress>,
+    ton_jetton_wallets: Vec<TonAddress>,
     airlock_evm_xpub: Option<String>,
     airlock_tron_xpub: Option<String>,
     airlock_ton_pubkey: Option<[u8; 32]>,
@@ -112,6 +115,11 @@ impl VerifiedColdVaultPolicy {
     /// Read-only view of pinned `[active]` TON Cold Vault addresses.
     pub fn active_ton(&self) -> &[TonAddress] {
         &self.active_ton
+    }
+
+    /// Read-only view of explicitly pinned TON Jetton wallet addresses from signed `wallets.toml`.
+    pub fn ton_jetton_wallets(&self) -> &[TonAddress] {
+        &self.ton_jetton_wallets
     }
 
     /// Cryptographically verifies `wallets.toml` + `wallets.toml.sig` against `root_ed25519_pubkey`
@@ -149,6 +157,8 @@ impl VerifiedColdVaultPolicy {
         let air_evm = parse_evm_list(&raw.airlock.evm_addresses)?;
         let air_tron = parse_tron_list(&raw.airlock.tron_addresses)?;
         let air_ton_list = parse_ton_list(&raw.airlock.ton_addresses)?;
+        let mut ton_jetton_wallets = parse_ton_list(&raw.airlock.ton_jetton_wallets)?;
+        ton_jetton_wallets.extend(parse_ton_list(&raw.active.ton_jetton_wallets)?);
 
         let airlock_ton_pubkey = match raw.airlock.ton_master_pubkey_hex {
             Some(ref h) => {
@@ -174,6 +184,7 @@ impl VerifiedColdVaultPolicy {
             airlock_evm: air_evm,
             airlock_tron: air_tron,
             airlock_ton: air_ton_list,
+            ton_jetton_wallets,
             airlock_evm_xpub: raw.airlock.evm_xpub,
             airlock_tron_xpub: raw.airlock.tron_xpub,
             airlock_ton_pubkey,
@@ -197,6 +208,12 @@ impl VerifiedColdVaultPolicy {
     /// Checks whether `dest` is a pinned Cold Vault TON address in `[active]`.
     pub fn is_pinned_cold_ton(&self, dest: TonAddress) -> bool {
         !dest.is_zero() && self.active_ton.contains(&dest)
+    }
+
+    /// Checks whether `dest` is an explicitly pinned TON Jetton wallet in signed `wallets.toml`.
+    /// Fails closed (`false`) whenever `ton_jetton_wallets` is omitted or empty.
+    pub fn is_pinned_ton_jetton_wallet(&self, dest: TonAddress) -> bool {
+        !dest.is_zero() && self.ton_jetton_wallets.contains(&dest)
     }
 
     /// Checks whether `dest` is a verified EVM Airlock address (static pool OR derived from `airlock.evm_xpub`).

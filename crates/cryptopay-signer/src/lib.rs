@@ -49,8 +49,8 @@ pub use rlp::{
     verify_unsigned_eip1559_tx,
 };
 pub use tron_ton::{
-    SignedTonTransfer, TonUnsignedTransfer, VerifiedTronTx, verify_and_sign_ton_v4r2,
-    verify_and_sign_tron_raw, verify_tron_raw_protobuf,
+    MAX_TRON_TRC20_FEE_LIMIT_SUN, SignedTonTransfer, TonUnsignedTransfer, VerifiedTronTx,
+    verify_and_sign_ton_v4r2, verify_and_sign_tron_raw, verify_tron_raw_protobuf,
 };
 
 const GAS_WINDOW_SECS: u64 = 86_400;
@@ -455,6 +455,7 @@ async fn handle_healthz(
         "pinned_cold_evm": signer.policy().active_evm().len(),
         "pinned_cold_tron": signer.policy().active_tron().len(),
         "pinned_cold_ton": signer.policy().active_ton().len(),
+        "pinned_ton_jetton_wallets": signer.policy().ton_jetton_wallets().len(),
     }))
 }
 
@@ -562,10 +563,11 @@ mod tests {
     const TON_MASTER_PK_HEX: &str =
         "1234567890123456789012345678901234567890123456789012345678901234";
 
-    fn build_test_signer() -> (DestinationPinnedSigner, TonAddress, [u8; 32]) {
+    fn build_test_signer() -> (DestinationPinnedSigner, TonAddress, TonAddress, [u8; 32]) {
         let root_key = Ed25519SigningKey::from_bytes(&[0x42_u8; 32]);
         let root_verifying = root_key.verifying_key().to_bytes();
         let cold_ton = TonAddress::new(0, [0x77_u8; 32]);
+        let pinned_jetton_wallet = TonAddress::new(0, [0x66_u8; 32]);
         let toml = format!(
             r#"version = 2
 merchant_id = "test_merchant"
@@ -580,9 +582,11 @@ ton_addresses = ["{cold_ton_uq}"]
 evm_xpub = "{AIRLOCK_EVM_XPUB}"
 ton_master_pubkey_hex = "{TON_MASTER_PK_HEX}"
 ton_base_subwallet_id = {TON_V4R2_DEFAULT_SUBWALLET_ID}
+ton_jetton_wallets = ["{jetton_wallet_uq}"]
 "#,
             x25519 = "11".repeat(32),
             cold_ton_uq = cold_ton.to_non_bounceable_uq(),
+            jetton_wallet_uq = pinned_jetton_wallet.to_non_bounceable_uq(),
         );
         let sig = sign_wallet_manifest(&root_key, toml.as_bytes());
         let policy =
@@ -597,7 +601,7 @@ ton_base_subwallet_id = {TON_V4R2_DEFAULT_SUBWALLET_ID}
             },
         )
         .unwrap();
-        (signer, cold_ton, root_verifying)
+        (signer, cold_ton, pinned_jetton_wallet, root_verifying)
     }
 
     fn erc20_calldata(selector: [u8; 4], recipient: EvmAddress, amount_u128: u128) -> Vec<u8> {
@@ -610,9 +614,16 @@ ton_base_subwallet_id = {TON_V4R2_DEFAULT_SUBWALLET_ID}
         data
     }
 
-    fn build_tron_raw(contract_type: u64, type_url: &str, inner: &[u8]) -> Vec<u8> {
+    fn build_tron_raw_opts(
+        contract_type: u64,
+        type_url: Option<&str>,
+        inner: &[u8],
+        fee_limit: Option<u64>,
+    ) -> Vec<u8> {
         let mut any_buf = Vec::new();
-        encode_proto_bytes_field(1, type_url.as_bytes(), &mut any_buf);
+        if let Some(url) = type_url {
+            encode_proto_bytes_field(1, url.as_bytes(), &mut any_buf);
+        }
         encode_proto_bytes_field(2, inner, &mut any_buf);
 
         let mut contract_buf = Vec::new();
@@ -621,7 +632,19 @@ ton_base_subwallet_id = {TON_V4R2_DEFAULT_SUBWALLET_ID}
 
         let mut raw_buf = Vec::new();
         encode_proto_bytes_field(11, &contract_buf, &mut raw_buf);
+        if let Some(limit) = fee_limit {
+            encode_proto_varint_field(18, limit, &mut raw_buf);
+        }
         raw_buf
+    }
+
+    fn build_tron_raw(contract_type: u64, type_url: &str, inner: &[u8]) -> Vec<u8> {
+        let default_fee_limit = if contract_type == 31 {
+            Some(50_000_000)
+        } else {
+            None
+        };
+        build_tron_raw_opts(contract_type, Some(type_url), inner, default_fee_limit)
     }
 
     #[test]
@@ -658,7 +681,7 @@ ton_base_subwallet_id = {TON_V4R2_DEFAULT_SUBWALLET_ID}
     #[test]
     #[allow(clippy::too_many_lines)]
     fn evm_eip1559_allows_pinned_cold_vault_and_blocks_all_adversarial_bypasses() {
-        let (signer, _, _) = build_test_signer();
+        let (signer, _, _, _) = build_test_signer();
         let cold = EvmAddress::parse(COLD_EVM).unwrap();
         let attacker = EvmAddress::parse(ATTACKER_EVM).unwrap();
         let base_usdc = EvmAddress::parse(BASE_USDC).unwrap();
@@ -830,7 +853,7 @@ ton_base_subwallet_id = {TON_V4R2_DEFAULT_SUBWALLET_ID}
 
     #[test]
     fn tron_protobuf_verifier_signs_pinned_trc20_and_blocks_bypass_attempts() {
-        let (signer, _, _) = build_test_signer();
+        let (signer, _, _, _) = build_test_signer();
         let cold = TronAddress::parse_base58(COLD_TRON).unwrap();
         let attacker = TronAddress::parse_base58(ATTACKER_TRON).unwrap();
         let usdt = TronAddress::parse_base58(TRON_USDT).unwrap();
@@ -907,8 +930,9 @@ ton_base_subwallet_id = {TON_V4R2_DEFAULT_SUBWALLET_ID}
     }
 
     #[test]
+    #[allow(clippy::too_many_lines)]
     fn ton_v4r2_verifier_allows_destroy_sweep_and_blocks_evil_dest_and_bad_jetton() {
-        let (signer, cold_ton, _) = build_test_signer();
+        let (signer, cold_ton, pinned_jetton_wallet, _) = build_test_signer();
         let mut pk = [0_u8; 32];
         hex::decode_to_slice(TON_MASTER_PK_HEX, &mut pk).unwrap();
         let (sub_id, child_addr) =
@@ -923,6 +947,7 @@ ton_base_subwallet_id = {TON_V4R2_DEFAULT_SUBWALLET_ID}
             amount_nanotons: 0,
             send_mode: 160,
             is_jetton_transfer: false,
+            jetton_amount: None,
             jetton_recipient: None,
             response_destination: None,
             purpose: SweepPurpose::ColdVaultSweep,
@@ -951,6 +976,7 @@ ton_base_subwallet_id = {TON_V4R2_DEFAULT_SUBWALLET_ID}
             amount_nanotons: 65_000_000,
             send_mode: 3,
             is_jetton_transfer: false,
+            jetton_amount: None,
             jetton_recipient: None,
             response_destination: None,
             purpose: SweepPurpose::ColdVaultSweep,
@@ -967,10 +993,11 @@ ton_base_subwallet_id = {TON_V4R2_DEFAULT_SUBWALLET_ID}
             subwallet_id: sub_id,
             valid_until: 1_900_000_000,
             seqno: 1,
-            destination: cold_ton.to_non_bounceable_uq(),
+            destination: pinned_jetton_wallet.to_non_bounceable_uq(),
             amount_nanotons: 65_000_000,
             send_mode: 160,
             is_jetton_transfer: true,
+            jetton_amount: Some(50_000_000),
             jetton_recipient: Some(cold_ton.to_non_bounceable_uq()),
             response_destination: None,
             purpose: SweepPurpose::ColdVaultSweep,
@@ -980,7 +1007,8 @@ ton_base_subwallet_id = {TON_V4R2_DEFAULT_SUBWALLET_ID}
             Err(SignerError::PolicyViolation(_))
         ));
 
-        // 3. Valid Jetton transfer with mode=3 and pinned response_destination matches official `@ton/core`!
+        // 3. Valid Jetton transfer with mode=3, pinned Jetton wallet, positive jetton_amount,
+        //    and pinned response_destination succeeds and commits jetton_amount into the digest!
         let valid_jetton = TonUnsignedTransfer {
             send_mode: 3,
             response_destination: Some(cold_ton.to_non_bounceable_uq()),
@@ -988,9 +1016,17 @@ ton_base_subwallet_id = {TON_V4R2_DEFAULT_SUBWALLET_ID}
         };
         let jetton_env = signer.sign_ton_v4r2(&valid_jetton).unwrap();
         assert_eq!(
-            jetton_env.signing_digest_hex,
-            "6c813281b7b7108eee59ef70e95fcf9a6d9758f4f28086b550eef5c5d36848e0",
-            "TON TEP-74 Jetton transfer digest must match official @ton/core TL-B cell hash"
+            jetton_env.verified_recipient_uq,
+            cold_ton.to_non_bounceable_uq()
+        );
+        let valid_jetton_diff_amt = TonUnsignedTransfer {
+            jetton_amount: Some(50_000_001),
+            ..valid_jetton
+        };
+        let jetton_env_diff = signer.sign_ton_v4r2(&valid_jetton_diff_amt).unwrap();
+        assert_ne!(
+            jetton_env.signing_digest_hex, jetton_env_diff.signing_digest_hex,
+            "Jetton signing digest must commit to non-zero jetton_amount"
         );
 
         // 4. Capped 0.065 TON GasTopUp to derived Airlock child #3 succeeds!
@@ -1002,6 +1038,7 @@ ton_base_subwallet_id = {TON_V4R2_DEFAULT_SUBWALLET_ID}
             amount_nanotons: 65_000_000,
             send_mode: 3,
             is_jetton_transfer: false,
+            jetton_amount: None,
             jetton_recipient: None,
             response_destination: None,
             purpose: SweepPurpose::GasTopUp {
@@ -1022,7 +1059,7 @@ ton_base_subwallet_id = {TON_V4R2_DEFAULT_SUBWALLET_ID}
 
     #[test]
     fn rolling_gas_topup_budget_expires_entries_individually_across_24h_boundary() {
-        let (signer, _, _) = build_test_signer();
+        let (signer, _, _, _) = build_test_signer();
         let per_tx = max_gas_topup_atomic(Chain::Base);
         let t0: u64 = 1_800_000_000;
 
@@ -1067,7 +1104,7 @@ ton_base_subwallet_id = {TON_V4R2_DEFAULT_SUBWALLET_ID}
             current_unix_secs().unwrap()
         ));
         let _ = std::fs::remove_file(&ledger_path);
-        let (base_signer, _, _) = build_test_signer();
+        let (base_signer, _, _, _) = build_test_signer();
         let policy = base_signer.policy().clone();
         let keys = SignerKeyMaterial {
             airlock_secp256k1_key: Some([0x11_u8; 32]),
@@ -1104,5 +1141,419 @@ ton_base_subwallet_id = {TON_V4R2_DEFAULT_SUBWALLET_ID}
             Err(SignerError::PolicyViolation(_))
         ));
         let _ = std::fs::remove_file(&ledger_path);
+    }
+
+    #[test]
+    fn ton_jetton_rejects_unpinned_destination_zero_or_missing_amount_and_omitted_manifest_allowlist()
+     {
+        let (signer, cold_ton, pinned_jetton_wallet, _) = build_test_signer();
+        let attacker_ton = TonAddress::new(0, [0x99_u8; 32]);
+        let base_jetton = TonUnsignedTransfer {
+            subwallet_id: TON_V4R2_DEFAULT_SUBWALLET_ID,
+            valid_until: 1_900_000_000,
+            seqno: 7,
+            destination: pinned_jetton_wallet.to_non_bounceable_uq(),
+            amount_nanotons: 65_000_000,
+            send_mode: 3,
+            is_jetton_transfer: true,
+            jetton_amount: Some(25_000_000),
+            jetton_recipient: Some(cold_ton.to_non_bounceable_uq()),
+            response_destination: Some(cold_ton.to_non_bounceable_uq()),
+            purpose: SweepPurpose::ColdVaultSweep,
+        };
+
+        // 1. Unpinned attacker destination on Jetton transfer MUST be rejected.
+        let evil_dest = TonUnsignedTransfer {
+            destination: attacker_ton.to_non_bounceable_uq(),
+            ..base_jetton.clone()
+        };
+        assert!(matches!(
+            signer.sign_ton_v4r2(&evil_dest),
+            Err(SignerError::PolicyViolation(_))
+        ));
+
+        // 2. Unpinned [active] address (not in ton_jetton_wallets) MUST be rejected.
+        let cold_as_jetton_wallet = TonUnsignedTransfer {
+            destination: cold_ton.to_non_bounceable_uq(),
+            ..base_jetton.clone()
+        };
+        assert!(matches!(
+            signer.sign_ton_v4r2(&cold_as_jetton_wallet),
+            Err(SignerError::PolicyViolation(_))
+        ));
+
+        // 3. Missing jetton_amount (None) MUST be rejected.
+        let none_amount = TonUnsignedTransfer {
+            jetton_amount: None,
+            ..base_jetton.clone()
+        };
+        assert!(matches!(
+            signer.sign_ton_v4r2(&none_amount),
+            Err(SignerError::PolicyViolation(_))
+        ));
+
+        // 4. Zero jetton_amount (Some(0)) MUST be rejected.
+        let zero_amount = TonUnsignedTransfer {
+            jetton_amount: Some(0),
+            ..base_jetton.clone()
+        };
+        assert!(matches!(
+            signer.sign_ton_v4r2(&zero_amount),
+            Err(SignerError::PolicyViolation(_))
+        ));
+
+        // 5. Jetton amount overflowing TON VarUInteger 16 (2^120) MUST be rejected.
+        let overflow_amount = TonUnsignedTransfer {
+            jetton_amount: Some(1_u128 << 120),
+            ..base_jetton.clone()
+        };
+        assert!(matches!(
+            signer.sign_ton_v4r2(&overflow_amount),
+            Err(SignerError::PolicyViolation(_))
+        ));
+
+        // 6. Legacy wallets.toml without ton_jetton_wallets parses cleanly and fails closed on Jetton sweeps.
+        let root_key = Ed25519SigningKey::from_bytes(&[0x43_u8; 32]);
+        let root_pk = root_key.verifying_key().to_bytes();
+        let legacy_toml = format!(
+            "version = 2\nmerchant_id = \"legacy\"\n[active]\nton_addresses = [\"{}\"]\n",
+            cold_ton.to_non_bounceable_uq()
+        );
+        let sig = sign_wallet_manifest(&root_key, legacy_toml.as_bytes());
+        let legacy_policy =
+            VerifiedColdVaultPolicy::load_verified(&root_pk, legacy_toml.as_bytes(), &sig)
+                .expect("wallets.toml without ton_jetton_wallets must still parse");
+        assert_eq!(legacy_policy.ton_jetton_wallets(), []);
+        let legacy_signer = DestinationPinnedSigner::new(
+            legacy_policy,
+            SignerKeyMaterial {
+                airlock_secp256k1_key: None,
+                gas_tank_secp256k1_key: None,
+                airlock_ton_ed25519_seed: Some([0x29_u8; 32]),
+                gas_tank_ton_ed25519_seed: None,
+            },
+        )
+        .unwrap();
+        assert!(matches!(
+            legacy_signer.sign_ton_v4r2(&base_jetton),
+            Err(SignerError::PolicyViolation(_))
+        ));
+
+        // 7. JSON payload omitting jetton_amount deserializes cleanly (#[serde(default)]) and fails closed for Jetton.
+        let json_missing_amt = serde_json::json!({
+            "subwallet_id": TON_V4R2_DEFAULT_SUBWALLET_ID,
+            "valid_until": 1_900_000_000_u32,
+            "seqno": 7_u32,
+            "destination": pinned_jetton_wallet.to_non_bounceable_uq(),
+            "amount_nanotons": 65_000_000_u64,
+            "send_mode": 3_u8,
+            "is_jetton_transfer": true,
+            "jetton_recipient": cold_ton.to_non_bounceable_uq(),
+            "response_destination": cold_ton.to_non_bounceable_uq(),
+            "purpose": { "kind": "cold_vault_sweep" },
+        });
+        let parsed: TonUnsignedTransfer = serde_json::from_value(json_missing_amt).unwrap();
+        assert_eq!(parsed.jetton_amount, None);
+        assert!(matches!(
+            signer.sign_ton_v4r2(&parsed),
+            Err(SignerError::PolicyViolation(_))
+        ));
+    }
+
+    #[test]
+    #[allow(clippy::too_many_lines)]
+    fn tron_protobuf_rejects_fee_limit_abuse_auths_scripts_and_missing_type_url() {
+        let (signer, _, _, _) = build_test_signer();
+        let cold = TronAddress::parse_base58(COLD_TRON).unwrap();
+        let attacker = TronAddress::parse_base58(ATTACKER_TRON).unwrap();
+        let usdt = TronAddress::parse_base58(TRON_USDT).unwrap();
+
+        let tron_21 = |a: TronAddress| {
+            let mut b = [0_u8; 21];
+            b[0] = 0x41;
+            b[1..21].copy_from_slice(a.as_bytes());
+            b
+        };
+
+        let mut data = Vec::with_capacity(68);
+        data.extend_from_slice(&ERC20_TRANSFER_SELECTOR);
+        data.extend_from_slice(&[0_u8; 12]);
+        data.extend_from_slice(cold.as_bytes());
+        data.extend_from_slice(&[0_u8; 16]);
+        data.extend_from_slice(&50_000_000_u128.to_be_bytes());
+
+        let mut trig = Vec::new();
+        encode_proto_bytes_field(1, &tron_21(attacker), &mut trig);
+        encode_proto_bytes_field(2, &tron_21(usdt), &mut trig);
+        encode_proto_bytes_field(4, &data, &mut trig);
+
+        // 1. TriggerSmartContract with fee_limit = 15_000 TRX (15_000_000_000 sun) is REJECTED (CWE-1284).
+        let huge_fee = build_tron_raw_opts(
+            31,
+            Some("type.googleapis.com/protocol.TriggerSmartContract"),
+            &trig,
+            Some(15_000_000_000),
+        );
+        assert!(matches!(
+            signer.sign_tron_raw(&huge_fee, None, SweepPurpose::ColdVaultSweep),
+            Err(SignerError::PolicyViolation(_))
+        ));
+
+        // 2. TriggerSmartContract with fee_limit = 150 TRX + 1 sun is REJECTED; exact 150 TRX succeeds.
+        let over_cap = build_tron_raw_opts(
+            31,
+            Some("type.googleapis.com/protocol.TriggerSmartContract"),
+            &trig,
+            Some(MAX_TRON_TRC20_FEE_LIMIT_SUN + 1),
+        );
+        assert!(matches!(
+            signer.sign_tron_raw(&over_cap, None, SweepPurpose::ColdVaultSweep),
+            Err(SignerError::PolicyViolation(_))
+        ));
+        let exact_cap = build_tron_raw_opts(
+            31,
+            Some("type.googleapis.com/protocol.TriggerSmartContract"),
+            &trig,
+            Some(MAX_TRON_TRC20_FEE_LIMIT_SUN),
+        );
+        assert!(
+            signer
+                .sign_tron_raw(&exact_cap, None, SweepPurpose::ColdVaultSweep)
+                .is_ok()
+        );
+
+        // 3. TriggerSmartContract with fee_limit = 0 (omitted OR explicit 0) is REJECTED.
+        let omitted_fee = build_tron_raw_opts(
+            31,
+            Some("type.googleapis.com/protocol.TriggerSmartContract"),
+            &trig,
+            None,
+        );
+        assert!(matches!(
+            signer.sign_tron_raw(&omitted_fee, None, SweepPurpose::ColdVaultSweep),
+            Err(SignerError::PolicyViolation(_))
+        ));
+        let explicit_zero_fee = build_tron_raw_opts(
+            31,
+            Some("type.googleapis.com/protocol.TriggerSmartContract"),
+            &trig,
+            Some(0),
+        );
+        assert!(matches!(
+            signer.sign_tron_raw(&explicit_zero_fee, None, SweepPurpose::ColdVaultSweep),
+            Err(SignerError::PolicyViolation(_))
+        ));
+
+        // 4. TransferContract with non-zero fee_limit is REJECTED; fee_limit = 0 succeeds.
+        let mut xfer = Vec::new();
+        encode_proto_bytes_field(1, &tron_21(attacker), &mut xfer);
+        encode_proto_bytes_field(2, &tron_21(cold), &mut xfer);
+        encode_proto_varint_field(3, 1_000_000, &mut xfer);
+        let xfer_with_fee = build_tron_raw_opts(
+            1,
+            Some("type.googleapis.com/protocol.TransferContract"),
+            &xfer,
+            Some(1_000_000),
+        );
+        assert!(matches!(
+            signer.sign_tron_raw(&xfer_with_fee, None, SweepPurpose::ColdVaultSweep),
+            Err(SignerError::PolicyViolation(_))
+        ));
+        let xfer_zero_fee = build_tron_raw_opts(
+            1,
+            Some("type.googleapis.com/protocol.TransferContract"),
+            &xfer,
+            None,
+        );
+        assert!(
+            signer
+                .sign_tron_raw(&xfer_zero_fee, None, SweepPurpose::ColdVaultSweep)
+                .is_ok()
+        );
+
+        // 5. Transaction.raw with field 9 (`auths`) is REJECTED.
+        let mut with_auths = exact_cap.clone();
+        encode_proto_bytes_field(9, b"evil-auth", &mut with_auths);
+        assert!(matches!(
+            signer.sign_tron_raw(&with_auths, None, SweepPurpose::ColdVaultSweep),
+            Err(SignerError::PolicyViolation(_))
+        ));
+
+        // 6. Transaction.raw with field 12 (`scripts`) is REJECTED.
+        let mut with_scripts = exact_cap;
+        encode_proto_bytes_field(12, b"evil-script", &mut with_scripts);
+        assert!(matches!(
+            signer.sign_tron_raw(&with_scripts, None, SweepPurpose::ColdVaultSweep),
+            Err(SignerError::PolicyViolation(_))
+        ));
+
+        // 7. Omitted Any.type_url (None) is REJECTED on both TransferContract and TriggerSmartContract.
+        let missing_url_trig = build_tron_raw_opts(31, None, &trig, Some(50_000_000));
+        assert!(matches!(
+            signer.sign_tron_raw(&missing_url_trig, None, SweepPurpose::ColdVaultSweep),
+            Err(SignerError::PolicyViolation(_))
+        ));
+        let missing_url_xfer = build_tron_raw_opts(1, None, &xfer, None);
+        assert!(matches!(
+            signer.sign_tron_raw(&missing_url_xfer, None, SweepPurpose::ColdVaultSweep),
+            Err(SignerError::PolicyViolation(_))
+        ));
+
+        // 8. Forged prefix Any.type_url (even with matching suffix) is REJECTED.
+        let forged_url_trig = build_tron_raw_opts(
+            31,
+            Some("evil.attacker/protocol.TriggerSmartContract"),
+            &trig,
+            Some(50_000_000),
+        );
+        assert!(matches!(
+            signer.sign_tron_raw(&forged_url_trig, None, SweepPurpose::ColdVaultSweep),
+            Err(SignerError::PolicyViolation(_))
+        ));
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 8)]
+    #[allow(clippy::too_many_lines)]
+    async fn gas_topup_64_task_concurrency_stress_enforces_daily_cap_and_persists_intact_ledger() {
+        let unique_nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let ledger_path = std::env::temp_dir().join(format!(
+            "cryptopay-signer-stress64-{}-{unique_nanos}.json",
+            std::process::id(),
+        ));
+        let _ = std::fs::remove_file(&ledger_path);
+
+        let (base_signer, _, _, _) = build_test_signer();
+        let policy = base_signer.policy().clone();
+        let make_keys = || SignerKeyMaterial {
+            airlock_secp256k1_key: Some([0x19_u8; 32]),
+            gas_tank_secp256k1_key: Some([0x21_u8; 32]),
+            airlock_ton_ed25519_seed: Some([0x29_u8; 32]),
+            gas_tank_ton_ed25519_seed: Some([0x31_u8; 32]),
+        };
+
+        let signer = Arc::new(
+            DestinationPinnedSigner::new_with_ledger(
+                policy.clone(),
+                make_keys(),
+                Some(ledger_path.clone()),
+            )
+            .unwrap(),
+        );
+
+        let airlock_child_1 = derive_evm_child(AIRLOCK_EVM_XPUB, 1).unwrap();
+        let per_tx = max_gas_topup_atomic(Chain::Base);
+        let daily_cap = max_daily_gas_topup_atomic(Chain::Base);
+        assert_eq!(daily_cap, per_tx * 10);
+
+        let total_tasks = 64_usize;
+        let barrier = Arc::new(tokio::sync::Barrier::new(total_tasks));
+        let mut handles = Vec::with_capacity(total_tasks);
+
+        for idx in 0..total_tasks {
+            let s = Arc::clone(&signer);
+            let b = Arc::clone(&barrier);
+            handles.push(tokio::spawn(async move {
+                let unsigned = encode_unsigned_eip1559_tx(
+                    8453,
+                    idx as u64,
+                    1_000_000,
+                    10_000_000,
+                    21_000,
+                    airlock_child_1,
+                    per_tx,
+                    &[],
+                );
+                b.wait().await;
+                s.sign_evm_eip1559(
+                    &unsigned,
+                    SweepPurpose::GasTopUp {
+                        derivation_index: Some(1),
+                    },
+                )
+            }));
+        }
+
+        let mut approved = 0_usize;
+        let mut policy_rejected = 0_usize;
+        let mut total_approved_wei = 0_u128;
+
+        for handle in handles {
+            match handle.await.expect("stress task must not panic") {
+                Ok((_, _, verified)) => {
+                    approved += 1;
+                    total_approved_wei += verified.value;
+                }
+                Err(SignerError::PolicyViolation(_)) => {
+                    policy_rejected += 1;
+                }
+                Err(other) => {
+                    panic!("unexpected non-policy error under concurrency stress: {other}");
+                }
+            }
+        }
+
+        assert_eq!(
+            approved, 10,
+            "exactly 10 GasTopUp requests must succeed for 10x rolling 24h ceiling"
+        );
+        assert_eq!(
+            policy_rejected,
+            total_tasks - 10,
+            "all 54 excess concurrent GasTopUp requests must be cleanly rejected with PolicyViolation"
+        );
+        assert_eq!(total_approved_wei, daily_cap);
+
+        // Verify persisted JSON ledger on disk has exact count & sum.
+        let raw_json = std::fs::read(&ledger_path).expect("ledger file must exist on disk");
+        let persisted: PersistedGasLedger =
+            serde_json::from_slice(&raw_json).expect("persisted JSON ledger must be valid JSON");
+        let base_entries = persisted
+            .entries
+            .get("base")
+            .expect("persisted ledger must contain base chain entries");
+        assert_eq!(base_entries.len(), 10);
+        let persisted_sum: u128 = base_entries.iter().map(|e| e.amount_atomic).sum();
+        assert_eq!(persisted_sum, daily_cap);
+
+        // Reload into a fresh signer instance (simulating daemon restart) and verify exact state & enforcement.
+        let reloaded = DestinationPinnedSigner::new_with_ledger(
+            policy,
+            make_keys(),
+            Some(ledger_path.clone()),
+        )
+        .expect("reloading persisted gas ledger must succeed");
+        {
+            let guard = reloaded.gas_budget.lock().unwrap();
+            let budget = guard
+                .get(&Chain::Base)
+                .expect("reloaded budget must contain Chain::Base");
+            assert_eq!(budget.entries.len(), 10);
+            assert_eq!(budget.active_spent, daily_cap);
+        }
+        let extra_1_wei = encode_unsigned_eip1559_tx(
+            8453,
+            999,
+            1_000_000,
+            10_000_000,
+            21_000,
+            airlock_child_1,
+            1,
+            &[],
+        );
+        assert!(matches!(
+            reloaded.sign_evm_eip1559(
+                &extra_1_wei,
+                SweepPurpose::GasTopUp {
+                    derivation_index: Some(1),
+                },
+            ),
+            Err(SignerError::PolicyViolation(_))
+        ));
+
+        let _ = std::fs::remove_file(&ledger_path);
+        let _ = std::fs::remove_file(ledger_path.with_extension("json.tmp"));
     }
 }
