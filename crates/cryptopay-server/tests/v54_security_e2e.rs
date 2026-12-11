@@ -1885,3 +1885,212 @@ tron_addresses = ["{COLD_VAULT_TRON}"]
         "approve_clean must clear exact net escrow to 0"
     );
 }
+
+#[tokio::test]
+#[ignore = "requires live PostgreSQL 16 DATABASE_URL"]
+async fn v54_e2e_05_auto_sweep_zero_taint_sql_trigger_and_idempotency() {
+    let pool = connect_and_reset_db().await;
+    // Idempotency check: re-running ensure_schema must be a no-op with 0006 recorded.
+    repo::ensure_schema(&pool).await.unwrap();
+    let has_0006: bool = sqlx::query_scalar(
+        "SELECT EXISTS (SELECT 1 FROM schema_migrations WHERE version = '0006_auto_sweep_and_gas_station')",
+    )
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    assert!(has_0006, "0006_auto_sweep_and_gas_station must be recorded");
+
+    let h = build_v54_harness(pool.clone(), vec![]).await;
+    let client = reqwest::Client::new();
+    let run_tag = hex::encode(&rand_32()[..6]);
+
+    let create_inv = |suffix: &'static str, cents: i64| {
+        let c = client.clone();
+        let hh = &h;
+        let ord = format!("sweep-{suffix}-{run_tag}");
+        async move {
+            let resp = bridge_post(
+                &c,
+                hh,
+                "/v1/invoices",
+                &json!({
+                    "external_order_id": ord,
+                    "usd_cents": cents,
+                    "chain": "base",
+                    "asset": "USDC"
+                }),
+            )
+            .await;
+            assert_eq!(resp.status(), reqwest::StatusCode::CREATED);
+            let created: Value = resp.json().await.unwrap();
+            let id = created["id"].as_str().unwrap().to_owned();
+            let snap: Value = c
+                .get(format!("{}/v1/checkout/{id}", hh.base_url))
+                .send()
+                .await
+                .unwrap()
+                .json()
+                .await
+                .unwrap();
+            let addr = snap["deposit_address"].as_str().unwrap().to_owned();
+            let exp: u128 = snap["expected_atomic"].as_str().unwrap().parse().unwrap();
+            (id, addr, exp)
+        }
+    };
+
+    // 1) Unsettled awaiting_payment invoice MUST be blocked by trg_forbid_quarantined_sweep_job.
+    let (unsettled_id, unsettled_addr, unsettled_exp) = create_inv("unsettled", 1_200).await;
+    let unsettled_err = sqlx::query(
+        "INSERT INTO sweep_jobs \
+            (invoice_id, chain, asset, source_address, destination_address, amount_atomic, gas_bps, status) \
+         VALUES ($1, 'base', 'USDC', $2, $3, $4::numeric, 100, 'queued')",
+    )
+    .bind(&unsettled_id)
+    .bind(&unsettled_addr)
+    .bind(COLD_VAULT_EVM)
+    .bind(unsettled_exp.to_string())
+    .execute(&pool)
+    .await
+    .expect_err("unsettled invoice must NEVER enter sweep_jobs");
+    assert!(
+        unsettled_err.to_string().contains("zero-taint violation"),
+        "expected trigger error, got: {unsettled_err}"
+    );
+
+    // 2) Quarantined/burned invoice MUST be blocked by trg_forbid_quarantined_sweep_job.
+    let (q_id, q_addr, q_exp) = create_inv("quarantined", 1_800).await;
+    let q_verdict = cryptopay_risk::RiskVerdict {
+        score: 100,
+        band: cryptopay_risk::RiskBand::Red,
+        hard_veto: true,
+        reasons: vec!["ofac_sanctioned_sender".to_owned()],
+    };
+    let q_transfer = repo::IncomingSettlement {
+        chain: Chain::Base,
+        asset: Asset::Usdc,
+        tx_hash: format!("0x{}", hex::encode(rand_32())),
+        log_index: 0,
+        block_number: 101,
+        block_hash: CANONICAL_BLOCK_HASH.to_owned(),
+        from_address: Some(SANCTIONED_SENDER.to_owned()),
+        to_address: q_addr.clone(),
+        amount_atomic: cryptopay_types::AtomicAmount(q_exp),
+        ton_lt: None,
+        ton_msg_hash: None,
+        block_timestamp: OffsetDateTime::now_utc(),
+        contract_address: Some(BASE_USDC_CONTRACT.to_owned()),
+        quorum_providers: vec!["mock1".to_owned(), "mock2".to_owned()],
+    };
+    let q_out = repo::settle_transfer_with_risk_tx(
+        &pool,
+        &h.state.keys,
+        &q_id,
+        &q_transfer,
+        &q_verdict,
+        &["ofac_list".to_owned()],
+        None,
+    )
+    .await
+    .unwrap();
+    assert!(!q_out.duplicate_tx_ignored);
+    assert_eq!(q_out.invoice.status, "quarantined_aml_hold");
+    let q_err = sqlx::query(
+        "INSERT INTO sweep_jobs \
+            (invoice_id, chain, asset, source_address, destination_address, amount_atomic, gas_bps, status) \
+         VALUES ($1, 'base', 'USDC', $2, $3, $4::numeric, 50, 'queued')",
+    )
+    .bind(&q_id)
+    .bind(&q_addr)
+    .bind(COLD_VAULT_EVM)
+    .bind(q_exp.to_string())
+    .execute(&pool)
+    .await
+    .expect_err("quarantined/burned invoice must NEVER enter sweep_jobs");
+    assert!(
+        q_err.to_string().contains("zero-taint violation"),
+        "expected trigger error, got: {q_err}"
+    );
+
+    // 3) Clean confirmed invoice MUST succeed (and self-sweep must be rejected).
+    let (clean_id, clean_addr, clean_exp) = create_inv("clean", 2_500).await;
+    let clean_verdict = cryptopay_risk::RiskVerdict {
+        score: 0,
+        band: cryptopay_risk::RiskBand::Green,
+        hard_veto: false,
+        reasons: vec![],
+    };
+    let clean_transfer = repo::IncomingSettlement {
+        chain: Chain::Base,
+        asset: Asset::Usdc,
+        tx_hash: format!("0x{}", hex::encode(rand_32())),
+        log_index: 0,
+        block_number: 102,
+        block_hash: CANONICAL_BLOCK_HASH.to_owned(),
+        from_address: Some(CLEAN_SENDER.to_owned()),
+        to_address: clean_addr.clone(),
+        amount_atomic: cryptopay_types::AtomicAmount(clean_exp),
+        ton_lt: None,
+        ton_msg_hash: None,
+        block_timestamp: OffsetDateTime::now_utc(),
+        contract_address: Some(BASE_USDC_CONTRACT.to_owned()),
+        quorum_providers: vec!["mock1".to_owned(), "mock2".to_owned()],
+    };
+    let clean_out = repo::settle_transfer_with_risk_tx(
+        &pool,
+        &h.state.keys,
+        &clean_id,
+        &clean_transfer,
+        &clean_verdict,
+        &["mock_clean".to_owned()],
+        None,
+    )
+    .await
+    .unwrap();
+    assert!(!clean_out.duplicate_tx_ignored);
+    assert_eq!(clean_out.invoice.status, "confirmed");
+    assert_eq!(clean_out.invoice.airlock_status, "clean_ready_to_sweep");
+
+    // Self-sweep check must block source == destination.
+    assert!(
+        sqlx::query(
+            "INSERT INTO sweep_jobs \
+                (invoice_id, chain, asset, source_address, destination_address, amount_atomic, gas_bps, status) \
+             VALUES ($1, 'base', 'USDC', $2, $2, $3::numeric, 50, 'queued')",
+        )
+        .bind(&clean_id)
+        .bind(&clean_addr)
+        .bind(clean_exp.to_string())
+        .execute(&pool)
+        .await
+        .is_err()
+    );
+
+    let job_id: i64 = sqlx::query_scalar(
+        "INSERT INTO sweep_jobs \
+            (invoice_id, chain, asset, source_address, destination_address, amount_atomic, gas_bps, status) \
+         VALUES ($1, 'base', 'USDC', $2, $3, $4::numeric, 120, 'queued') \
+         RETURNING id",
+    )
+    .bind(&clean_id)
+    .bind(&clean_addr)
+    .bind(COLD_VAULT_EVM)
+    .bind(clean_exp.to_string())
+    .fetch_one(&pool)
+    .await
+    .expect("clean_ready_to_sweep invoice must be accepted into sweep_jobs");
+    assert!(job_id > 0);
+
+    // Terminal abort transitions remain allowed even if invoice later flips to reorged_hold.
+    sqlx::query("UPDATE invoices SET status = 'reorged_hold', airlock_status = 'pending_screening' WHERE id = $1")
+        .bind(&clean_id)
+        .execute(&pool)
+        .await
+        .unwrap();
+    sqlx::query(
+        "UPDATE sweep_jobs SET status = 'cancelled_reorg', updated_at = NOW() WHERE id = $1",
+    )
+    .bind(job_id)
+    .execute(&pool)
+    .await
+    .expect("cancelling sweep job after reorg must always be allowed");
+}
