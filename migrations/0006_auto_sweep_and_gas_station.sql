@@ -1,8 +1,51 @@
 -- Migration 0006: Gateway-Managed Airlock Auto-Sweep & Gas Station (Mode B opt-in)
 -- Strictly additive; Mode A (offline signed sweep manifest) remains default & 100% preserved.
--- Enforces DB-level Zero-Taint invariant: quarantined/burned invoices can NEVER enter sweep_jobs.
+-- Enforces DB-level Zero-Taint, Source/Rail Binding, Canonical TON/TRON/EVM Identity, and
+-- Serializable Concurrent Quarantine Disarm invariants.
 
 BEGIN;
+
+-- 0. Chain-aware canonical address helper for SQL equality & self-sweep checks:
+--    - EVM chains: case-insensitive lowercase hex
+--    - TRON: exact case-preserving Base58Check
+--    - TON: canonical `<workchain>:<64-lowercase-hex>` so EQ..., UQ..., and 0:... of the same
+--      account compare identically (blocks EQ->UQ self-sweep loops!).
+CREATE OR REPLACE FUNCTION canonical_sweep_address(p_chain TEXT, p_addr TEXT)
+RETURNS TEXT
+LANGUAGE plpgsql
+IMMUTABLE
+STRICT
+AS $$
+DECLARE
+    trimmed TEXT := btrim(p_addr);
+    raw_b   BYTEA;
+    wc_byte INTEGER;
+    wc_i32  INTEGER;
+BEGIN
+    IF p_chain IN ('ethereum', 'arbitrum', 'base', 'bsc', 'polygon') THEN
+        RETURN lower(trimmed);
+    ELSIF p_chain = 'tron' THEN
+        RETURN trimmed;
+    ELSIF p_chain = 'ton' THEN
+        IF position(':' IN trimmed) > 0 THEN
+            RETURN lower(trimmed);
+        ELSIF char_length(trimmed) = 48 THEN
+            BEGIN
+                raw_b := decode(translate(trimmed, '-_', '+/'), 'base64');
+                IF octet_length(raw_b) = 36 THEN
+                    wc_byte := get_byte(raw_b, 1);
+                    wc_i32 := CASE WHEN wc_byte >= 128 THEN wc_byte - 256 ELSE wc_byte END;
+                    RETURN wc_i32::text || ':' || encode(substring(raw_b FROM 3 FOR 32), 'hex');
+                END IF;
+            EXCEPTION WHEN others THEN
+                RETURN trimmed;
+            END;
+        END IF;
+        RETURN trimmed;
+    END IF;
+    RETURN trimmed;
+END;
+$$;
 
 -- 1. Dedicated per-chain Gas Tank wallets (separate from Airlock deposit addresses & Cold Vault)
 CREATE TABLE IF NOT EXISTS gas_tank_wallets (
@@ -67,7 +110,7 @@ CREATE TABLE IF NOT EXISTS sweep_jobs (
     created_at              TIMESTAMPTZ NOT NULL DEFAULT NOW(),
     updated_at              TIMESTAMPTZ NOT NULL DEFAULT NOW(),
     CONSTRAINT sweep_jobs_no_self_sweep_check
-        CHECK (lower(source_address) <> lower(destination_address)),
+        CHECK (canonical_sweep_address(chain, source_address) <> canonical_sweep_address(chain, destination_address)),
     CONSTRAINT sweep_jobs_confirmed_requires_tx_hash_check
         CHECK (status <> 'confirmed' OR (tx_hash IS NOT NULL AND char_length(tx_hash) >= 16))
 );
@@ -103,16 +146,22 @@ CREATE TABLE IF NOT EXISTS sweep_fee_variance (
     recorded_at             TIMESTAMPTZ NOT NULL DEFAULT NOW()
 );
 
--- 6. DB-Level Zero-Taint Enforcement Trigger on sweep_jobs:
---    Physically prevents ANY quarantined, burned, pending-screening, or unsettled invoice
---    from ever being inserted or advanced into an active sweep state.
+-- 6. DB-Level Zero-Taint, Source/Rail Binding & Row-Locking Trigger on sweep_jobs:
+--    Locks the referenced `invoices` row with `FOR KEY SHARE` (serializing against concurrent
+--    quarantine/reorg `UPDATE invoices`!), verifies chain/asset/deposit_address/derivation_index
+--    match the invoice (blocking source-address substitution!), and blocks any quarantined,
+--    burned, pending-screening, or unsettled invoice from entering an active sweep state.
 CREATE OR REPLACE FUNCTION forbid_quarantined_sweep_job()
 RETURNS TRIGGER
 LANGUAGE plpgsql
 AS $$
 DECLARE
-    inv_status         TEXT;
-    inv_airlock_status TEXT;
+    inv_status          TEXT;
+    inv_airlock_status  TEXT;
+    inv_chain           TEXT;
+    inv_asset           TEXT;
+    inv_deposit_address TEXT;
+    inv_hd_index        INTEGER;
 BEGIN
     -- Terminal abort/cancel/fail transitions are always allowed so reorg or late-KYT
     -- revocation can safely disarm an in-flight sweep job.
@@ -120,10 +169,11 @@ BEGIN
         RETURN NEW;
     END IF;
 
-    SELECT status, airlock_status
-      INTO inv_status, inv_airlock_status
+    SELECT status, airlock_status, chain, asset, deposit_address, hd_derivation_index
+      INTO inv_status, inv_airlock_status, inv_chain, inv_asset, inv_deposit_address, inv_hd_index
       FROM invoices
-     WHERE id = NEW.invoice_id;
+     WHERE id = NEW.invoice_id
+       FOR KEY SHARE;
 
     IF NOT FOUND THEN
         RAISE EXCEPTION 'sweep_jobs zero-taint violation: invoice % not found', NEW.invoice_id;
@@ -151,16 +201,73 @@ BEGIN
         END IF;
     END IF;
 
+    IF inv_chain IS DISTINCT FROM NEW.chain OR inv_asset IS DISTINCT FROM NEW.asset THEN
+        RAISE EXCEPTION 'sweep_jobs rail-binding violation: invoice % rail (% / %) does not match job (% / %)',
+            NEW.invoice_id, inv_chain, inv_asset, NEW.chain, NEW.asset;
+    END IF;
+
+    IF inv_deposit_address IS NULL
+       OR canonical_sweep_address(NEW.chain, NEW.source_address)
+          <> canonical_sweep_address(inv_chain, inv_deposit_address)
+    THEN
+        RAISE EXCEPTION 'sweep_jobs source-binding violation: job source_address % does not match invoice % deposit_address %',
+            NEW.source_address, NEW.invoice_id, inv_deposit_address;
+    END IF;
+
+    IF NEW.derivation_index IS DISTINCT FROM inv_hd_index THEN
+        RAISE EXCEPTION 'sweep_jobs derivation-binding violation: job derivation_index % does not match invoice % hd_derivation_index %',
+            NEW.derivation_index, NEW.invoice_id, inv_hd_index;
+    END IF;
+
     RETURN NEW;
 END;
 $$;
 
 DROP TRIGGER IF EXISTS trg_forbid_quarantined_sweep_job ON sweep_jobs;
 CREATE TRIGGER trg_forbid_quarantined_sweep_job
-    BEFORE INSERT OR UPDATE OF invoice_id, status
+    BEFORE INSERT OR UPDATE OF invoice_id, chain, asset, source_address, destination_address, derivation_index, status
     ON sweep_jobs
     FOR EACH ROW
     EXECUTE FUNCTION forbid_quarantined_sweep_job();
+
+-- 7. DB-Level Automatic Sweep Disarm Trigger on `invoices`:
+--    Paired with `FOR KEY SHARE` above, guarantees that regardless of concurrent commit order,
+--    quarantining, burning, or reorg-holding an invoice atomically disarms any pre-broadcast
+--    `sweep_jobs` row in the exact same transaction!
+CREATE OR REPLACE FUNCTION abort_sweep_jobs_on_invoice_hold()
+RETURNS TRIGGER
+LANGUAGE plpgsql
+AS $$
+BEGIN
+    IF NEW.status = 'quarantined_aml_hold' OR NEW.airlock_status = 'quarantined_burned' THEN
+        UPDATE sweep_jobs
+           SET status = 'aborted_quarantine',
+               last_error = COALESCE(last_error, 'invoice quarantined/burned'),
+               updated_at = NOW()
+         WHERE invoice_id = NEW.id
+           AND status IN ('queued', 'prescreening', 'gas_funding', 'signing');
+    ELSIF NEW.status = 'reorged_hold' THEN
+        UPDATE sweep_jobs
+           SET status = 'cancelled_reorg',
+               last_error = COALESCE(last_error, 'invoice reorged_hold'),
+               updated_at = NOW()
+         WHERE invoice_id = NEW.id
+           AND status IN ('queued', 'prescreening', 'gas_funding', 'signing');
+    END IF;
+    RETURN NEW;
+END;
+$$;
+
+DROP TRIGGER IF EXISTS trg_abort_sweep_jobs_on_invoice_hold ON invoices;
+CREATE TRIGGER trg_abort_sweep_jobs_on_invoice_hold
+    AFTER UPDATE OF status, airlock_status
+    ON invoices
+    FOR EACH ROW
+    WHEN (
+        NEW.status IN ('quarantined_aml_hold', 'reorged_hold')
+        OR NEW.airlock_status = 'quarantined_burned'
+    )
+    EXECUTE FUNCTION abort_sweep_jobs_on_invoice_hold();
 
 INSERT INTO schema_migrations (version)
 VALUES ('0006_auto_sweep_and_gas_station')
