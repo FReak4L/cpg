@@ -12,6 +12,8 @@ use crate::error::ServerError;
 
 /// Canonical EVM native transfer gas limit (`21_000` gas).
 pub const EVM_NATIVE_TRANSFER_GAS_LIMIT: u64 = 21_000;
+/// Minimum EVM ERC-20 `transfer(address,uint256)` gas limit (aligned with `cryptopay-signer`).
+pub const MIN_EVM_ERC20_GAS_LIMIT: u64 = 25_000;
 /// Default EVM ERC-20 `transfer(address,uint256)` gas limit (`65_000` gas).
 pub const EVM_ERC20_TRANSFER_GAS_LIMIT: u64 = 65_000;
 /// Default EVM gas top-up safety margin in basis points (`2_000` = `+20%` against baseFee spikes).
@@ -28,7 +30,9 @@ pub const TRON_DEFAULT_SUN_PER_ENERGY: u64 = 420;
 
 /// TON Wallet v4R2 subwallet deploy + Jetton transfer gas ceiling (`0.065 TON` = `65_000_000 nanotons`).
 pub const TON_SUBWALLET_DEPLOY_AND_JETTON_GAS_NANOTONS: u64 = 65_000_000;
-/// TON TVM send mode `128 + 32 = 160` (carry all remaining balance + destroy empty subwallet to reclaim rent).
+/// TON TVM send mode `3` (`1 + 2`, pay fees separately + ignore errors) required by `cryptopay-signer` for Jetton transfers.
+pub const TON_SEND_MODE_JETTON_TRANSFER: u8 = 3;
+/// TON TVM send mode `128 + 32 = 160` (carry all remaining balance + destroy empty subwallet to reclaim rent) for native TON sweeps.
 pub const TON_SEND_MODE_DESTROY_SWEEP: u8 = 160;
 
 /// Exact pure-integer EVM ERC-20 gas top-up plan (in wei).
@@ -85,6 +89,14 @@ pub fn plan_evm_erc20_gas_topup(
     safety_margin_bps: u32,
     current_native_wei: u128,
 ) -> Result<EvmGasTopUpPlan, ServerError> {
+    if erc20_gas_limit < MIN_EVM_ERC20_GAS_LIMIT {
+        return Err(ServerError::BadRequest(
+            "ERC-20 gas limit below 25_000 minimum",
+        ));
+    }
+    if max_fee_per_gas_wei == 0 {
+        return Err(ServerError::BadRequest("max_fee_per_gas_wei must be > 0"));
+    }
     let base_cost = u128::from(erc20_gas_limit)
         .checked_mul(max_fee_per_gas_wei)
         .ok_or(ServerError::Conflict("EVM gas cost overflow"))?;
@@ -109,6 +121,9 @@ pub fn plan_evm_exact_native_sweep(
     balance_wei: u128,
     max_fee_per_gas_wei: u128,
 ) -> Result<EvmNativeSweepPlan, ServerError> {
+    if max_fee_per_gas_wei == 0 {
+        return Err(ServerError::BadRequest("max_fee_per_gas_wei must be > 0"));
+    }
     let gas_cost_wei = u128::from(EVM_NATIVE_TRANSFER_GAS_LIMIT)
         .checked_mul(max_fee_per_gas_wei)
         .ok_or(ServerError::Conflict("EVM native gas cost overflow"))?;
@@ -165,24 +180,36 @@ pub fn plan_tron_trc20_sweep_resources(
     }
 }
 
-/// Plans TON Wallet v4R2 Jetton/Native sweep: `0.065 TON` deploy+Jetton cap,
-/// `response_destination = gas_tank` excess gas refund, and `mode = 160` (`128 + 32`) rent reclaim.
+/// Plans TON Wallet v4R2 Jetton/Native sweep aligned with `cryptopay-signer` invariants:
+/// - **Jetton transfer:** `0.065 TON` deploy+Jetton cap, bounded `send_mode = 3` (NEVER carry-all
+///   `160`), and pinned `response_destination = gas_tank` for excess gas refund.
+/// - **Native TON sweep:** `0` top-up, `send_mode = 160` (`128 + 32`) carry-all + destroy empty
+///   subwallet to reclaim storage rent.
 pub fn plan_ton_sweep(
     is_jetton: bool,
     current_ton_nanotons: u64,
     gas_tank_address: &str,
-) -> TonGasPlan {
-    let topup_nanotons = if is_jetton {
-        TON_SUBWALLET_DEPLOY_AND_JETTON_GAS_NANOTONS.saturating_sub(current_ton_nanotons)
+) -> Result<TonGasPlan, ServerError> {
+    let resp = gas_tank_address.trim();
+    if is_jetton && resp.is_empty() {
+        return Err(ServerError::BadRequest(
+            "TON Jetton sweep requires a non-empty response_destination",
+        ));
+    }
+    let (topup_nanotons, send_mode) = if is_jetton {
+        (
+            TON_SUBWALLET_DEPLOY_AND_JETTON_GAS_NANOTONS.saturating_sub(current_ton_nanotons),
+            TON_SEND_MODE_JETTON_TRANSFER,
+        )
     } else {
-        0
+        (0, TON_SEND_MODE_DESTROY_SWEEP)
     };
-    TonGasPlan {
+    Ok(TonGasPlan {
         is_jetton,
         topup_nanotons,
-        response_destination: gas_tank_address.trim().to_owned(),
-        send_mode: TON_SEND_MODE_DESTROY_SWEEP,
-    }
+        response_destination: resp.to_owned(),
+        send_mode,
+    })
 }
 
 /// Formats an atomic balance string into a human-readable decimal with up to 4 fractional digits
@@ -252,7 +279,7 @@ pub struct GasStationSnapshot {
 pub async fn load_gas_station_snapshot(pool: &PgPool) -> Result<GasStationSnapshot, ServerError> {
     let cfg = AutoSweepConfig::from_env();
     let mode = if cfg.enabled {
-        "mode_b_auto_sweep"
+        "mode_b_presweep_worker"
     } else {
         "mode_a_offline_manifest"
     };
@@ -303,8 +330,8 @@ pub async fn load_gas_station_snapshot(pool: &PgPool) -> Result<GasStationSnapsh
     Ok(GasStationSnapshot {
         mode,
         auto_sweep_enabled: cfg.enabled,
-        max_gas_bps: cfg.max_gas_bps,
-        soak_cooldown_secs: cfg.soak_cooldown_secs,
+        max_gas_bps: cfg.effective_max_gas_bps(),
+        soak_cooldown_secs: cfg.effective_soak_secs(),
         daily_velocity_cap_usd_cents: cfg.daily_velocity_cap_usd_cents,
         tanks,
         queue_counts,
@@ -343,7 +370,7 @@ mod tests {
 
         #[test]
         fn prop_evm_erc20_topup_always_covers_margined_requirement(
-            gas_limit in 21_000_u64..=200_000_u64,
+            gas_limit in MIN_EVM_ERC20_GAS_LIMIT..=200_000_u64,
             max_fee in 1_u128..=200_000_000_000_u128,
             margin_bps in 0_u32..=5_000_u32,
             current_wei in 0_u128..=50_000_000_000_000_000_u128,
@@ -380,17 +407,18 @@ mod tests {
         }
 
         #[test]
-        fn prop_ton_sweep_always_reclaims_rent_with_mode_160(
+        fn prop_ton_sweep_matches_signer_mode_and_reclaims_rent(
             is_jetton in any::<bool>(),
             cur_nano in 0_u64..=200_000_000_u64,
         ) {
             let tank = "UQATdwiO4NnD_vg2wPKXVfwDubdw8j44SnVrDiYLjpff2I6L";
-            let plan = plan_ton_sweep(is_jetton, cur_nano, tank);
-            prop_assert_eq!(plan.send_mode, TON_SEND_MODE_DESTROY_SWEEP);
+            let plan = plan_ton_sweep(is_jetton, cur_nano, tank).unwrap();
             prop_assert_eq!(plan.response_destination, tank);
             if is_jetton {
+                prop_assert_eq!(plan.send_mode, TON_SEND_MODE_JETTON_TRANSFER);
                 prop_assert!(cur_nano.saturating_add(plan.topup_nanotons) >= TON_SUBWALLET_DEPLOY_AND_JETTON_GAS_NANOTONS);
             } else {
+                prop_assert_eq!(plan.send_mode, TON_SEND_MODE_DESTROY_SWEEP);
                 prop_assert_eq!(plan.topup_nanotons, 0);
             }
         }
