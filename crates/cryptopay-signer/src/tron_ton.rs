@@ -16,8 +16,14 @@ use crate::rlp::ERC20_TRANSFER_SELECTOR;
 
 const TRON_CONTRACT_TRANSFER: u64 = 1;
 const TRON_CONTRACT_TRIGGER_SMART: u64 = 31;
+const TRON_TRANSFER_TYPE_URL: &str = "type.googleapis.com/protocol.TransferContract";
+const TRON_TRIGGER_SMART_TYPE_URL: &str = "type.googleapis.com/protocol.TriggerSmartContract";
+/// Hard upper ceiling on TRON `Transaction.raw.fee_limit` for TRC-20 sweeps (150 TRX in sun, `CWE-1284`).
+pub const MAX_TRON_TRC20_FEE_LIMIT_SUN: u64 = 150_000_000;
 /// Official TON TEP-74 Jetton `transfer` opcode (`0x0f8a7ea5`).
 const TON_JETTON_TRANSFER_OPCODE: u32 = 0x0f8a_7ea5;
+/// Maximum representable TON `VarUInteger 16` (`Coins` / `Grams`): 15 bytes = `2^120 - 1`.
+const MAX_TON_COINS_U128: u128 = (1_u128 << 120) - 1;
 
 /// Verified summary of a TRON `Transaction.raw` protobuf payload.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -35,12 +41,16 @@ pub struct TonUnsignedTransfer {
     pub valid_until: u32,
     pub seqno: u32,
     /// On-chain destination address (`UQ...`/`EQ...`/`0:...`).
-    /// For native sweeps/top-ups this is the beneficiary; for Jetton transfers this is the sender's Jetton wallet.
+    /// For native sweeps/top-ups this is the beneficiary; for Jetton transfers this is the sender's
+    /// pinned Jetton wallet (must be allowlisted in signed `wallets.toml` `ton_jetton_wallets`).
     pub destination: String,
     pub amount_nanotons: u64,
     /// Strict TVM send mode: `3` (pay fees separately), `128` (carry all), or `160` (`128+32` destroy empty subwallet).
     pub send_mode: u8,
     pub is_jetton_transfer: bool,
+    /// Required when `is_jetton_transfer == true`: positive atomic Jetton units to transfer (`1..=2^120 - 1`).
+    #[serde(default)]
+    pub jetton_amount: Option<u128>,
     /// Required when `is_jetton_transfer == true`: must be pinned in `[active].ton_addresses`.
     pub jetton_recipient: Option<String>,
     /// Required when `is_jetton_transfer == true`: excess TON gas return address (`response_destination`).
@@ -96,13 +106,45 @@ pub fn verify_tron_raw_protobuf(
         ));
     }
 
-    // Extract field 11 (`repeated Contract contract`) from Transaction.raw; enforce EXACTLY 1 contract.
+    // Extract field 11 (`repeated Contract contract`) & field 18 (`fee_limit`) from Transaction.raw;
+    // reject dangerous fields 9 (`auths`) and 12 (`scripts`) and enforce EXACTLY 1 contract.
     let mut cursor = ProtoCursor::new(raw_data);
     let mut contracts: Vec<&[u8]> = Vec::new();
+    let mut fee_limit: u64 = 0;
+    let mut saw_fee_limit = false;
     while !cursor.is_eof() {
         let (field_num, wire_type) = cursor.read_tag()?;
         match (field_num, wire_type) {
+            (9, _) => {
+                return Err(SignerError::PolicyViolation(
+                    "TRON Transaction.raw auths field (9) is forbidden",
+                ));
+            }
             (11, 2) => contracts.push(cursor.read_bytes()?),
+            (11, _) => {
+                return Err(SignerError::InvalidTransaction(
+                    "TRON Transaction.raw contract field (11) must be length-delimited",
+                ));
+            }
+            (12, _) => {
+                return Err(SignerError::PolicyViolation(
+                    "TRON Transaction.raw scripts field (12) is forbidden",
+                ));
+            }
+            (18, 0) => {
+                if saw_fee_limit {
+                    return Err(SignerError::InvalidTransaction(
+                        "duplicate TRON Transaction.raw fee_limit field (18)",
+                    ));
+                }
+                fee_limit = cursor.read_varint()?;
+                saw_fee_limit = true;
+            }
+            (18, _) => {
+                return Err(SignerError::InvalidTransaction(
+                    "TRON Transaction.raw fee_limit field (18) must be a varint",
+                ));
+            }
             _ => cursor.skip_field(wire_type)?,
         }
     }
@@ -119,8 +161,32 @@ pub fn verify_tron_raw_protobuf(
     while !c_cur.is_eof() {
         let (field_num, wire_type) = c_cur.read_tag()?;
         match (field_num, wire_type) {
-            (1, 0) => contract_type = Some(c_cur.read_varint()?),
-            (2, 2) => any_bytes = Some(c_cur.read_bytes()?),
+            (1, 0) => {
+                if contract_type.is_some() {
+                    return Err(SignerError::InvalidTransaction(
+                        "duplicate TRON contract type",
+                    ));
+                }
+                contract_type = Some(c_cur.read_varint()?);
+            }
+            (1, _) => {
+                return Err(SignerError::InvalidTransaction(
+                    "TRON contract type must be a varint",
+                ));
+            }
+            (2, 2) => {
+                if any_bytes.is_some() {
+                    return Err(SignerError::InvalidTransaction(
+                        "duplicate TRON contract parameter",
+                    ));
+                }
+                any_bytes = Some(c_cur.read_bytes()?);
+            }
+            (2, _) => {
+                return Err(SignerError::InvalidTransaction(
+                    "TRON contract parameter must be length-delimited",
+                ));
+            }
             (5, 0) => {
                 let perm_id = c_cur.read_varint()?;
                 if perm_id != 0 {
@@ -128,6 +194,11 @@ pub fn verify_tron_raw_protobuf(
                         "non-zero TRON permission_id forbidden",
                     ));
                 }
+            }
+            (5, _) => {
+                return Err(SignerError::InvalidTransaction(
+                    "TRON permission_id must be a varint",
+                ));
             }
             _ => c_cur.skip_field(wire_type)?,
         }
@@ -139,7 +210,7 @@ pub fn verify_tron_raw_protobuf(
         "missing TRON contract parameter",
     ))?;
 
-    // Parse google.protobuf.Any: field 1 = type_url, field 2 = value.
+    // Parse google.protobuf.Any: field 1 = type_url (REQUIRED), field 2 = value.
     let mut a_cur = ProtoCursor::new(any_raw);
     let mut type_url: Option<&str> = None;
     let mut inner_bytes: Option<&[u8]> = None;
@@ -147,25 +218,47 @@ pub fn verify_tron_raw_protobuf(
         let (field_num, wire_type) = a_cur.read_tag()?;
         match (field_num, wire_type) {
             (1, 2) => {
+                if type_url.is_some() {
+                    return Err(SignerError::InvalidTransaction("duplicate Any.type_url"));
+                }
                 let b = a_cur.read_bytes()?;
                 type_url = Some(
                     std::str::from_utf8(b)
                         .map_err(|_| SignerError::InvalidTransaction("invalid Any.type_url"))?,
                 );
             }
-            (2, 2) => inner_bytes = Some(a_cur.read_bytes()?),
+            (1, _) => {
+                return Err(SignerError::InvalidTransaction(
+                    "Any.type_url must be length-delimited",
+                ));
+            }
+            (2, 2) => {
+                if inner_bytes.is_some() {
+                    return Err(SignerError::InvalidTransaction("duplicate Any.value"));
+                }
+                inner_bytes = Some(a_cur.read_bytes()?);
+            }
+            (2, _) => {
+                return Err(SignerError::InvalidTransaction(
+                    "Any.value must be length-delimited",
+                ));
+            }
             _ => a_cur.skip_field(wire_type)?,
         }
     }
+    let type_url = type_url.ok_or(SignerError::PolicyViolation("missing TRON Any.type_url"))?;
     let inner = inner_bytes.ok_or(SignerError::InvalidTransaction("missing Any.value"))?;
 
     match c_type {
         TRON_CONTRACT_TRANSFER => {
-            if let Some(url) = type_url
-                && !url.ends_with("protocol.TransferContract")
-            {
+            if type_url != TRON_TRANSFER_TYPE_URL {
                 return Err(SignerError::PolicyViolation(
                     "TRON Any.type_url mismatch for TransferContract",
+                ));
+            }
+            if fee_limit != 0 {
+                return Err(SignerError::PolicyViolation(
+                    "TRON TransferContract must have fee_limit == 0",
                 ));
             }
             let (to_addr, amount_sun) = parse_tron_transfer_contract(inner)?;
@@ -208,11 +301,14 @@ pub fn verify_tron_raw_protobuf(
                     "TRC-20 TriggerSmartContract is forbidden for GasTopUp",
                 ));
             }
-            if let Some(url) = type_url
-                && !url.ends_with("protocol.TriggerSmartContract")
-            {
+            if type_url != TRON_TRIGGER_SMART_TYPE_URL {
                 return Err(SignerError::PolicyViolation(
                     "TRON Any.type_url mismatch for TriggerSmartContract",
+                ));
+            }
+            if fee_limit == 0 || fee_limit > MAX_TRON_TRC20_FEE_LIMIT_SUN {
+                return Err(SignerError::PolicyViolation(
+                    "TRON TriggerSmartContract fee_limit must be in 1..=150_000_000 sun (150 TRX max)",
                 ));
             }
             let (contract_addr, call_value, data) = parse_tron_trigger_smart_contract(inner)?;
@@ -295,7 +391,7 @@ pub fn verify_and_sign_ton_v4r2(
         ));
     }
 
-    let (verified_recipient, refund_dest_opt) = if req.is_jetton_transfer {
+    let (verified_recipient, jetton_body_opt) = if req.is_jetton_transfer {
         if !matches!(req.purpose, SweepPurpose::ColdVaultSweep) {
             return Err(SignerError::PolicyViolation(
                 "TON Jetton transfer is forbidden for GasTopUp",
@@ -306,6 +402,17 @@ pub fn verify_and_sign_ton_v4r2(
                 "TON Jetton transfer must use bounded send_mode = 3 (not carry-all 128/160)",
             ));
         }
+        if !policy.is_pinned_ton_jetton_wallet(dest) {
+            return Err(SignerError::PolicyViolation(
+                "TON Jetton wallet destination is NOT pinned in wallets.toml ton_jetton_wallets",
+            ));
+        }
+        let jetton_amount = req
+            .jetton_amount
+            .filter(|&amt| amt > 0 && amt <= MAX_TON_COINS_U128)
+            .ok_or(SignerError::PolicyViolation(
+                "TON Jetton transfer requires jetton_amount in 1..=2^120-1",
+            ))?;
         let j_rcpt_str = req
             .jetton_recipient
             .as_deref()
@@ -341,8 +448,13 @@ pub fn verify_and_sign_ton_v4r2(
                 "TON Jetton forward gas attachment outside (0, 0.25 TON] ceiling",
             ));
         }
-        (j_rcpt, Some(resp))
+        (j_rcpt, Some((jetton_amount, resp)))
     } else {
+        if req.jetton_amount.is_some() {
+            return Err(SignerError::PolicyViolation(
+                "jetton_amount must be omitted for native TON transfers",
+            ));
+        }
         match req.purpose {
             SweepPurpose::ColdVaultSweep => {
                 if !policy.is_pinned_cold_ton(dest) {
@@ -381,8 +493,11 @@ pub fn verify_and_sign_ton_v4r2(
 
     // Build canonical TON Wallet v4R2 TL-B `MessageRelaxed` (`int_msg_info$0`) & signing body cell hash
     // matching `@ton/core` `storeMessageRelaxed(internal(...))` + `WalletContractV4` bit-for-bit:
-    let (msg_cell_depth, msg_cell_hash) = if let Some(refund_dest) = refund_dest_opt {
-        let j_body_hash = build_ton_jetton_body_cell(0_u128, verified_recipient, refund_dest);
+    let (msg_cell_depth, msg_cell_hash) = if let Some((jetton_amount, refund_dest)) =
+        jetton_body_opt
+    {
+        let j_body_hash =
+            build_ton_jetton_body_cell(jetton_amount, verified_recipient, refund_dest);
         let msg_hash =
             build_ton_relaxed_int_msg_cell(dest, req.amount_nanotons, true, Some((0, j_body_hash)));
         (1_u16, msg_hash)
