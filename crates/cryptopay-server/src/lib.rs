@@ -11,6 +11,7 @@ pub mod auto_sweep;
 pub mod config;
 pub mod email_receipt;
 pub mod error;
+pub mod gas_station;
 pub mod guards;
 pub mod i18n;
 pub mod outbox;
