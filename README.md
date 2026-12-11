@@ -1,10 +1,12 @@
 <div align="center">
 
-<picture>
-  <source media="(prefers-color-scheme: dark)" srcset="./docs/assets/brand/logo-wordmark-dark.svg" />
-  <source media="(prefers-color-scheme: light)" srcset="./docs/assets/brand/logo-wordmark-light.svg" />
-  <img alt="cpg: Minimal Hollow-Coin Brand Wordmark" src="./docs/assets/brand/logo-wordmark-dark.svg" width="210" />
-</picture>
+<h1>
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="./docs/assets/brand/logo-wordmark-dark.svg" />
+    <source media="(prefers-color-scheme: light)" srcset="./docs/assets/brand/logo-wordmark-light.svg" />
+    <img alt="cpg: CryptoPay Standalone Non-Custodial Gateway" src="./docs/assets/brand/logo-wordmark-dark.svg" width="210" />
+  </picture>
+</h1>
 
 <br />
 
