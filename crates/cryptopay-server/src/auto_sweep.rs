@@ -272,7 +272,7 @@ pub fn compute_carried_usd_cents(
 /// 1. Hard safety bounds (`soak >= 900s`, `max_gas_bps <= 500 bps`) even for manually constructed configs
 /// 2. Pure-integer EV gas ratio gate
 /// 3. Per-chain rolling 24h USD velocity cap computed on carried sweep amounts (including overpayments)
-/// 4. DB-level `trg_forbid_quarantined_sweep_job` (`FOR KEY SHARE` zero-taint + source/rail binding)
+/// 4. DB-level `trg_forbid_quarantined_sweep_job` (`FOR SHARE` zero-taint + source/rail binding)
 #[allow(clippy::too_many_arguments)]
 pub async fn enqueue_clean_sweep_job(
     pool: &PgPool,
@@ -297,7 +297,7 @@ pub async fn enqueue_clean_sweep_job(
     let inv_row = sqlx::query(
         "SELECT chain, asset, deposit_address, hd_derivation_index, \
                 received_atomic::text AS recv, expected_atomic::text AS exp, quoted_usd_cents \
-         FROM invoices WHERE id = $1 FOR KEY SHARE",
+         FROM invoices WHERE id = $1 FOR SHARE",
     )
     .bind(invoice_id)
     .fetch_optional(&mut *tx)
@@ -410,7 +410,7 @@ pub async fn claim_next_runnable_sweep_job(
                OR (status = 'prescreening' AND next_retry_at <= NOW()) \
            ) \
          ORDER BY id ASC \
-         LIMIT 16",
+         LIMIT 64",
     )
     .bind(chain.as_str())
     .fetch_all(pool)
@@ -567,6 +567,7 @@ pub async fn run_secondary_kyt_presweep_gate(
     // Prevents signing an invoice whose block was orphaned after the 15-minute reorg-monitor window closed!
     if worst_quarantine.is_none()
         && worst_review.is_none()
+        && inv.risk_score.is_none_or(|s| s < 30)
         && let Some(rpc_pool) = state.rpc_pools.get(&chain)
         && !rpc_pool.providers.is_empty()
     {
@@ -616,16 +617,47 @@ pub async fn run_secondary_kyt_presweep_gate(
     let mut tx = state.pool.begin().await?;
 
     // 1. Lock `invoices` FIRST (matching `mark_invoice_reorged_tx` -> trigger lock order to prevent deadlocks!).
-    let inv_lock =
-        sqlx::query("SELECT status, airlock_status FROM invoices WHERE id = $1 FOR UPDATE")
-            .bind(&job.invoice_id)
-            .fetch_optional(&mut *tx)
-            .await?
-            .ok_or(ServerError::NotFound)?;
+    let inv_lock = sqlx::query(
+        "SELECT status, airlock_status, risk_score FROM invoices WHERE id = $1 FOR UPDATE",
+    )
+    .bind(&job.invoice_id)
+    .fetch_optional(&mut *tx)
+    .await?
+    .ok_or(ServerError::NotFound)?;
     let inv_status: String = inv_lock.get("status");
     let inv_airlock: String = inv_lock.get("airlock_status");
+    let inv_risk_score: Option<i16> = inv_lock.get("risk_score");
+
+    // If Mode A offline sweep already swept this invoice, transition the sweep_job out of
+    // `prescreening` (fenced on active lease) so workers never reclaim and loop on it forever!
+    if inv_airlock == "swept_to_cold" {
+        let _ = sqlx::query(
+            "UPDATE sweep_jobs \
+             SET status = 'failed', \
+                 last_error = 'already_swept_mode_a', \
+                 updated_at = NOW() \
+             WHERE id = $1 \
+               AND status = 'prescreening' \
+               AND next_retry_at::text = $2 \
+               AND next_retry_at > NOW()",
+        )
+        .bind(job.id)
+        .bind(&job.claim_lease_token)
+        .execute(&mut *tx)
+        .await?;
+        tx.commit().await?;
+        return Ok(PreSweepGateDecision::StaleOrCancelled {
+            job_id: job.id,
+            current_status: "already_swept_mode_a".to_owned(),
+        });
+    }
+
+    let persisted_yellow_hold = inv_risk_score.is_some_and(|s| s >= 30);
     if !matches!(inv_status.as_str(), "confirmed" | "overpaid")
-        || inv_airlock != "clean_ready_to_sweep"
+        || (inv_airlock != "clean_ready_to_sweep"
+            && !(inv_airlock == "pending_screening"
+                && persisted_yellow_hold
+                && worst_quarantine.is_none()))
     {
         tx.rollback().await?;
         return Ok(PreSweepGateDecision::StaleOrCancelled {
@@ -819,6 +851,46 @@ pub async fn run_secondary_kyt_presweep_gate(
         });
     }
 
+    // 5b. Persisted invoice risk_score >= 30 -> hold out of automatic sweep queue even if re-screen
+    //     returned Green, ensuring Yellow/elevated invoices NEVER auto-sweep without human sign-off.
+    if let Some(persisted_score) = inv_risk_score.filter(|&s| s >= 30) {
+        let score_u8 = u8::try_from(persisted_score.clamp(0, 100)).unwrap_or(100);
+        let reasons = vec![format!("persisted_invoice_risk_score={persisted_score}")];
+        repo::append_audit_log_tx(
+            &mut tx,
+            "auto_sweep_kyt_gate",
+            "airlock.presweep_yellow_review_hold",
+            &job.invoice_id,
+            &json!({
+                "sweep_job_id": job.id,
+                "score": score_u8,
+                "band": "yellow",
+                "reasons": &reasons,
+            }),
+        )
+        .await?;
+
+        sqlx::query(
+            "UPDATE sweep_jobs \
+             SET status = 'failed', \
+                 last_error = $2, \
+                 updated_at = NOW() \
+             WHERE id = $1 AND status = 'prescreening' AND next_retry_at::text = $3 AND next_retry_at > NOW()",
+        )
+        .bind(job.id)
+        .bind(format!("yellow_manual_review_hold:score={score_u8}"))
+        .bind(&job.claim_lease_token)
+        .execute(&mut *tx)
+        .await?;
+
+        tx.commit().await?;
+        return Ok(PreSweepGateDecision::DeferredManualReview {
+            job_id: job.id,
+            score: score_u8,
+            reasons,
+        });
+    }
+
     // 6. Strictly Green across all transfers -> advance to `signing` (fenced + active lease + rows_affected == 1).
     let res = sqlx::query(
         "UPDATE sweep_jobs SET status = 'signing', updated_at = NOW() \
@@ -844,6 +916,7 @@ pub async fn run_secondary_kyt_presweep_gate(
 /// re-acquires the chain's rolling 24h carried-USD velocity reservation under the same advisory
 /// lock as enqueue, appends an immutable `audit_log` entry, and requeues the job only if capacity
 /// is available after explicit human sign-off.
+#[allow(clippy::too_many_lines)]
 pub async fn release_manual_review_sweep_job(
     pool: &PgPool,
     sweep_job_id: i64,
@@ -856,18 +929,37 @@ pub async fn release_manual_review_sweep_job(
             "operator audit note must be at least 3 characters",
         ));
     }
+    // Peek `invoice_id` outside row locks so we strictly lock `invoices` BEFORE `sweep_jobs`
+    // inside the transaction (matching `trg_abort_sweep_jobs_on_invoice_hold` lock order).
+    let inv_id_hint: String = sqlx::query_scalar("SELECT invoice_id FROM sweep_jobs WHERE id = $1")
+        .bind(sweep_job_id)
+        .fetch_optional(pool)
+        .await?
+        .ok_or(ServerError::Conflict(
+            "sweep_job is not in yellow_manual_review_hold state",
+        ))?;
+
     let mut tx = pool.begin().await?;
+    let inv_info = sqlx::query(
+        "SELECT expected_atomic::text AS exp, quoted_usd_cents \
+         FROM invoices WHERE id = $1 FOR UPDATE",
+    )
+    .bind(&inv_id_hint)
+    .fetch_optional(&mut *tx)
+    .await?
+    .ok_or(ServerError::NotFound)?;
+
     let job_info = sqlx::query(
-        "SELECT s.invoice_id, s.chain, s.amount_atomic::text AS amt, \
-                i.expected_atomic::text AS exp, i.quoted_usd_cents \
-         FROM sweep_jobs s \
-         JOIN invoices i ON i.id = s.invoice_id \
-         WHERE s.id = $1 \
-           AND s.status = 'failed' \
-           AND s.last_error LIKE 'yellow_manual_review_hold:%' \
-         FOR UPDATE OF i, s",
+        "SELECT invoice_id, chain, amount_atomic::text AS amt \
+         FROM sweep_jobs \
+         WHERE id = $1 \
+           AND invoice_id = $2 \
+           AND status = 'failed' \
+           AND last_error LIKE 'yellow_manual_review_hold:%' \
+         FOR UPDATE",
     )
     .bind(sweep_job_id)
+    .bind(&inv_id_hint)
     .fetch_optional(&mut *tx)
     .await?
     .ok_or(ServerError::Conflict(
@@ -877,11 +969,11 @@ pub async fn release_manual_review_sweep_job(
     let invoice_id: String = job_info.get("invoice_id");
     let chain: String = job_info.get("chain");
     let amt_u128: u128 = job_info.get::<String, _>("amt").parse().unwrap_or(0);
-    let exp_u128: u128 = job_info
+    let exp_u128: u128 = inv_info
         .get::<Option<String>, _>("exp")
         .and_then(|s| s.parse().ok())
         .unwrap_or(0);
-    let quoted_cents: i64 = job_info.get("quoted_usd_cents");
+    let quoted_cents: i64 = inv_info.get("quoted_usd_cents");
     let carried_cents = compute_carried_usd_cents(amt_u128, exp_u128, quoted_cents, 0);
 
     // Re-check per-chain rolling 24h velocity cap under the exact same advisory lock as enqueue!
@@ -959,6 +1051,14 @@ pub async fn allocate_nonce_and_record_intent(
     onchain_next_nonce: u64,
     max_fee_per_gas: u128,
 ) -> Result<SweepAttemptIntent, ServerError> {
+    // Peek `invoice_id` without row locks so we strictly lock `invoices` (`FOR SHARE`) BEFORE
+    // `sweep_jobs` (`FOR UPDATE`), preventing lock-inversion deadlocks with invoice quarantine/reorg.
+    let inv_id_hint: String = sqlx::query_scalar("SELECT invoice_id FROM sweep_jobs WHERE id = $1")
+        .bind(sweep_job_id)
+        .fetch_optional(pool)
+        .await?
+        .ok_or(ServerError::NotFound)?;
+
     let mut tx = pool.begin().await?;
     let lock_key = format!(
         "{}:{}",
@@ -969,6 +1069,12 @@ pub async fn allocate_nonce_and_record_intent(
         .bind(&lock_key)
         .execute(&mut *tx)
         .await?;
+
+    let _ = sqlx::query("SELECT id FROM invoices WHERE id = $1 FOR SHARE")
+        .bind(&inv_id_hint)
+        .fetch_optional(&mut *tx)
+        .await?
+        .ok_or(ServerError::NotFound)?;
 
     let job_row =
         sqlx::query("SELECT status, sender_nonce FROM sweep_jobs WHERE id = $1 FOR UPDATE")
@@ -1297,6 +1403,8 @@ pub async fn enqueue_eligible_clean_invoices_once(
                      FROM invoices i \
                      WHERE i.status IN ('confirmed', 'overpaid') \
                        AND i.airlock_status = 'clean_ready_to_sweep' \
+                       AND i.airlock_mode = 'hd_per_invoice' \
+                       AND COALESCE(i.risk_score, 0) < 30 \
                        AND i.parent_invoice_id IS NULL \
                        AND i.chain IS NOT NULL \
                        AND i.asset IS NOT NULL \
@@ -1317,6 +1425,8 @@ pub async fn enqueue_eligible_clean_invoices_once(
                      FROM invoices i \
                      WHERE i.status IN ('confirmed', 'overpaid') \
                        AND i.airlock_status = 'clean_ready_to_sweep' \
+                       AND i.airlock_mode = 'hd_per_invoice' \
+                       AND COALESCE(i.risk_score, 0) < 30 \
                        AND i.parent_invoice_id IS NULL \
                        AND i.chain IS NOT NULL \
                        AND i.asset IS NOT NULL \

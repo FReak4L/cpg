@@ -61,8 +61,11 @@ pub const V014_MIGRATION_SQL: &str =
 /// Embedded Wave 4 Airlock Auto-Sweep & Gas Station migration (`migrations/0006_auto_sweep_and_gas_station.sql`).
 pub const AUTO_SWEEP_MIGRATION_SQL: &str =
     include_str!("../../../migrations/0006_auto_sweep_and_gas_station.sql");
+/// Embedded Airlock Zero-Taint Concurrency Hardening & FK Indexes migration (`migrations/0007_airlock_zero_taint_hardening.sql`).
+pub const AIRLOCK_ZERO_TAINT_HARDENING_MIGRATION_SQL: &str =
+    include_str!("../../../migrations/0007_airlock_zero_taint_hardening.sql");
 
-/// Applies migrations `0001` through `0006` idempotently via `schema_migrations`.
+/// Applies migrations `0001` through `0007` idempotently via `schema_migrations`.
 pub async fn ensure_schema(pool: &PgPool) -> Result<(), ServerError> {
     let has_invoices: bool = sqlx::query_scalar(
         "SELECT EXISTS (SELECT 1 FROM information_schema.tables WHERE table_schema = 'public' AND table_name = 'invoices')",
@@ -124,6 +127,16 @@ pub async fn ensure_schema(pool: &PgPool) -> Result<(), ServerError> {
     .await?;
     if !auto_sweep_applied {
         sqlx::raw_sql(AUTO_SWEEP_MIGRATION_SQL)
+            .execute(pool)
+            .await?;
+    }
+    let zero_taint_applied: bool = sqlx::query_scalar(
+        "SELECT EXISTS (SELECT 1 FROM schema_migrations WHERE version = '0007_airlock_zero_taint_hardening')",
+    )
+    .fetch_one(pool)
+    .await?;
+    if !zero_taint_applied {
+        sqlx::raw_sql(AIRLOCK_ZERO_TAINT_HARDENING_MIGRATION_SQL)
             .execute(pool)
             .await?;
     }
@@ -828,6 +841,35 @@ pub async fn settle_transfer_with_risk_tx(
     };
 
     let cur_state = inv.parsed_state()?;
+
+    // Cross-rail decimal race guard: immediately after acquiring `FOR UPDATE` on `inv`, verify
+    // chain, asset, and canonicalized deposit_address still match the incoming transfer so a
+    // concurrent `select_rail_tx` can NEVER settle an invoice across mismatched rails/decimals.
+    if inv.chain.as_deref() != Some(transfer.chain.as_str())
+        || inv.asset.as_deref() != Some(transfer.asset.as_str())
+    {
+        tx.rollback().await?;
+        return Err(ServerError::Conflict(
+            "invoice rail (chain/asset) does not match transfer",
+        ));
+    }
+    let inv_deposit_addr = inv
+        .deposit_address
+        .as_deref()
+        .ok_or(ServerError::Conflict("invoice has no deposit address"))?;
+    let inv_canon = parse_canonical_addr_for_chain(transfer.chain, inv_deposit_addr)
+        .map_err(|_| ServerError::Conflict("invoice deposit address failed canonical parse"))?;
+    let tx_canon =
+        parse_canonical_addr_for_chain(transfer.chain, &transfer.to_address).map_err(|_| {
+            ServerError::Conflict("transfer destination address failed canonical parse")
+        })?;
+    if inv_canon != tx_canon {
+        tx.rollback().await?;
+        return Err(ServerError::Conflict(
+            "invoice deposit address does not match transfer destination",
+        ));
+    }
+
     let expected_atomic: u128 = inv
         .expected_atomic
         .as_deref()
@@ -877,7 +919,7 @@ pub async fn settle_transfer_with_risk_tx(
         let _ = next_state;
         sqlx::query(
             "UPDATE invoices SET status = 'quarantined_aml_hold', airlock_status = 'quarantined_burned', \
-             risk_score = $2, received_atomic = $3::numeric, updated_at = NOW() WHERE id = $1",
+             risk_score = GREATEST(COALESCE(risk_score, 0), $2), received_atomic = $3::numeric, updated_at = NOW() WHERE id = $1",
         )
         .bind(invoice_id)
         .bind(i16::from(verdict.score))
@@ -997,6 +1039,14 @@ pub async fn settle_transfer_with_risk_tx(
     }
 
     // --- BRANCH B: CLEAN / STEP-UP SETTLEMENT ---
+    // NEVER allow Branch B to launder an already quarantined or burned invoice back into a settled/clean state!
+    if cur_state == InvoiceState::QuarantinedAmlHold || inv.airlock_status == "quarantined_burned" {
+        tx.rollback().await?;
+        return Err(ServerError::Conflict(
+            "quarantined or burned invoice cannot be settled by subsequent transfers",
+        ));
+    }
+
     let rail_spec = PaymentRail {
         chain: transfer.chain,
         asset: transfer.asset,
@@ -1072,8 +1122,26 @@ pub async fn settle_transfer_with_risk_tx(
 
     // ONLY Green (`0..=29`) scores clear automatically into `clean_ready_to_sweep`.
     // Yellow (`30..=59`) step-up deposits stay in `pending_screening` and NEVER sweep silently!
-    let next_airlock_status = if next_state.is_settled() {
-        if verdict.band.is_clean_for_sweep() {
+    // Never overwrite `quarantined_burned`, never lower existing `risk_score`, and when already
+    // settled, NEVER promote `pending_screening` or `swept_to_cold` back to `clean_ready_to_sweep`.
+    let effective_risk_score = inv.risk_score.unwrap_or(0).max(i16::from(verdict.score));
+    let next_airlock_status = if inv.airlock_status == "quarantined_burned" {
+        "quarantined_burned"
+    } else if cur_state.is_settled() {
+        match inv.airlock_status.as_str() {
+            "swept_to_cold" => "swept_to_cold",
+            "pending_screening" => "pending_screening",
+            "clean_ready_to_sweep" => {
+                if verdict.band.is_clean_for_sweep() && effective_risk_score < 30 {
+                    "clean_ready_to_sweep"
+                } else {
+                    "pending_screening"
+                }
+            }
+            other => other,
+        }
+    } else if next_state.is_settled() {
+        if verdict.band.is_clean_for_sweep() && effective_risk_score < 30 {
             "clean_ready_to_sweep"
         } else {
             "pending_screening"
@@ -1086,7 +1154,7 @@ pub async fn settle_transfer_with_risk_tx(
         maybe_issue_receipt(keys, &inv, invoice_id, transfer, next_state, new_total)?;
     sqlx::query(
         "UPDATE invoices SET status = $2, received_atomic = $3::numeric, \
-         airlock_status = $4, risk_score = $5, \
+         airlock_status = $4, risk_score = GREATEST(COALESCE(risk_score, 0), $5), \
          signed_receipt_paseto = COALESCE($6, signed_receipt_paseto), \
          confirmed_at = CASE WHEN $7 AND confirmed_at IS NULL THEN NOW() ELSE confirmed_at END, \
          updated_at = NOW() WHERE id = $1",
@@ -1095,7 +1163,7 @@ pub async fn settle_transfer_with_risk_tx(
     .bind(&next_status_str)
     .bind(new_total.to_string())
     .bind(next_airlock_status)
-    .bind(i16::from(verdict.score))
+    .bind(effective_risk_score)
     .bind(&receipt_token)
     .bind(next_state.is_settled())
     .execute(&mut *tx)
@@ -1252,8 +1320,10 @@ async fn auto_settle_delta_parent_tx(
         maybe_issue_receipt(keys, parent, &parent.id, child_transfer, p_state, combined)?;
     let p_airlock = if parent.airlock_status == "quarantined_burned" {
         "quarantined_burned"
-    } else {
+    } else if verdict.band.is_clean_for_sweep() && parent.risk_score.unwrap_or(0) < 30 {
         "clean_ready_to_sweep"
+    } else {
+        "pending_screening"
     };
 
     sqlx::query(
