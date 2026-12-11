@@ -1002,6 +1002,12 @@ pub async fn mark_invoice_reorged_tx(
         .bind(&target.invoice_id)
         .execute(&mut *tx)
         .await?;
+        let _ = crate::auto_sweep::cancel_in_flight_sweep_jobs_tx(
+            &mut tx,
+            &target.invoice_id,
+            "reorg_detected_in_mark_invoice_reorged_tx",
+        )
+        .await?;
     }
 
     // Unwind net outstanding overpaid_credit_due / network_fee_reserve credits linked to either
