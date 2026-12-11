@@ -31,5 +31,6 @@ Compile-time localized copy for `/pay/{id}` and `/l/{id}`, served at `GET /v1/i1
 ## Verify
 
 ```bash
+cargo test -p cryptopay-server --lib i18n::tests
 cargo test -p cryptopay-server --lib webui
 ```

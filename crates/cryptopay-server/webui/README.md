@@ -21,7 +21,7 @@ Zero-CDN, non-iOS architectural ledger frontend baked straight into the `cryptop
 | `admin.html` | `GET /admin` | `28,797 B` (`28.1 KiB`) | `10,414 B` (`10.2 KiB`) | Precompressed `br`; 7-view Argon2id + TOTP 2FA console |
 | `IRANYekanXVF.woff2` | `GET /assets/font.woff2` | `95,404 B` (`93.2 KiB`) | n/a (WOFF2) | Self-hosted variable font; `Cache-Control: public, max-age=31536000, immutable` |
 
-Total raw HTML across all three pages is `83,027 B` (`81.1 KiB`), enforced below `96 KiB` in `routes.rs` (`webui_csp_tests`). All precompressed assets are 100% static public markup with zero embedded secrets or CSRF tokens, keeping them immune to BREACH compression attacks.
+Total raw HTML across all three pages is `83,027 B` (`81.1 KiB`), and precompressed Gzip-9 totals `31,510 B` (`30.8 KiB`) with Brotli-11 smaller still. Current `webui_csp_tests` hard-cap raw HTML below `96 KiB`, while the WebUI size guideline targets `< 64 KiB` combined WebUI payload. All precompressed assets are 100% static public markup with zero embedded secrets or CSRF tokens, keeping them immune to BREACH compression attacks.
 
 ## Request & Strict SHA-256 CSP Flow
 
@@ -74,7 +74,7 @@ Protected by Argon2id password + RFC 6238 TOTP 2FA -> `__Host-cp_admin` `HttpOnl
 Before committing UI edits, keep these hard rules intact:
 - Keep all CSS inside the single `<style>` tag and all JS inside the single `<script>` tag.
 - Use `document.createElement` + `textContent` for dynamic rendering (never `innerHTML`, `style=`, or `onclick=`).
-- Keep total raw HTML across `checkout.html`, `link.html`, and `admin.html` strictly below `96 KiB`.
+- Keep combined WebUI payload strictly below `64 KiB` (review policy target; `webui_csp_tests` currently caps raw HTML below `96 KiB` for the existing 3-page bundle).
 - Check both Light default and Dark (`[data-t=d]`) plus RTL (`fa`, `ur`, `bal`) layout directions.
 
 ## Verification

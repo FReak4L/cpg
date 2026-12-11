@@ -8,15 +8,15 @@ Back to root: [`../README.md`](../README.md) | API & verification matrix: [`../d
 
 ```mermaid
 erDiagram
-    payment_links ||--o{ invoices : "starts"
-    invoices ||--o{ invoices : "parent_invoice_id"
+    payment_links |o--o{ invoices : "starts (optional)"
+    invoices |o--o{ invoices : "parent_invoice_id (optional)"
     invoices ||--o{ chain_txs : "receives"
     invoices ||--o{ ledger_entries : "books"
-    chain_txs ||--o{ ledger_entries : "evidences"
+    chain_txs |o--o{ ledger_entries : "evidences (optional)"
     invoices ||--o{ webhook_outbox : "emits"
     invoices ||--o{ risk_assessments : "screens"
     invoices ||--o| sweep_jobs : "queues"
-    sweep_batches ||--o{ sweep_jobs : "groups"
+    sweep_batches |o--o{ sweep_jobs : "groups (optional)"
     sweep_jobs ||--o{ sweep_attempts : "logs"
     sweep_jobs ||--o| sweep_fee_variance : "measures"
 
@@ -60,7 +60,7 @@ Standalone operational and threat-intel tables outside the FK graph above: `sche
 
 | File | `schema_migrations.version` | Summary |
 | --- | --- | --- |
-| [`0001_init.sql`](0001_init.sql) | `0001_init` | Core schema: `payment_links`, `invoices`, `chain_txs`, immutable `ledger_entries`, `webhook_outbox`, `chain_checkpoints`, immutable `audit_log`, `replay_nonces`, `admin_users`, `encrypted_rpc_endpoints`. |
+| [`0001_init.sql`](0001_init.sql) | *(detected via `invoices` table; not inserted in `schema_migrations`)* | Core schema: `payment_links`, `invoices`, `chain_txs`, immutable `ledger_entries`, `webhook_outbox`, `chain_checkpoints`, immutable `audit_log`, `replay_nonces`, `admin_users`, `encrypted_rpc_endpoints`. |
 | [`0002_v54_airlock_risk_antiphishing.sql`](0002_v54_airlock_risk_antiphishing.sql) | `0002_v54_airlock_risk_antiphishing` | Adds `schema_migrations`, Airlock HD isolation columns & `quarantined_aml_hold`, `aml_quarantine_escrow` ledger account, hardened `payment_links`, `hd_derivation_counters`, immutable `risk_assessments`, local threat-intel tables, `cex_allowlist`, `kyt_providers`. |
 | [`0003_order_context_image.sql`](0003_order_context_image.sql) | `0003_order_context_image` | Adds optional `invoices.order_context_image_url` (`<= 512` chars) for checkout Order Context card thumbnails. |
 | [`0004_email_receipt_sent_marker.sql`](0004_email_receipt_sent_marker.sql) | `0004_email_receipt_sent_marker` | Adds zero-PII receipt delivery timestamps `email_receipt_claimed_at` (120s lease) and `email_receipt_sent_at` on `invoices` (no email addresses stored). |
@@ -77,9 +77,9 @@ Standalone operational and threat-intel tables outside the FK graph above: `sche
 | `invoices_quarantine_never_sweepable_check` | `invoices` | Blocks any `quarantined_aml_hold` invoice from having `airlock_status` set to `clean_ready_to_sweep` or `swept_to_cold`. |
 | `invoices_swept_requires_tx_hash_check` | `invoices` | Requires a recorded `sweep_tx_hash` (`>= 16` chars) whenever `airlock_status = 'swept_to_cold'`. |
 | `idx_chain_txs_evm_tron_replay` / `_ton_replay` | `chain_txs` | CEX batch-safe replay protection unique on `(chain, tx_hash, log_index)` for EVM/TRON and `(chain, tx_hash, ton_lt, ton_msg_hash)` for TON. |
-| `canonical_sweep_address()` + `sweep_jobs_no_self_sweep_check` | `sweep_jobs` | Normalizes EVM lowercase, TRON Base58Check, and TON `<workchain>:<hex>` (decoding `EQ`/`UQ` Base64) to block self-sweep loops. |
+| `canonical_sweep_address()` + `sweep_jobs_no_self_sweep_check` | `sweep_jobs` | Normalizes EVM lowercase and TON `<workchain>:<hex>` (decoding `EQ`/`UQ` Base64) to block self-sweep loops. For TRON it trims whitespace only (so Base58 `T...` vs `41`-hex equivalents are not cross-normalized at SQL level; always use Base58). |
 | `trg_forbid_quarantined_sweep_job` | `sweep_jobs` | Locks the parent `invoices` row (`FOR KEY SHARE`), verifies settled + `clean_ready_to_sweep` status, and enforces exact `(chain, asset, source_address, derivation_index)` binding. |
-| `trg_abort_sweep_jobs_on_invoice_hold` | `invoices` -> `sweep_jobs` | Atomically transitions **pre-broadcast** sweep jobs only (`queued`, `prescreening`, `gas_funding`, `signing`) to `aborted_quarantine` or `cancelled_reorg` when an invoice is quarantined, burned, or reorg-held. Already-`broadcast` jobs are untouched. |
+| `trg_abort_sweep_jobs_on_invoice_hold` | `invoices` -> `sweep_jobs` | Atomically transitions visible **pre-broadcast** sweep jobs (`queued`, `prescreening`, `gas_funding`, `signing`) to `aborted_quarantine` or `cancelled_reorg` when an invoice is quarantined, burned, or reorg-held. Already-`broadcast` jobs are untouched, and any concurrent uncommitted insert is blocked/rechecked by `trg_forbid_quarantined_sweep_job` and the subsequent pre-sweep gate. |
 
 ## Domain Check Constraints Quick Reference
 

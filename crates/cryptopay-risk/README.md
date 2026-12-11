@@ -36,8 +36,8 @@ flowchart TD
 | Band | Score | `requires_quarantine()` | `is_clean_for_sweep()` | Operational action |
 | :--- | :--- | :--- | :--- | :--- |
 | `Green` | `0..=29` | `false` | `true` | Auto-settle, deliver order, mark Airlock `CleanReadyToSweep` |
-| `Yellow` | `30..=59` | `false` | `false` | Step-up finality/buyer verification; never silently enters sweep |
-| `Orange` | `60..=79` | `true` | `false` | Hold in `QuarantinedAmlHold`, alert admin, block auto-delivery |
+| `Yellow` | `30..=59` | `false` | `false` | Exact payment still settles as `confirmed` (emits `invoice.confirmed`), while Airlock stays `pending_screening` and blocks sweep until reviewed |
+| `Orange` | `60..=79` | `true` | `false` | Hold in `QuarantinedAmlHold`, set `airlock_status = 'quarantined_burned'` on post-payment verdict, alert admin, block auto-delivery |
 | `Red` | `80..=100` | `true` | `false` | Hard reject pre-screen or permanently burn Airlock child |
 
 ### Integer signal weights
