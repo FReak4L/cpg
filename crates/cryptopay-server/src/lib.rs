@@ -7,6 +7,7 @@
 //!   sanctions/freeze AML gate, MIT `ALTCHA` `PoW`, two-way anti-phishing, demand watcher & reorg monitor.
 //! - `#![forbid(unsafe_code)]` and `#![deny(clippy::float_arithmetic)]` inherited from workspace lints.
 
+pub mod auto_sweep;
 pub mod config;
 pub mod email_receipt;
 pub mod error;
