@@ -309,12 +309,107 @@ pub async fn admin_confirm_sweep(
     Json(payload): Json<ConfirmSweepRequest>,
 ) -> Result<Json<serde_json::Value>, ServerError> {
     let admin = require_admin_session(&state, &headers)?;
+    let tx_hash = payload.sweep_tx_hash.trim();
+    if !is_valid_sweep_tx_hash(tx_hash) {
+        return Err(ServerError::BadRequest(
+            "sweep_tx_hash must be a valid 64-hex EVM/TRON or 44-char base64 TON transaction hash",
+        ));
+    }
     let updated = repo::mark_invoices_swept_tx(
         &state.pool,
         &payload.invoice_ids,
-        &payload.sweep_tx_hash,
+        tx_hash,
         &admin,
     )
     .await?;
     Ok(Json(serde_json::json!({ "ok": true, "updated": updated })))
+}
+
+fn is_valid_sweep_tx_hash(raw: &str) -> bool {
+    if raw.bytes().any(|b| b.is_ascii_control() || b.is_ascii_whitespace()) {
+        return false;
+    }
+    let hex_body = raw
+        .strip_prefix("0x")
+        .or_else(|| raw.strip_prefix("0X"))
+        .unwrap_or(raw);
+    if hex_body.len() == 64 && hex_body.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return true;
+    }
+    // Base64 / URL-safe base64 TON 32-byte tx hash (43-44 chars)
+    (43..=44).contains(&raw.len())
+        && raw
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'+' | b'/' | b'-' | b'_' | b'='))
+}
+
+#[derive(Debug, Deserialize)]
+pub struct AdminInvoicesQuery {
+    pub status: Option<String>,
+    pub q: Option<String>,
+    pub limit: Option<i64>,
+}
+
+/// `GET /admin/api/invoices` — lists recent invoices for the Admin Console Ledger & Inspector.
+pub async fn admin_list_invoices(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    Query(q): Query<AdminInvoicesQuery>,
+) -> Result<Json<serde_json::Value>, ServerError> {
+    let _admin = require_admin_session(&state, &headers)?;
+    let invoices = repo::list_admin_invoices(
+        &state.pool,
+        q.status.as_deref(),
+        q.q.as_deref(),
+        q.limit.unwrap_or(100),
+    )
+    .await?;
+    Ok(Json(serde_json::json!({ "invoices": invoices })))
+}
+
+/// `GET /admin/api/webhooks` — lists recent webhook deliveries and status counts (`delivered`/`pending`/`dead_letter`).
+pub async fn admin_list_webhooks(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+) -> Result<Json<serde_json::Value>, ServerError> {
+    let _admin = require_admin_session(&state, &headers)?;
+    let (items, delivered, pending, dead_letter) = repo::list_admin_webhooks(&state.pool, 100).await?;
+    Ok(Json(serde_json::json!({
+        "counts": {
+            "delivered": delivered,
+            "pending": pending,
+            "dead_letter": dead_letter,
+        },
+        "webhooks": items,
+    })))
+}
+
+/// `POST /admin/api/webhooks/{id}/replay` — re-queues a DLQ/pending webhook for immediate retry.
+pub async fn admin_replay_webhook(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    Path(webhook_id): Path<i64>,
+) -> Result<Json<serde_json::Value>, ServerError> {
+    let admin = require_admin_session(&state, &headers)?;
+    repo::replay_webhook_outbox_tx(&state.pool, webhook_id, &admin).await?;
+    Ok(Json(serde_json::json!({ "ok": true, "replayed_id": webhook_id })))
+}
+
+/// `POST /admin/logout` — clears the `__Host-cp_admin` HttpOnly session cookie immediately.
+pub async fn admin_logout(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+) -> Result<Response, ServerError> {
+    let _ = require_admin_session(&state, &headers);
+    let mut resp = (
+        axum::http::StatusCode::OK,
+        Json(serde_json::json!({ "ok": true, "logged_out": true })),
+    )
+        .into_response();
+    if let Ok(hv) = header::HeaderValue::from_str(
+        "__Host-cp_admin=; Path=/; HttpOnly; Secure; SameSite=Strict; Max-Age=0",
+    ) {
+        resp.headers_mut().insert(header::SET_COOKIE, hv);
+    }
+    Ok(resp)
 }

@@ -1418,3 +1418,142 @@ pub fn compute_late_volatile_reprice_atomic(
         .checked_mul(10_000)?;
     Some(AtomicAmount(numerator.div_ceil(current_price_micros)))
 }
+
+/// Paginated Admin invoice ledger list (`GET /admin/api/invoices`).
+pub async fn list_admin_invoices(
+    pool: &PgPool,
+    status_filter: Option<&str>,
+    query: Option<&str>,
+    limit: i64,
+) -> Result<Vec<InvoiceRow>, ServerError> {
+    let cap = limit.clamp(1, 200);
+    let q_like = query
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(|s| format!("%{}%", s.replace('%', "\\%").replace('_', "\\_")));
+    let st = status_filter
+        .map(str::trim)
+        .filter(|s| !s.is_empty() && *s != "all");
+    let rows = sqlx::query(concat!(
+        "SELECT ",
+        crate::repo::invoice_cols!(),
+        " FROM invoices \
+         WHERE ($1::text IS NULL OR status = $1) \
+           AND ($2::text IS NULL OR id ILIKE $2 ESCAPE '\\' OR COALESCE(deposit_address,'') ILIKE $2 ESCAPE '\\' OR COALESCE(external_order_id,'') ILIKE $2 ESCAPE '\\') \
+         ORDER BY created_at DESC LIMIT $3"
+    ))
+    .bind(st)
+    .bind(q_like)
+    .bind(cap)
+    .fetch_all(pool)
+    .await?;
+    Ok(rows.iter().map(map_invoice_row).collect())
+}
+
+/// Outbox delivery row exposed to authenticated Admin Console (`GET /admin/api/webhooks`).
+#[derive(Debug, Clone, Serialize)]
+pub struct AdminWebhookItem {
+    pub id: i64,
+    pub event_id: String,
+    pub invoice_id: String,
+    pub event_type: String,
+    pub target_url: String,
+    pub status: String,
+    pub attempts: i32,
+    pub last_http_status: Option<i32>,
+    pub last_error: Option<String>,
+    pub payload_json: serde_json::Value,
+    pub created_at: String,
+    pub delivered_at: Option<String>,
+}
+
+/// Lists recent webhook outbox deliveries plus summary counters (`delivered`, `pending`, `dead_letter`).
+pub async fn list_admin_webhooks(
+    pool: &PgPool,
+    limit: i64,
+) -> Result<(Vec<AdminWebhookItem>, i64, i64, i64), ServerError> {
+    let cap = limit.clamp(1, 200);
+    let counts = sqlx::query(
+        "SELECT \
+            COUNT(*) FILTER (WHERE status = 'delivered') AS delivered, \
+            COUNT(*) FILTER (WHERE status = 'pending') AS pending, \
+            COUNT(*) FILTER (WHERE status = 'dead_letter') AS dead_letter \
+         FROM webhook_outbox",
+    )
+    .fetch_one(pool)
+    .await?;
+    let rows = sqlx::query(
+        "SELECT id, event_id, invoice_id, event_type, target_url, status, attempts, \
+                last_http_status, last_error, payload_json, created_at, delivered_at \
+         FROM webhook_outbox ORDER BY id DESC LIMIT $1",
+    )
+    .bind(cap)
+    .fetch_all(pool)
+    .await?;
+    let items = rows
+        .into_iter()
+        .map(|r| AdminWebhookItem {
+            id: r.get("id"),
+            event_id: r.get("event_id"),
+            invoice_id: r.get("invoice_id"),
+            event_type: r.get("event_type"),
+            target_url: r.get("target_url"),
+            status: r.get("status"),
+            attempts: r.get("attempts"),
+            last_http_status: r.get("last_http_status"),
+            last_error: r.get("last_error"),
+            payload_json: r.get("payload_json"),
+            created_at: r
+                .get::<OffsetDateTime, _>("created_at")
+                .format(&Rfc3339)
+                .unwrap_or_default(),
+            delivered_at: r
+                .get::<Option<OffsetDateTime>, _>("delivered_at")
+                .and_then(|t| t.format(&Rfc3339).ok()),
+        })
+        .collect();
+    Ok((
+        items,
+        counts.get("delivered"),
+        counts.get("pending"),
+        counts.get("dead_letter"),
+    ))
+}
+
+/// Re-queues a `dead_letter` (or failed/pending) webhook for immediate delivery with an audit log entry.
+pub async fn replay_webhook_outbox_tx(
+    pool: &PgPool,
+    webhook_id: i64,
+    actor: &str,
+) -> Result<(), ServerError> {
+    let mut tx = pool.begin().await?;
+    let res = sqlx::query(
+        "UPDATE webhook_outbox \
+         SET status = 'pending', attempts = 0, next_attempt_at = NOW(), last_error = NULL \
+         WHERE id = $1 AND status IN ('dead_letter', 'pending')",
+    )
+    .bind(webhook_id)
+    .execute(&mut *tx)
+    .await?;
+    if res.rows_affected() == 0 {
+        return Err(ServerError::NotFound);
+    }
+    append_audit_log_tx(
+        &mut tx,
+        actor,
+        "webhook.replay",
+        &webhook_id.to_string(),
+        &serde_json::json!({ "replayed": true }),
+    )
+    .await?;
+    tx.commit().await?;
+    Ok(())
+}
+
+/// Prunes expired replay nonces older than 2 hours so `replay_nonces` stays bounded forever.
+pub async fn prune_expired_replay_nonces(pool: &PgPool) -> Result<u64, ServerError> {
+    let res = sqlx::query("DELETE FROM replay_nonces WHERE created_at < NOW() - INTERVAL '2 hours'")
+        .execute(pool)
+        .await?;
+    Ok(res.rows_affected())
+}
