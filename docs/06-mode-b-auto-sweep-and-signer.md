@@ -1,4 +1,4 @@
-# 06 — Dual-Mode Airlock Auto-Sweep, Isolated Signer & Gas Station
+# 06: Dual-Mode Airlock Auto-Sweep, Isolated Signer & Gas Station
 
 Operational and security guide for `cpg`'s **Dual-Mode Airlock** architecture (`Mode A` default offline signed manifests vs `Mode B` opt-in pre-sweep queue worker + isolated loopback `cryptopay-signer` daemon + pure-integer EVM/TRON/TON Gas Station).
 
@@ -11,8 +11,8 @@ Operational and security guide for `cpg`'s **Dual-Mode Airlock** architecture (`
 | Activation | Default (`CRYPTOPAY_AUTO_SWEEP_ENABLED=false`) | Explicit opt-in (`CRYPTOPAY_AUTO_SWEEP_ENABLED=true`) |
 | Hot keys inside `cryptopay-server` | **Zero** | **Zero** (enforced in CI: `test ! -e /app/cryptopay-signer`) |
 | Cold Vault custody | Air-gapped offline hardware/CLI | Air-gapped offline Cold Vault (sweep destinations cryptographically pinned) |
-| Sweep workflow | Export signed `GET /admin/api/sweep-manifest` -> verify offline -> sweep manually | Pre-sweep queue worker (`queued -> prescreening -> signing`) + isolated loopback `cryptopay-signer` |
-| Zero-taint enforcement | Rust FSM + PG16 `invoices_quarantine_never_sweepable_check` | Rust + PG16 `trg_forbid_quarantined_sweep_job` (`FOR KEY SHARE`) + `trg_abort_sweep_jobs_on_invoice_hold` |
+| Sweep workflow | Export signed `GET /admin/api/sweep-manifest` -> verify offline -> sweep manually | Pre-sweep queue worker (`queued -> prescreening -> signing` in PG16) + external dispatcher calling loopback `cryptopay-signer` (server-to-signer HTTP dispatch not wired yet) |
+| Zero-taint enforcement | Rust FSM + PG16 `invoices_quarantine_never_sweepable_check` | Rust + PG16 `trg_forbid_quarantined_sweep_job` (`FOR KEY SHARE`) + `trg_abort_sweep_jobs_on_invoice_hold` (disarms pre-broadcast jobs only) |
 
 ---
 
@@ -22,7 +22,7 @@ Operational and security guide for `cpg`'s **Dual-Mode Airlock** architecture (`
 flowchart LR
   S["cryptopay-server\n(Watch-Only, 0 Hot Keys)"] -->|"Producer + SKIP LOCKED\nSecondary KYT + Reorg Check"| PG[("PostgreSQL 16\nsweep_jobs + sweep_attempts\n+ gas_tank_wallets")]
   S -.->|"Mode A (Default)\nSigned Manifest"| OFF["Offline Hardware Wallet\n(verify-sweep-manifest)"]
-  S -->|"Mode B Loopback Only\n(127.0.0.1:8099)"| SIG["Isolated cryptopay-signer\n(Verified wallets.toml.sig\n+ Persistent 24h Gas Ledger)"]
+  PG -.->|"Mode B: signing jobs\n(external dispatcher -> 127.0.0.1:8099)"| SIG["Isolated cryptopay-signer\n(Verified wallets.toml.sig\n+ Persistent 24h Gas Ledger)"]
   SIG -->|"Destination-Pinned\nEVM / TRON / TON v4R2"| COLD["[active] Cold Vault"]
   SIG -->|"Capped GasTopUp\n(Gas Tank Key Only)"| AIR["Verified [airlock] Child"]
 ```
@@ -42,13 +42,19 @@ flowchart LR
    - Every loaded secp256k1 scalar is eagerly validated before `/healthz` reports ready.
 4. **Cryptographic Destination Pinning & Anti-Fee-Burn (`CWE-1284`):**
    - **EVM (EIP-1559):** Rejects payloads `> 2 KiB` pre-RLP, non-empty `access_list`, contract creation, arbitrary calldata (`approve`, `transferFrom`, etc.), gas limits `< 25,000` on ERC-20 `transfer(address,uint256)` (`0xa9059cbb`), and fees exceeding per-chain `max_fee_per_gas` or worst-case native fee ceilings. Only allowlisted USDT/USDC contracts and `[active]` Cold Vault recipients pass.
-   - **TRON:** Parses raw `Transaction.raw` protobuf directly (no blind-hash signing), requires positive `i64` amounts, verifies `expected_tx_id`, and pins recipients to `[active]` Cold Vault (or verified `[airlock]` child for capped `GasTopUp`).
+   - **TRON:** Parses raw `Transaction.raw` protobuf directly (no blind-hash signing), requires positive `i64` amounts, and pins recipients to `[active]` Cold Vault (or verified `[airlock]` child for capped `GasTopUp`). `expected_tx_id_hex` on `POST /v1/sign/tron` is **optional** (`Option<String>`): callers must supply it to enforce expected TXID matching.
    - **TON (Wallet v4R2):** Builds canonical TL-B `MessageRelaxed` (`int_msg_info$0`) and TEP-74 Jetton body cell hashes (bit-for-bit verified against `@ton/core` and `@ton/ton`), requires bounded `send_mode = 3` and pinned `response_destination` for Jetton sweeps, and reserves `send_mode = 160` (`128 + 32` carry-all + destroy) strictly for native TON rent-reclaiming sweeps.
 5. **Cross-Restart Persistent Sliding 24h `GasTopUp` Ledger (`CWE-799`, `CWE-863`):**
    - Tracks per-chain reservations in an O(1) amortized sliding 24-hour window (`MAX_GAS_RESERVATIONS_PER_CHAIN = 4096`) with per-entry expiry (blocking 2x window-boundary double-spend).
    - Persists reservations atomically (`tmp + sync_all + rename`) to `CRYPTOPAY_SIGNER_GAS_LEDGER_PATH` (default `signer-gas-ledger.json`) BEFORE releasing any signature, and restores unexpired entries on startup.
 
 ### Running `cryptopay-signer`
+
+`cryptopay-signer` writes the gas ledger file directly and does **not** auto-create parent directories. Create the ledger directory first before launching:
+
+```bash
+sudo install -d -o <signer-user> /var/lib/cryptopay-signer
+```
 
 ```bash
 CRYPTOPAY_ROOT_PUBKEY_HEX="<64-hex-root-pubkey>" \
@@ -73,14 +79,16 @@ HTTP endpoints (loopback only, `16 KiB` body cap):
 
 ## 4. Mode B Pre-Sweep Queue Worker & Safety Bounds (`auto_sweep.rs`)
 
-When `CRYPTOPAY_AUTO_SWEEP_ENABLED=true`, `cryptopay-server` starts background worker #8 (`run_auto_sweep_tick_once` every 30s). It discovers eligible parent `clean_ready_to_sweep` invoices (`parent_invoice_id IS NULL` using keyset cursor pagination up to 512/tick), enforces all pre-sweep gates, and advances strictly `Green` jobs to `signing` for isolated `cryptopay-signer` handoff.
+When `CRYPTOPAY_AUTO_SWEEP_ENABLED=true`, `cryptopay-server` starts background worker #8 (`run_auto_sweep_tick_once` every 30s). It discovers eligible parent `clean_ready_to_sweep` invoices (`parent_invoice_id IS NULL` using keyset cursor pagination up to 512/tick), runs Secondary KYT + canonicality checks, and advances strictly `Green` jobs to `signing` in PostgreSQL.
+
+> **Current Mode B status:** Automatic HTTP dispatch from `cryptopay-server` to `cryptopay-signer` is **not wired yet** (`CRYPTOPAY_SIGNER_URL` is parsed and logged only). Keep **Mode A** offline signed manifests in production, or run an external dispatcher that claims `signing` jobs from PostgreSQL and calls `cryptopay-signer` over loopback.
 
 ### Environment Variables & Hard Safety Clamps
 
 | Env Variable | Default | Hard Safety Clamp | Purpose |
 | --- | --- | --- | --- |
 | `CRYPTOPAY_AUTO_SWEEP_ENABLED` | `false` | Boolean | `false` = Mode A offline manifest only |
-| `CRYPTOPAY_SIGNER_URL` | unset | Loopback URL | Optional isolated `cryptopay-signer` endpoint |
+| `CRYPTOPAY_SIGNER_URL` | unset | Loopback URL | Reserved for isolated `cryptopay-signer` endpoint (parsed/logged only; HTTP dispatch not wired yet) |
 | `CRYPTOPAY_AUTO_SWEEP_SOAK_SECS` | `900` (15m) | `900..=86_400` | Post-finality soak floor (also enforced directly in Rust on enqueue) |
 | `CRYPTOPAY_AUTO_SWEEP_MAX_GAS_BPS` | `500` (5.00%) | `10..=500` | Pure-integer ceiling EV gas drag cap |
 | `CRYPTOPAY_AUTO_SWEEP_MAX_RBF_BUMPS` | `5` | `1..=10` | Max `+15%` integer RBF fee bumps per job |
@@ -91,7 +99,7 @@ When `CRYPTOPAY_AUTO_SWEEP_ENABLED=true`, `cryptopay-server` starts background w
 - **Recoverable Expiring Leases:** `prescreening` claims carry a 5-minute microsecond fencing lease (`next_retry_at`); crashed claims are reclaimed automatically and stale/expired workers are rejected.
 - **Delta Top-Up & Secondary KYT Gate:** Re-screens every non-reorged transfer across both the parent invoice and any Delta Top-Up child invoices, re-verifies exact transfer-set equality under lock, and re-validates on-chain block canonicality via 2-of-N hash-agreement quorum (`cryptopay-chains/src/reorg.rs`).
   - `Orange`/`Red` late hit: burns Airlock child (`quarantined_burned`), writes `risk_assessments`, appends `audit_log`, queues `invoice.quarantined_aml` webhook, and sets `aborted_quarantine`.
-  - `Yellow`: holds the job out of automatic sweeps (`yellow_manual_review_hold:*`) without burning the invoice until released via `release_manual_review_sweep_job` (which re-checks the 24h chain velocity cap).
+  - `Yellow`: holds the job out of automatic sweeps (`yellow_manual_review_hold:*`) without burning the invoice until released via `release_manual_review_sweep_job` (which re-checks the 24h chain velocity cap). Note: `release_manual_review_sweep_job` is currently a Rust library helper in `crates/cryptopay-server/src/auto_sweep.rs` with **no HTTP admin endpoint exposed yet**.
   - `Green`: advances to `signing` only if the fenced active-lease update affects exactly 1 row.
 - **Idempotent Nonce & RBF:** `allocate_nonce_and_record_intent` reuses committed `intent_recorded` attempts idempotently and rejects non-`signing` jobs; `prepare_rbf_bump` resumes pending `intent_recorded`/`signed` replacements without prematurely marking prior broadcasts `replaced_rbf` until `confirm_rbf_broadcast` commits (and acknowledges exact replays idempotently).
 

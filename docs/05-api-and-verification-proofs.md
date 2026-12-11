@@ -1,4 +1,4 @@
-# 05 — HTTP API Reference, FSM Mapping, Schema & Verification Proofs
+# 05: HTTP API Reference, FSM Mapping, Schema & Verification Proofs
 
 Complete source-verified HTTP contract, invoice state machine, PostgreSQL schema invariants, and reproducible verification commands.
 
@@ -54,7 +54,7 @@ Authenticated via `__Host-cp_admin=<PASETO v4.public>` (`HttpOnly; Secure; SameS
 | `POST` | `/admin/login` | Body: `{"username":"...","password":"...","totp_code":"123456"}` -> Argon2id (`Semaphore(1)` + dummy constant-time guard) + RFC 6238 monotonic TOTP -> sets `__Host-cp_admin` |
 | `POST` | `/admin/logout` | Clears `__Host-cp_admin` cookie immediately (`Max-Age=0`) |
 | `GET` | `/admin/api/overview` | Returns admin username, `merchant_id`, DB overview counts, merchant trust profile, live rail fees, and oracle quotes |
-| `GET` | `/admin/api/invoices` | Paginated, filterable ledger search (`?status=&q=&limit=`) for the Admin Invoices view |
+| `GET` | `/admin/api/invoices` | Filterable invoice list (`?status=&q=&limit=`) matching `status` and `q` (`id`, `deposit_address`, `external_order_id`); returns at most `200` newest rows (`limit` clamped `1..=200`, default `100`, no cursor/offset pagination) |
 | `GET` | `/admin/api/gas-station` | Returns Mode A/B status, clamped safety limits (`soak >= 900s`, `max_gas_bps <= 500`), `gas_tank_wallets` balances (zero-float formatted), and live `sweep_jobs` counts |
 | `GET` | `/admin/api/webhooks` | Returns webhook delivery & outbox DLQ counters plus recent outbox rows |
 | `POST` | `/admin/api/webhooks/{id}/replay` | Re-queues a failed or `dead_letter` webhook outbox entry for immediate redelivery |
@@ -84,7 +84,7 @@ Verified in `crates/cryptopay-types/src/fsm.rs` (`InvoiceState::to_accsell_outco
 | `detected_unconfirmed`, `confirming`, `late_payment_detected` | Yes (except `late_payment_detected`) | `paid_awaiting_verification` | Payment stays `Pending`; verify-retry tracks it |
 | `confirmed`, `overpaid` | No | `verified_money` | Verified via `PASETO v4` receipt + locked `Quote` -> **Order Paid / Delivered** |
 | `underpaid` | No | `amount_mismatch` | Keeps pending; delta top-up child invoice handles remaining balance |
-| `reorged_hold`, `quarantined_aml_hold` | No | `unresolved` | **Held for manual review** — never auto-delivered |
+| `reorged_hold`, `quarantined_aml_hold` | No | `unresolved` | **Held for manual review:** never auto-delivered |
 | `expired` (`now < late_grace_until`, 24h) | No | `currently_unpaid` | **Zero-Fund-Loss Grace Invariant:** keeps Accsell payment recoverable for late CEX withdrawals |
 | `expired` (`now >= late_grace_until`) | No | `cannot_collect` | Safely transitions Accsell payment to `Failed` |
 
@@ -94,7 +94,7 @@ Applied automatically from `migrations/0001_init.sql` through `migrations/0006_a
 
 - **Core Tables:** `payment_links`, `invoices`, `chain_txs`, `ledger_entries`, `webhook_outbox`, `chain_checkpoints`, `audit_log`, `replay_nonces`, `admin_users`, `encrypted_rpc_endpoints`.
 - **v5.4 Tables:** `schema_migrations`, `hd_derivation_counters`, `risk_assessments`, `threat_addresses`, `threat_domains`, `threat_ip_cidrs` (`GIST inet_ops`), `cex_allowlist`, `threat_feed_sync_state`, `kyt_providers`.
-- **Mode B Auto-Sweep & Gas Station Tables (`0006`):** `gas_tank_wallets`, `sweep_batches`, `sweep_jobs`, `sweep_attempts`, `sweep_fee_variance`, plus `canonical_sweep_address()`, `trg_forbid_quarantined_sweep_job` (`FOR KEY SHARE` zero-taint + source/rail/derivation binding), and `trg_abort_sweep_jobs_on_invoice_hold` (auto-disarms active sweeps on quarantine/burn/reorg in any commit order).
+- **Mode B Auto-Sweep & Gas Station Tables (`0006`):** `gas_tank_wallets`, `sweep_batches`, `sweep_jobs`, `sweep_attempts`, `sweep_fee_variance`, plus `canonical_sweep_address()`, `trg_forbid_quarantined_sweep_job` (`FOR KEY SHARE` zero-taint + source/rail/derivation binding), and `trg_abort_sweep_jobs_on_invoice_hold` (auto-disarms **pre-broadcast** sweep jobs only: `queued`, `prescreening`, `gas_funding`, and `signing` on quarantine/burn/reorg in any commit order; already-`broadcast` jobs are untouched).
 - **Append-Only Triggers (`forbid_immutable_mutation`):** Block `UPDATE` and `DELETE` on `ledger_entries`, `audit_log`, and `risk_assessments`.
 - **Database Concurrency & Safety Constraints:**
   - `idx_active_amount_slot`: Impossible for two active invoices on `(chain, asset, deposit_address)` to share the same `expected_atomic`.
