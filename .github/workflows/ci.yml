@@ -92,6 +92,7 @@ jobs:
           DATABASE_URL: postgres://postgres:cryptopay_ci_password@127.0.0.1:5432/cryptopay_e2e
         run: |
           cargo test -p cryptopay-server --test server_e2e --test v54_security_e2e -- --ignored --test-threads=1
+          cargo test -p cryptopay-server --test airlock_stress_e2e -- --test-threads=1
 
   docker-build-check:
     name: Runtime Container & Airlock Binary Isolation Check
