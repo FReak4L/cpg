@@ -58,8 +58,11 @@ pub const EMAIL_RECEIPT_MARKER_MIGRATION_SQL: &str =
 /// Embedded v0.1.4 micro-slots, renew cap & 7-chain scan cursor migration (`migrations/0005_v014_micro_slots_and_cursors.sql`).
 pub const V014_MIGRATION_SQL: &str =
     include_str!("../../../migrations/0005_v014_micro_slots_and_cursors.sql");
+/// Embedded Wave 4 Airlock Auto-Sweep & Gas Station migration (`migrations/0006_auto_sweep_and_gas_station.sql`).
+pub const AUTO_SWEEP_MIGRATION_SQL: &str =
+    include_str!("../../../migrations/0006_auto_sweep_and_gas_station.sql");
 
-/// Applies migrations `0001` through `0005` idempotently via `schema_migrations`.
+/// Applies migrations `0001` through `0006` idempotently via `schema_migrations`.
 pub async fn ensure_schema(pool: &PgPool) -> Result<(), ServerError> {
     let has_invoices: bool = sqlx::query_scalar(
         "SELECT EXISTS (SELECT 1 FROM information_schema.tables WHERE table_schema = 'public' AND table_name = 'invoices')",
@@ -113,6 +116,16 @@ pub async fn ensure_schema(pool: &PgPool) -> Result<(), ServerError> {
     .await?;
     if !v014_applied {
         sqlx::raw_sql(V014_MIGRATION_SQL).execute(pool).await?;
+    }
+    let auto_sweep_applied: bool = sqlx::query_scalar(
+        "SELECT EXISTS (SELECT 1 FROM schema_migrations WHERE version = '0006_auto_sweep_and_gas_station')",
+    )
+    .fetch_one(pool)
+    .await?;
+    if !auto_sweep_applied {
+        sqlx::raw_sql(AUTO_SWEEP_MIGRATION_SQL)
+            .execute(pool)
+            .await?;
     }
     Ok(())
 }
