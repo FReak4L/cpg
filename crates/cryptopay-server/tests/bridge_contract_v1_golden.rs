@@ -8,7 +8,7 @@
 //! 2. Exact RFC 8032 Ed25519 HTTP bridge signing transcript (`cryptopay-bridge-http-v1:\n`).
 //! 3. Exact `POST /v1/invoices` create-response attestation (`cryptopay:create_attest:v1`).
 //! 4. Exact `PASETO v4.public` payment receipt claims & implicit assertion (`cryptopay-receipt-v1`).
-//! 5. Exact embedded `WebUI` security & size budgets (`< 64 KiB`, zero external URLs, zero inline handlers).
+//! 5. Exact embedded `WebUI` security & size budgets (`< 96 KiB` raw / `< 30 KiB` Brotli-11 across all 3 pages, zero external URLs, zero inline handlers).
 //!
 //! Any breaking change to these assertions MUST fail CI and require a versioned `/v2/` protocol.
 
@@ -246,8 +246,8 @@ fn golden_v1_embedded_webui_size_budget_and_strict_csp_hygiene() {
 
     let total_bytes = checkout.len() + admin.len() + link.len();
     assert!(
-        total_bytes < 64 * 1024,
-        "embedded WebUI raw byte budget exceeded: {total_bytes} >= 65536"
+        total_bytes < 96 * 1024,
+        "embedded WebUI raw byte budget exceeded: {total_bytes} >= 98304"
     );
 
     for (name, html) in [

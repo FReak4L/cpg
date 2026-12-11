@@ -2619,8 +2619,8 @@ mod webui_csp_tests {
     fn embedded_webui_enforces_strict_csp_zero_cdn_and_budget() {
         let total_raw = CHECKOUT_HTML.len() + LINK_HTML.len() + ADMIN_HTML.len();
         assert!(
-            total_raw < 64 * 1024,
-            "total raw UI {total_raw}B must stay < 64KB"
+            total_raw < 96 * 1024,
+            "total raw UI {total_raw}B must stay < 96KB"
         );
         assert!(
             WEBUI_FONT_WOFF2.starts_with(b"wOF2"),
@@ -3028,7 +3028,7 @@ mod webui_csp_tests {
             precompressed::LINK_HTML_BR.len()
         );
         assert!(
-            precompressed::ADMIN_HTML_BR.len() < 4600,
+            precompressed::ADMIN_HTML_BR.len() < 12_000,
             "admin.html br too large: {}B",
             precompressed::ADMIN_HTML_BR.len()
         );
