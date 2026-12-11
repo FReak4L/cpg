@@ -315,18 +315,16 @@ pub async fn admin_confirm_sweep(
             "sweep_tx_hash must be a valid 64-hex EVM/TRON or 44-char base64 TON transaction hash",
         ));
     }
-    let updated = repo::mark_invoices_swept_tx(
-        &state.pool,
-        &payload.invoice_ids,
-        tx_hash,
-        &admin,
-    )
-    .await?;
+    let updated =
+        repo::mark_invoices_swept_tx(&state.pool, &payload.invoice_ids, tx_hash, &admin).await?;
     Ok(Json(serde_json::json!({ "ok": true, "updated": updated })))
 }
 
 fn is_valid_sweep_tx_hash(raw: &str) -> bool {
-    if raw.bytes().any(|b| b.is_ascii_control() || b.is_ascii_whitespace()) {
+    if raw
+        .bytes()
+        .any(|b| b.is_ascii_control() || b.is_ascii_whitespace())
+    {
         return false;
     }
     let hex_body = raw
@@ -373,7 +371,8 @@ pub async fn admin_list_webhooks(
     headers: HeaderMap,
 ) -> Result<Json<serde_json::Value>, ServerError> {
     let _admin = require_admin_session(&state, &headers)?;
-    let (items, delivered, pending, dead_letter) = repo::list_admin_webhooks(&state.pool, 100).await?;
+    let (items, delivered, pending, dead_letter) =
+        repo::list_admin_webhooks(&state.pool, 100).await?;
     Ok(Json(serde_json::json!({
         "counts": {
             "delivered": delivered,
@@ -392,10 +391,12 @@ pub async fn admin_replay_webhook(
 ) -> Result<Json<serde_json::Value>, ServerError> {
     let admin = require_admin_session(&state, &headers)?;
     repo::replay_webhook_outbox_tx(&state.pool, webhook_id, &admin).await?;
-    Ok(Json(serde_json::json!({ "ok": true, "replayed_id": webhook_id })))
+    Ok(Json(
+        serde_json::json!({ "ok": true, "replayed_id": webhook_id }),
+    ))
 }
 
-/// `POST /admin/logout` — clears the `__Host-cp_admin` HttpOnly session cookie immediately.
+/// `POST /admin/logout` — clears the `__Host-cp_admin` `HttpOnly` session cookie immediately.
 pub async fn admin_logout(
     State(state): State<Arc<AppState>>,
     headers: HeaderMap,

@@ -1666,7 +1666,8 @@ pub async fn save_customer_metadata(
         serde_json::to_value(envelope).map_err(|_| ServerError::BadRequest("bad envelope"))?;
     let res = sqlx::query(
         "UPDATE invoices SET customer_metadata_envelope = $2, updated_at = NOW() \
-         WHERE id = $1 AND status IN ('created', 'awaiting_payment', 'underpaid')",
+         WHERE id = $1 AND status IN ('created', 'awaiting_payment', 'underpaid') \
+           AND customer_metadata_envelope IS NULL",
     )
     .bind(invoice_id)
     .bind(val)
