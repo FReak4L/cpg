@@ -1640,3 +1640,248 @@ async fn gate_6_to_11_delta_parent_fx_slippage_watchers_reorg_timing_p99_and_web
         }
     }
 }
+
+#[tokio::test]
+#[ignore = "requires live PostgreSQL 16 (DATABASE_URL)"]
+async fn gate_99_post_settlement_taint_reclassification_manual_review_and_xpub_isolation() {
+    let pool = connect_and_reset_db().await;
+    let h = build_v54_harness(pool.clone(), vec![]).await;
+    let client = reqwest::Client::new();
+
+    // --- Proof C5: WalletRegistry::airlock_hd_xpub NEVER falls back to [active] Cold Vault xpub ---
+    let cold_only_toml = format!(
+        r#"
+version = 2
+merchant_id = "c5-test"
+metadata_x25519_pubkey_hex = "{}"
+[active]
+evm_addresses = ["{COLD_VAULT_EVM}"]
+evm_xpub = "{AIRLOCK_EVM_XPUB}"
+tron_addresses = ["{COLD_VAULT_TRON}"]
+"#,
+        hex::encode(X25519PublicKey::from(&X25519StaticSecret::from([0x77_u8; 32])).to_bytes())
+    );
+    let root_sk = SigningKey::from_bytes(&[0x55_u8; 32]);
+    let sig = sign_wallet_manifest(&root_sk, cold_only_toml.as_bytes());
+    let reg = WalletRegistry::load_verified(
+        &root_sk.verifying_key().to_bytes(),
+        cold_only_toml.as_bytes(),
+        &sig,
+    )
+    .expect("valid manifest");
+    assert!(
+        reg.airlock_hd_xpub(Chain::Base).is_none(),
+        "airlock_hd_xpub must NEVER fall back to active Cold Vault xpub"
+    );
+
+    // --- Proof C1: Post-settlement late tainted deposit on unswept HD Airlock address ---
+    let create_resp = bridge_post(
+        &client,
+        &h,
+        "/v1/invoices",
+        &json!({
+            "external_order_id": "ord-c1-post-taint",
+            "usd_cents": 1_000,
+            "chain": "base",
+            "asset": "USDC"
+        }),
+    )
+    .await;
+    assert_eq!(create_resp.status(), reqwest::StatusCode::CREATED);
+    let inv_json: Value = create_resp.json().await.unwrap();
+    let inv_id = inv_json["id"].as_str().unwrap().to_owned();
+    let snap: Value = client
+        .get(format!("{}/v1/checkout/{inv_id}", h.base_url))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let dep_addr = snap["deposit_address"].as_str().unwrap().to_owned();
+    let expected_atomic: u128 = snap["expected_atomic"].as_str().unwrap().parse().unwrap();
+
+    // 1. Clean deposit settles invoice to confirmed + clean_ready_to_sweep
+    let now = OffsetDateTime::now_utc().unix_timestamp();
+    let clean_tx = format!("0x{}", "d1".repeat(32));
+    h.txs.write().await.insert(
+        clean_tx.clone(),
+        MockTxEntry {
+            from: CLEAN_SENDER.to_owned(),
+            to: dep_addr.clone(),
+            contract: Some(BASE_USDC_CONTRACT.to_owned()),
+            amount_atomic: expected_atomic,
+            block_ts_unix: now + 5,
+        },
+    );
+    let sub1 = client
+        .post(format!("{}/v1/checkout/{inv_id}/txid", h.base_url))
+        .json(&json!({ "tx_hash": clean_tx }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(sub1.status(), reqwest::StatusCode::OK);
+    let inv_clean = repo::get_invoice_by_id(&pool, &inv_id)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(inv_clean.status, "confirmed");
+    assert_eq!(inv_clean.airlock_status, "clean_ready_to_sweep");
+
+    // Unswept HD Airlock invoice MUST remain in `list_active_watch_invoices`!
+    let watched = repo::list_active_watch_invoices(&pool).await.unwrap();
+    assert!(
+        watched.iter().any(|w| w.id == inv_id),
+        "unswept clean_ready_to_sweep HD Airlock invoice must still be watched for late taint"
+    );
+
+    // 2. Late tainted deposit from SANCTIONED_SENDER hits the unswept Airlock address!
+    let dirty_tx = format!("0x{}", "d2".repeat(32));
+    let dirty_amt = 2_000_000_u128;
+    h.txs.write().await.insert(
+        dirty_tx.clone(),
+        MockTxEntry {
+            from: SANCTIONED_SENDER.to_owned(),
+            to: dep_addr.clone(),
+            contract: Some(BASE_USDC_CONTRACT.to_owned()),
+            amount_atomic: dirty_amt,
+            block_ts_unix: now + 10,
+        },
+    );
+    let sub2 = client
+        .post(format!("{}/v1/checkout/{inv_id}/txid", h.base_url))
+        .json(&json!({ "tx_hash": dirty_tx }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(sub2.status(), reqwest::StatusCode::OK);
+
+    let inv_tainted = repo::get_invoice_by_id(&pool, &inv_id)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(inv_tainted.status, "quarantined_aml_hold");
+    assert_eq!(inv_tainted.airlock_status, "quarantined_burned");
+
+    // Net `merchant_cold_treasury` MUST be reclassified down to 0, while `aml_quarantine_escrow` holds full balance!
+    let net_treasury: String = sqlx::query_scalar(
+        "SELECT COALESCE(SUM(CASE WHEN direction = 'credit' THEN amount_atomic ELSE -amount_atomic END), 0)::text \
+         FROM ledger_entries WHERE invoice_id = $1 AND account = 'merchant_cold_treasury'",
+    )
+    .bind(&inv_id)
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    assert_eq!(
+        net_treasury, "0",
+        "tainted invoice must have 0 net merchant_cold_treasury"
+    );
+
+    let sweep_list = repo::list_clean_sweep_candidates(&pool).await.unwrap();
+    assert!(
+        !sweep_list.iter().any(|c| c.invoice_id == inv_id),
+        "post-settlement tainted invoice must NEVER appear in clean sweep candidates"
+    );
+
+    // --- Proof C4: Soft quarantine approve_clean records manual_review row & never double-credits ---
+    let create_soft = bridge_post(
+        &client,
+        &h,
+        "/v1/invoices",
+        &json!({
+            "external_order_id": "ord-c4-soft-approve",
+            "usd_cents": 1_000,
+            "chain": "base",
+            "asset": "USDC"
+        }),
+    )
+    .await;
+    assert_eq!(create_soft.status(), reqwest::StatusCode::CREATED);
+    let soft_json: Value = create_soft.json().await.unwrap();
+    let soft_id = soft_json["id"].as_str().unwrap().to_owned();
+    let soft_snap: Value = client
+        .get(format!("{}/v1/checkout/{soft_id}", h.base_url))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let soft_addr = soft_snap["deposit_address"].as_str().unwrap().to_owned();
+    let soft_exp: u128 = soft_snap["expected_atomic"]
+        .as_str()
+        .unwrap()
+        .parse()
+        .unwrap();
+    let soft_tx = format!("0x{}", "d3".repeat(32));
+    let soft_verdict = cryptopay_risk::RiskVerdict {
+        score: 65,
+        band: cryptopay_risk::RiskBand::Orange,
+        hard_veto: false,
+        reasons: vec!["onchain_screening_unavailable_fail_safe".to_owned()],
+    };
+    let transfer = repo::IncomingSettlement {
+        chain: Chain::Base,
+        asset: Asset::Usdc,
+        tx_hash: soft_tx,
+        log_index: 0,
+        block_number: 100,
+        block_hash: CANONICAL_BLOCK_HASH.to_owned(),
+        from_address: Some(CLEAN_SENDER.to_owned()),
+        to_address: soft_addr,
+        amount_atomic: cryptopay_types::AtomicAmount(soft_exp),
+        ton_lt: None,
+        ton_msg_hash: None,
+        block_timestamp: OffsetDateTime::now_utc(),
+        contract_address: Some(BASE_USDC_CONTRACT.to_owned()),
+        quorum_providers: vec!["mock1".to_owned(), "mock2".to_owned()],
+    };
+    let _ = repo::settle_transfer_with_risk_tx(
+        &pool,
+        &h.state.keys,
+        &soft_id,
+        &transfer,
+        &soft_verdict,
+        &["test_outage".to_owned()],
+        None,
+    )
+    .await
+    .unwrap();
+    let approved = repo::decide_quarantined_invoice_tx(
+        &pool,
+        &h.state.keys,
+        &soft_id,
+        "approve_clean",
+        "verified_false_positive_outage",
+        "admin_e2e",
+    )
+    .await
+    .unwrap();
+    assert_eq!(approved.status, "confirmed");
+    assert_eq!(approved.airlock_status, "clean_ready_to_sweep");
+
+    let manual_rows: i64 = sqlx::query_scalar(
+        "SELECT COUNT(*) FROM risk_assessments WHERE invoice_id = $1 AND phase = 'manual_review'",
+    )
+    .bind(&soft_id)
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    assert_eq!(
+        manual_rows, 1,
+        "approve_clean must record an immutable manual_review row"
+    );
+
+    let soft_escrow: String = sqlx::query_scalar(
+        "SELECT COALESCE(SUM(CASE WHEN direction = 'credit' THEN amount_atomic ELSE -amount_atomic END), 0)::text \
+         FROM ledger_entries WHERE invoice_id = $1 AND account = 'aml_quarantine_escrow'",
+    )
+    .bind(&soft_id)
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    assert_eq!(
+        soft_escrow, "0",
+        "approve_clean must clear exact net escrow to 0"
+    );
+}
