@@ -116,5 +116,6 @@ jobs:
           docker run --rm --entrypoint sh cpg:ci-test -c '
             test "$(id -u)" = "10001" &&
             test -x /app/cryptopay-server &&
-            test ! -e /app/cryptopay-offline-keygen
+            test ! -e /app/cryptopay-offline-keygen &&
+            test ! -e /app/cryptopay-signer
           '
