@@ -22,7 +22,7 @@ pub mod policy;
 pub mod rlp;
 pub mod tron_ton;
 
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -112,19 +112,19 @@ impl std::fmt::Debug for SignerKeyMaterial {
     }
 }
 
-#[derive(Debug)]
-struct GasWindowEntry {
-    window_start: Instant,
-    spent_atomic: u128,
+#[derive(Debug, Clone, Copy)]
+struct GasReservation {
+    recorded_at: Instant,
+    amount_atomic: u128,
 }
 
 /// Destination-pinned signing engine holding an immutable verified Cold Vault policy,
-/// purpose-isolated keys, and per-chain rolling 24h `GasTopUp` budget guards.
+/// purpose-isolated keys, and per-chain sliding 24h `GasTopUp` budget guards.
 #[derive(Debug)]
 pub struct DestinationPinnedSigner {
     policy: VerifiedColdVaultPolicy,
     keys: SignerKeyMaterial,
-    gas_budget: Mutex<HashMap<Chain, GasWindowEntry>>,
+    gas_budget: Mutex<HashMap<Chain, VecDeque<GasReservation>>>,
 }
 
 impl DestinationPinnedSigner {
@@ -152,33 +152,50 @@ impl DestinationPinnedSigner {
         chain: Chain,
         amount_atomic: u128,
     ) -> Result<(), SignerError> {
+        self.reserve_gas_topup_budget_at(chain, amount_atomic, Instant::now())
+    }
+
+    fn reserve_gas_topup_budget_at(
+        &self,
+        chain: Chain,
+        amount_atomic: u128,
+        now: Instant,
+    ) -> Result<(), SignerError> {
         let cap = max_daily_gas_topup_atomic(chain);
         let mut guard = self
             .gas_budget
             .lock()
             .map_err(|_| SignerError::Signing("gas budget lock poisoned"))?;
-        let now = Instant::now();
-        let entry = guard.entry(chain).or_insert(GasWindowEntry {
-            window_start: now,
-            spent_atomic: 0,
-        });
-        if now.duration_since(entry.window_start) >= GAS_WINDOW_DURATION {
-            entry.window_start = now;
-            entry.spent_atomic = 0;
+        let entries = guard.entry(chain).or_default();
+        // True sliding 24-hour window: evict ONLY individual reservations older than 24 hours
+        // so burst spend right before a window edge stays charged across the boundary (CWE-863).
+        while let Some(front) = entries.front() {
+            if now.saturating_duration_since(front.recorded_at) >= GAS_WINDOW_DURATION {
+                entries.pop_front();
+            } else {
+                break;
+            }
         }
-        let next =
-            entry
-                .spent_atomic
-                .checked_add(amount_atomic)
-                .ok_or(SignerError::PolicyViolation(
-                    "rolling 24h GasTopUp budget overflow",
-                ))?;
+        let mut active_spent: u128 = 0;
+        for entry in entries.iter() {
+            active_spent = active_spent.checked_add(entry.amount_atomic).ok_or(
+                SignerError::PolicyViolation("rolling 24h GasTopUp budget overflow"),
+            )?;
+        }
+        let next = active_spent
+            .checked_add(amount_atomic)
+            .ok_or(SignerError::PolicyViolation(
+                "rolling 24h GasTopUp budget overflow",
+            ))?;
         if next > cap {
             return Err(SignerError::PolicyViolation(
                 "rolling 24h GasTopUp cumulative budget exceeded for chain",
             ));
         }
-        entry.spent_atomic = next;
+        entries.push_back(GasReservation {
+            recorded_at: now,
+            amount_atomic,
+        });
         Ok(())
     }
 
@@ -845,6 +862,46 @@ ton_base_subwallet_id = {TON_V4R2_DEFAULT_SUBWALLET_ID}
         evil_req.destination = evil_ton.to_non_bounceable_uq();
         assert!(matches!(
             signer.sign_ton_v4r2(&evil_req),
+            Err(SignerError::PolicyViolation(_))
+        ));
+    }
+
+    #[test]
+    fn rolling_gas_topup_budget_expires_entries_individually_across_24h_boundary() {
+        let (signer, _, _) = build_test_signer();
+        let per_tx = max_gas_topup_atomic(Chain::Base);
+        let t0 = Instant::now();
+
+        // Hour 0: 1 top-up.
+        assert!(
+            signer
+                .reserve_gas_topup_budget_at(Chain::Base, per_tx, t0)
+                .is_ok()
+        );
+        // Hour 23: 9 more top-ups fill the exact 10x daily cap; an 11th is rejected.
+        let t23 = t0 + Duration::from_hours(23);
+        for _ in 0..9 {
+            assert!(
+                signer
+                    .reserve_gas_topup_budget_at(Chain::Base, per_tx, t23)
+                    .is_ok()
+            );
+        }
+        assert!(matches!(
+            signer.reserve_gas_topup_budget_at(Chain::Base, per_tx, t23),
+            Err(SignerError::PolicyViolation(_))
+        ));
+
+        // Hour 24 + 1s: ONLY the Hour-0 reservation expires! The 9 Hour-23 reservations remain
+        // charged, so exactly 1 new top-up fits and a 2nd is hard-refused (blocks 2x boundary bypass).
+        let t24 = t0 + GAS_WINDOW_DURATION + Duration::from_secs(1);
+        assert!(
+            signer
+                .reserve_gas_topup_budget_at(Chain::Base, per_tx, t24)
+                .is_ok()
+        );
+        assert!(matches!(
+            signer.reserve_gas_topup_budget_at(Chain::Base, per_tx, t24),
             Err(SignerError::PolicyViolation(_))
         ));
     }
